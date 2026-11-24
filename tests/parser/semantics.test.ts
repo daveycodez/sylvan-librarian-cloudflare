@@ -1028,6 +1028,17 @@ describe("operand dedup mirrors upstream's node hash", () => {
 	test("aliases of one column still collapse (the mapped attribute name is the key)", () => {
 		expect(operandsOf("cmc<2 c=w cmc<2 color=w").length).toBe(2);
 	});
+
+	test("a legality alias is part of the term: f:, banned: and restricted: do not collapse", () => {
+		// `f:vintage restricted:vintage` was deduplicated to `f:vintage` and answered 32,443 cards
+		// where api.scryfall.com answers its 52 (2026-11-23). The alias decides the status tested.
+		expect(operandsOf("f:vintage restricted:vintage").length).toBe(2);
+		expect(operandsOf("banned:vintage f:vintage").length).toBe(2);
+		expect(operandsOf("restricted:vintage banned:vintage").length).toBe(2);
+		// ...and the three spellings of "playable in the format" are still one term.
+		expect(operandsOf("f:vintage legal:vintage format:vintage").length).toBe(1);
+		expect(operandsOf("restricted:vintage restricted:vintage").length).toBe(1);
+	});
 });
 
 // ── mv:even / mv:odd ──────────────────────────────────────────────────────────

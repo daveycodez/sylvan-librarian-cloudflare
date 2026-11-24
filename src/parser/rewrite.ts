@@ -1060,6 +1060,13 @@ function leafHashKey(node: QueryNode): string {
 		return `${node.nodeType}(${leafHashKey(node.lhs)},${JSON.stringify(node.operator)},${leafHashKey(node.rhs)})`;
 	}
 	if (node instanceof CardAttributeNode) {
+		// THE LEGALITY ALIAS IS PART OF WHAT A TERM MEANS: `f:`, `banned:` and `restricted:` all map
+		// to `card_legalities`, and which one was written decides the status the engine tests. Keyed
+		// on the column alone, `f:vintage restricted:vintage` deduplicated to `f:vintage` and answered
+		// 32,443 cards where api.scryfall.com answers 52 (measured 2026-11-23); `banned:x f:x` the same.
+		if (node.attributeName === "card_legalities") {
+			return `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(legalityStatusOf(node.originalAttribute))})`;
+		}
 		return `${node.nodeType}(${JSON.stringify(node.attributeName)})`;
 	}
 	if (node instanceof NumericValueNode) {
@@ -1079,6 +1086,11 @@ function leafHashKey(node: QueryNode): string {
 	}
 	if (node instanceof TrueNode) return "TrueNode";
 	return `json:${canonicalStringify(nodeToJson(node) as FilterValue)}`;
+}
+
+/** Which status a legality alias tests: `f:`, `format:` and `legal:` are one term; `banned:` and `restricted:` their own. */
+function legalityStatusOf(originalAttribute: string): string {
+	return originalAttribute === "banned" || originalAttribute === "restricted" ? originalAttribute : "legal";
 }
 
 /** Drop duplicate operands, keeping the first. Order-insensitive within one compound. */

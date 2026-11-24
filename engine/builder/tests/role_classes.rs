@@ -11,8 +11,9 @@
 //!   - Grist, the Hunger Tide is: a creature everywhere but the battlefield;
 //!   - Vehicles and Backgrounds lead Commander and Brawl decks, not Duel Commander ones (Heart of
 //!     Kiran, Acolyte of Bahamut); duel's `restricted` is its "banned as commander" (Derevi);
-//!   - brawl takes a legendary planeswalker (Davriel, Soul Broker) and refuses `competitivebrawl`
-//!     bans (Tajic, Legion's Valor);
+//!   - brawl takes a legendary planeswalker (Davriel, Soul Broker) and refuses a card restricted
+//!     or banned in `competitivebrawl` (Tajic, Legion's Valor, restricted since Wizards' 2026-10-12
+//!     change: in the 99, never the commander) — while `f:competitivebrawl` keeps him;
 //!   - `is:oathbreaker` reads the front face (Kytheon's and Valki's planeswalkers are backs);
 //!   - `is:spell` refuses Attractions and artifact lands and keeps a modal spell // land, a
 //!     pre-Sixth-Edition `Summon Jaguar` and a meld result;
@@ -83,6 +84,18 @@ fn is(tag: &str) -> Value {
     })
 }
 
+/// `<alias>:<format>`, as the parser emits a legality term.
+fn legality(alias: &str, format: &str) -> Value {
+    json!({
+        "node_type": "CardBinaryOperatorNode",
+        "kwargs": {
+            "lhs": {"node_type": "CardAttributeNode", "kwargs": {"attribute_name": "card_legalities", "original_attribute": alias}},
+            "op": ":",
+            "rhs": [format],
+        },
+    })
+}
+
 /// Every printing a tree matches, as sorted `set/number` addresses.
 fn addresses(store: &BufferStore, tree: &Value) -> Vec<String> {
     let opts = QueryOptions {
@@ -124,9 +137,10 @@ fn each_role_class_answers_the_printings_scryfall_does() {
                 "ymkm/28",
             ],
         ),
-        // Commander's shapes plus a legendary planeswalker, `legal` in brawl and not banned in
-        // competitive brawl: Davriel in, Tajic out (banned there), and Homura and Acolyte of
-        // Bahamut out because neither is on Arena (`brawl: not_legal`).
+        // Commander's shapes plus a legendary planeswalker, `legal` in brawl and neither banned nor
+        // restricted in competitive brawl: Davriel in, Tajic out (restricted there — the 99, never the
+        // commander; `!"Yuriko, the Tiger's Shadow" is:brawler` is 404 on api.scryfall.com
+        // 2026-11-23), and Homura and Acolyte of Bahamut out because neither is on Arena.
         ("brawler", &["aer/153", "c13/186", "dsc/220", "fin/211", "inr/24", "j21/15", "khm/114", "ori/23"]),
         // Creatures, Grist, and "can be your commander" only: no Vehicle, no Background, and not
         // Derevi, whose duel legality is `restricted`.
@@ -164,4 +178,25 @@ fn arena_conjured_duplicates_are_extras_and_a_served_reprint_is_not() {
     // And the gate's other side: Tajic (ymkm/28) and Davriel (j21/15) are digital and served.
     assert!(!extras.contains(&"ymkm/28".to_owned()));
     assert!(!extras.contains(&"j21/15".to_owned()));
+}
+
+/// A RESTRICTED card is playable in its format: `f:`/`format:`/`legal:` keep it, `restricted:` is
+/// exactly it, `banned:` is not it. On api.scryfall.com 2026-11-23 `!"Yuriko, the Tiger's Shadow"
+/// f:competitivebrawl` is 1 and `f:competitivebrawl t:legendary t:creature` 2,308 — this store
+/// answered 2,298, reading "legal" alone. Tajic, Legion's Valor is the fixture's restricted card.
+#[test]
+fn a_restricted_card_is_in_its_format_and_out_of_its_command_zone() {
+    let store = store();
+    for alias in ["f", "format", "legal"] {
+        assert!(
+            addresses(&store, &legality(alias, "competitivebrawl")).contains(&"ymkm/28".to_owned()),
+            "{alias}:competitivebrawl keeps the restricted Tajic"
+        );
+    }
+    assert_eq!(addresses(&store, &legality("restricted", "competitivebrawl")), sorted(&["ymkm/28"]));
+    assert!(addresses(&store, &legality("banned", "competitivebrawl")).is_empty());
+    let not_format = json!({"node_type": "NotNode", "kwargs": {"operand": legality("f", "competitivebrawl")}});
+    assert!(!addresses(&store, &not_format).contains(&"ymkm/28".to_owned()), "-f: leaves him out");
+    // In the format, never the commander.
+    assert!(!addresses(&store, &is("brawler")).contains(&"ymkm/28".to_owned()));
 }

@@ -5584,6 +5584,57 @@ mod tests {
         assert_eq!(printed_rows(&store, &de_q(name), false).0, 1, "the back face's name");
     }
 
+    // ─── `f:` keeps restricted cards (LOCAL PATCH, Cloudflare port) ─────────────────────────────
+
+    /// `<alias>:<format>`, as the parser emits a legality term.
+    fn legality_term(alias: &str, format: &str) -> Value {
+        term("card_legalities", alias, json!([format]))
+    }
+
+    /// `f:`, `format:` and `legal:` are "playable in the format", restricted included; `banned:` and
+    /// `restricted:` are exact. On api.scryfall.com 2026-11-23 `f:vintage t:artifact cmc=0` is 80 with
+    /// Black Lotus and the Moxen, where reading "legal" alone gave 70.
+    #[test]
+    fn a_format_term_keeps_restricted_cards() {
+        let mut lotus = annex_row("Black Lotus", "oracle-lotus", "lotus", "en", 200.0);
+        lotus["card_legalities"] = json!({"vintage": "restricted", "commander": "banned"});
+        let mut bolt = annex_row("Lightning Bolt", "oracle-bolt", "bolt", "en", 200.0);
+        bolt["card_legalities"] = json!({"vintage": "legal", "commander": "legal"});
+        let mut channel = annex_row("Falling Star", "oracle-star", "star", "en", 200.0);
+        channel["card_legalities"] = json!({"vintage": "banned", "commander": "banned"});
+        let store = build_store(&[lotus, bolt, channel]).1;
+        let count = |tree: &Value| store.query_value(tree, &opts_with("card", false)).expect("query").total;
+        for alias in ["f", "format", "legal"] {
+            assert_eq!(count(&legality_term(alias, "vintage")), 2, "{alias}:vintage — Bolt and the restricted Lotus");
+        }
+        assert_eq!(count(&legality_term("restricted", "vintage")), 1);
+        assert_eq!(count(&legality_term("banned", "vintage")), 1);
+        assert_eq!(count(&not_of(legality_term("f", "vintage"))), 1, "-f:vintage is the banned card alone");
+        // Commander holds no restricted printing: its term stays the one legal leaf.
+        assert_eq!(count(&legality_term("f", "commander")), 1);
+    }
+
+    /// The restricted arm `f:x` builds is dropped at bind where the store holds no printing
+    /// restricted in `x` — `f:commander`, the commonest filter there is, keeps its single-leaf shape
+    /// and every plan built for it.
+    #[test]
+    fn a_format_with_nothing_restricted_binds_to_its_legal_leaf_alone() {
+        use crate::filter::FilterExpr;
+        // A format a loaded store has carried, as `vintage` always is in production.
+        crate::legality::format_shift_or_assign("vintage");
+        let built = || crate::build_filter(&legality_term("f", "vintage")).expect("builds");
+        assert!(matches!(built(), FilterExpr::Or(ref arms) if arms.len() == 2), "f: builds legal OR restricted");
+        let mut none = built();
+        none.drop_empty_legality_arms(&|_| false);
+        assert!(matches!(none, FilterExpr::Legality { .. }), "no restricted printing: the legal leaf alone");
+        let mut some = built();
+        some.drop_empty_legality_arms(&|_| true);
+        assert!(matches!(some, FilterExpr::Or(_)), "restricted printings present: both arms stay");
+        let mut banned = crate::build_filter(&legality_term("banned", "vintage")).expect("builds");
+        banned.drop_empty_legality_arms(&|_| false);
+        assert!(matches!(banned, FilterExpr::Legality { .. }));
+    }
+
     /// An `oracleid:<uuid>` filter-tree leaf, the shape the parser emits for `oracle_id`.
     fn oracle_id_filter(value: &str) -> Value {
         json!({

@@ -1209,9 +1209,13 @@ fn commander_role_tags(card: &Map<String, Value>) -> Vec<&'static str> {
     if (creature || other_permanent) && legality("commander") != "banned" {
         tags.push(COMMANDER_IS_TAG);
     }
+    // RESTRICTED IN COMPETITIVE BRAWL MEANS "IN THE 99, NEVER THE COMMANDER" (Wizards' 2026-10-12
+    // announcement), and Scryfall's `is:brawler` follows it: on api.scryfall.com 2026-11-23
+    // `!"Yuriko, the Tiger's Shadow" is:brawler` is 404 and `is:brawler` 2,549, where admitting the
+    // twelve restricted cards gave 2,559 (and `f:standardbrawl is:brawler` 1,010 for 1,009).
     if (creature || other_permanent || legendary_walker)
         && legality("brawl") == "legal"
-        && legality("competitivebrawl") != "banned"
+        && !matches!(legality("competitivebrawl").as_str(), "banned" | "restricted")
     {
         tags.push(BRAWLER_IS_TAG);
     }

@@ -3316,6 +3316,37 @@ impl FilterExpr {
         }
     }
 
+    /// LOCAL PATCH (Cloudflare port): `f:x` builds `Or(legal, restricted)` (see the `card_legalities`
+    /// arm of `build_binary`); where this store holds no printing restricted in `x` — `restricted`
+    /// answers whether one does — the Or becomes its legal leaf alone. Sound for any store (a leaf
+    /// that matches nothing adds nothing to an Or), and what keeps `f:commander`, the commonest
+    /// filter there is, on the single-leaf shape the planes, estimates and narrowing were built for.
+    pub(crate) fn drop_empty_legality_arms(&mut self, restricted: &dyn Fn(u8) -> bool) {
+        match self {
+            FilterExpr::Or(children)
+                if children.len() == 2
+                    && matches!(
+                        (&children[0], &children[1]),
+                        (
+                            FilterExpr::Legality { shift: a, expected: LEGALITY_LEGAL },
+                            FilterExpr::Legality { shift: b, expected: LEGALITY_RESTRICTED },
+                        // No shift: a format no loaded card carries, where both arms match nothing.
+                        ) if a == b && a.is_none_or(|shift| !restricted(shift))
+                    ) =>
+            {
+                let legal = children.swap_remove(0);
+                *self = legal;
+            }
+            FilterExpr::And(children) | FilterExpr::Or(children) => {
+                for c in children.iter_mut() {
+                    c.drop_empty_legality_arms(restricted);
+                }
+            }
+            FilterExpr::Not(inner) => inner.drop_empty_legality_arms(restricted),
+            _ => {}
+        }
+    }
+
     /// Whether any leaf is an exact-name match — the only leaf `graft_canonical_printed_exact` grafts.
     pub(crate) fn has_exact_name(&self) -> bool {
         match self {
@@ -5072,13 +5103,26 @@ fn build_binary(kw: &Value) -> Result<FilterExpr, String> {
             .and_then(|a| a.first())
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let expected = match orig {
-            "format" | "f" | "legal" => LEGALITY_LEGAL,
-            "banned"                 => LEGALITY_BANNED,
-            "restricted"             => LEGALITY_RESTRICTED,
-            _                        => LEGALITY_LEGAL,
-        };
-        return Ok(FilterExpr::Legality { shift: format_shift(format), expected });
+        let shift = format_shift(format);
+        let leaf = |expected| FilterExpr::Legality { shift, expected };
+        // `f:`, `format:` and `legal:` MEAN "PLAYABLE IN THE FORMAT", AND A RESTRICTED CARD IS
+        // (LOCAL PATCH, Cloudflare port; measured on api.scryfall.com 2026-11-23): Yuriko, the
+        // Tiger's Shadow is `competitivebrawl: restricted` and `!"Yuriko, the Tiger's Shadow"
+        // f:competitivebrawl` is 1; `f:competitivebrawl t:legendary t:creature` and
+        // `legal:competitivebrawl t:legendary t:creature` are both 2,308, where reading "legal" alone
+        // gave 2,298; `f:vintage t:artifact cmc=0` is 80 with Black Lotus, the five Moxen and the rest
+        // of the restricted list, where it gave 70. `banned:` and `restricted:` stay exact.
+        //
+        // An Or of the two status leaves the planes already index, rather than a new leaf every
+        // plan, estimate and narrowing arm would have to learn — and `drop_empty_legality_arms`
+        // takes the restricted arm out again at bind wherever the store holds no restricted printing
+        // in that format (every format but vintage and Competitive Brawl), so `f:commander` keeps
+        // the single-leaf shape and every fast path built on it.
+        return Ok(match orig {
+            "banned" => leaf(LEGALITY_BANNED),
+            "restricted" => leaf(LEGALITY_RESTRICTED),
+            _ => FilterExpr::Or(vec![leaf(LEGALITY_LEGAL), leaf(LEGALITY_RESTRICTED)]),
+        });
     }
 
     // A `t:` VALUE IS A SUBSTRING OF THE PRINTED TYPE LINE — *unless* it NAMES A TYPE, and then it

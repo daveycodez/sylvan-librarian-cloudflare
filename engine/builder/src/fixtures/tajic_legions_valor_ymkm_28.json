@@ -60,7 +60,7 @@
   "alchemy": "not_legal",
   "brawl": "legal",
   "commander": "not_legal",
-  "competitivebrawl": "banned",
+  "competitivebrawl": "restricted",
   "duel": "not_legal",
   "future": "not_legal",
   "gladiator": "legal",

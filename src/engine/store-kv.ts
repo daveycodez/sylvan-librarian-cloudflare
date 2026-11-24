@@ -2513,8 +2513,16 @@ export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
  *      only, since the router refuses any other needle; none for a name its card already bears).
  *      No archive or format change — the filter is rebuilt from the new keys, which only a rebuild
  *      writes, hence the generation.
+ *
+ *   98 (2026-11-23): RESTRICTED IN COMPETITIVE BRAWL IS NO COMMANDER. Wizards' 2026-10-12 change made
+ *      Tajic, Legion's Valor, Yuriko and ten others legal in the 99 and unable to lead; Scryfall's
+ *      `is:brawler` leaves them out (`!"Yuriko, the Tiger's Shadow" is:brawler` 404, `is:brawler`
+ *      2,549), and the role builder, which refused only `banned`, gave 2,559. The tag is written at
+ *      build (transform.rs `commander_role_tags`), so only a rebuild changes it, hence the
+ *      generation. The same commit makes `f:`/`legal:` keep restricted cards and stops the parser
+ *      deduplicating `f:x restricted:x` — both query-side, no store change.
  */
-export const STORE_CONTENT_GENERATION = 97;
+export const STORE_CONTENT_GENERATION = 98;
 
 /**
  * Which per-build SIDE BLOBS — and which formats of them — the code publishing a store writes beside

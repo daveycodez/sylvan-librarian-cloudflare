@@ -22949,6 +22949,15 @@ fn bind_and_split_filter_value(
     // right here, so a pattern can blow its budget before a single card is walked.
     clear_regex_match_failed();
     let mut filter_expr = build_filter(json_val).map_err(map_build_filter_err_engine)?;
+    // LOCAL PATCH (Cloudflare port): `f:x` is `Or(legal, restricted)`; the restricted arm goes where
+    // this store has no printing restricted in `x` (`ValueTotals::legality` is exact and complete).
+    filter_expr.drop_empty_legality_arms(&|shift| {
+        data.indexes
+            .value_totals
+            .legality
+            .get(&legality_totals_key(shift, legality::LEGALITY_RESTRICTED).into())
+            .is_some_and(|t| u32::from(t.printings) > 0 || u32::from(t.cards) > 0)
+    });
     // Decided on the tree as built: the three widening leaves exist before `bind` (which only
     // resolves their ids), and it has to be known before the flavor arms run.
     let widened = include_multilingual || filter_expr.widens_to_annex();
