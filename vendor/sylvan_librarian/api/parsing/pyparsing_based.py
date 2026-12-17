@@ -80,6 +80,16 @@ _FP_UNSAFE_CHARS = frozenset("()\"'/{+*,")
 _FP_TERM_START_OPS = frozenset("><=!:")
 _FP_TERM_END_OPS = frozenset("><=!:-")
 
+# Punctuation that is an ordinary value character, at the start of a word and inside one, so a bare
+# value is the same search as its quoted spelling. The hand parser's _WORD_START/_WORD_CONT hold the
+# same characters; test_parser_parity checks that the two agree.
+# Goes inside a regex character class, so it must not contain `]`, `\`, `^` or `-`.
+#
+# LOCAL PATCH (Cloudflare port, #895): upstream's also holds `,` (#1127). Here a comma is whitespace
+# when it stands alone (set_default_whitespace_chars above) and rides on the word it is attached
+# to, which the word/value regexes below spell out themselves -- it never STARTS a word.
+_VALUE_PUNCT = "~"
+
 
 def make_regex_pattern(words: Iterable[str]) -> Regex:
     """Create a regex pattern for matching words with word boundaries.
@@ -250,12 +260,13 @@ def create_basic_parsers() -> dict[str, ParserElement]:
     # [^\W\d] is "word char that's not a digit" — i.e. any Unicode letter or underscore
     # (Python 3 `re` treats `\w`/`\W` as Unicode-aware by default for str patterns), so
     # bare words can start with accented letters like "Éowyn" (#649) without also
-    # allowing a leading digit.
+    # allowing a leading digit. _VALUE_PUNCT may start, continue and end a word.
     # Start letter, then word chars / hyphens / commas / apostrophes that are not opening a quoted
     # string ("urza's", and a trailing "urza'" mid-type). Never ends on a hyphen — a trailing "-" is
     # the next term's negation — but MAY end on an apostrophe: at end of input that is a half-typed
     # word, not a half-typed string. Mirrors the hand tokenizer's _scan_word_end.
-    word = Regex(r"[^\W\d](?:(?:[\w\-,]|'(?=\w))*[\w,])?(?:'(?=\Z))?").set_parse_action(make_word)
+    word_start = rf"(?:[^\W\d]|[{_VALUE_PUNCT}])"
+    word = Regex(rf"{word_start}(?:(?:[\w\-,{_VALUE_PUNCT}]|'(?=\w))*[\w,{_VALUE_PUNCT}])?(?:'(?=\Z))?").set_parse_action(make_word)
 
     literal_number = float_number | integer
     # Signed literals are wired into the right-hand side of a numeric comparison only (see
@@ -263,7 +274,7 @@ def create_basic_parsers() -> dict[str, ParserElement]:
     negative_float = Regex(r"-\d+\.\d*").set_parse_action(lambda t: float(t[0]))
     negative_integer = Regex(r"-\d+\b").set_parse_action(lambda t: int(t[0]))
     signed_literal_number = negative_float | negative_integer | literal_number
-    string_value_word = Regex(r"\w(?:[\w.\-,]|'(?=\w))*(?:'(?=\Z))?")
+    string_value_word = Regex(rf"[\w{_VALUE_PUNCT}](?:[\w.\-,{_VALUE_PUNCT}]|'(?=\w))*(?:'(?=\Z))?")
 
     return {
         "attrop": attrop,
@@ -460,7 +471,7 @@ def create_all_condition_parsers(basic_parsers: dict, mana_parsers: dict, color_
         | attr_attr_condition
     )
 
-    hyphenated_condition = text_attr_word + Literal(":") + Regex(r"\w[\w-]*")
+    hyphenated_condition = text_attr_word + Literal(":") + Regex(rf"[\w{_VALUE_PUNCT}][\w{_VALUE_PUNCT}-]*")
     hyphenated_condition.set_parse_action(make_binary_operator_node)
 
     return {
@@ -669,7 +680,9 @@ def _get_implicit_and_tokenizer() -> ParserElement:
 
     # Same word shape as the main grammar: commas ride along, and an apostrophe rides along when a
     # word character follows it or when it ends the input ("urza's", and "urza'" mid-type).
-    string_value_tok = Regex(r"\w(?:(?:[\w.\-,]|'(?=\w))*[\w.,])?(?:'(?=\Z))?").set_parse_action(lambda t: t[0])
+    string_value_tok = Regex(
+        rf"[\w{_VALUE_PUNCT}](?:(?:[\w.\-,{_VALUE_PUNCT}]|'(?=\w))*[\w.,{_VALUE_PUNCT}])?(?:'(?=\Z))?"
+    ).set_parse_action(lambda t: t[0])
 
     curly_mana_symbol = Regex(r"\{[^}]+\}")
     # Mirrors create_mana_parsers' simple_mana_symbol (#954): any letter or digit, so a bare run

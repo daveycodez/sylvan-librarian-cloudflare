@@ -8,7 +8,15 @@
  */
 
 import { CardAttributeNode, CardBinaryOperatorNode, ExactNameNode } from "./card-query-nodes";
-import { ARRAY_IS_TAGS, BOOLEAN_IS_TAGS, COMPUTED_IS_TAGS, GAME_IS_TAGS, gameTagKey, ParserClass } from "./db-info";
+import {
+	ARRAY_IS_TAGS,
+	BOOLEAN_IS_TAGS,
+	COMPUTED_IS_TAGS,
+	type FieldInfo,
+	GAME_IS_TAGS,
+	gameTagKey,
+	ParserClass,
+} from "./db-info";
 import {
 	AndNode,
 	BinaryOperatorNode,
@@ -211,13 +219,16 @@ const DERIVED_EXPANSIONS: ReadonlyMap<string, string> = new Map([
 	// api.scryfall.com on 2026-09-22: 228 cards / 823 printings, and this expression's set
 	// differences against it are empty both ways at both grains.
 	//
+	// The text is upstream's own since #1124 (2026-10-31): `kw:` for `keyword:`, and `t:time` for
+	// `t:"time lord"` — Time is never a subtype outside Time Lord. Measured here on 2026-12-16 the two
+	// spellings answer the same 228 cards / 827 printings, with nothing in either difference.
+	//
 	// The STORED `partner` tag (ARRAY_IS_TAGS, `keywords` ∋ Partner) is what this used to answer —
 	// 134 cards, 94 missing and 10 extra — and it is upstream's definition too. This expansion
 	// shadows it; the tag stays in the archive until the next content-generation bump retires it.
 	[
 		"is\u0000partner",
-		't:legendary (keyword:partner or keyword:"choose a background" or keyword:"doctor\'s companion" or ' +
-			't:background or (t:"time lord" t:doctor))',
+		't:legendary (kw:partner or kw:"choose a background" or kw:"doctor\'s companion" or t:background or (t:time t:doctor))',
 	],
 	["is\u0000companion", "kw:companion"], // 10, name-verified
 	["is\u0000class", "t:class"], // 34, equals Scryfall's paper count exactly
@@ -1067,7 +1078,14 @@ function leafHashKey(node: QueryNode): string {
 		if (node.attributeName === "card_legalities") {
 			return `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(legalityStatusOf(node.originalAttribute))})`;
 		}
-		return `${node.nodeType}(${JSON.stringify(node.attributeName)})`;
+		// THE FIELD, NOT THE COLUMN (upstream #1098, CardAttributeNode._identity): two FieldInfos can
+		// share a column and ask different questions of it. `date:` and `year:` both read
+		// `released_at`, so keyed on the column `date:2020 year:2020` deduplicated to `date:2020` —
+		// the one day 2020-01-01 where the pair means that day AND that year. The resolved FieldInfo
+		// is the (aliases, parser class) pair, so plain synonyms (`c`/`color`, `t`/`type`) still key
+		// alike and a genuinely repeated filter still collapses.
+		const field = node.fieldInfos[0] as FieldInfo;
+		return `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(field.parserClass)},${JSON.stringify(field.searchAliases)})`;
 	}
 	if (node instanceof NumericValueNode) {
 		// Python: hash(2) == hash(2.0) and 2 == 2.0, so an integral float keys as its int.

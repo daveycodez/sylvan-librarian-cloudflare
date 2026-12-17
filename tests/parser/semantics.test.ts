@@ -118,8 +118,7 @@ const EQUIVALENCES: Array<[string, string]> = [
 	// answers (134 cards against Scryfall's 228). See the entry in rewrite.ts.
 	[
 		"is:partner",
-		't:legendary (keyword:partner or keyword:"choose a background" or keyword:"doctor\'s companion" or ' +
-			't:background or (t:"time lord" t:doctor))',
+		't:legendary (kw:partner or kw:"choose a background" or kw:"doctor\'s companion" or t:background or (t:time t:doctor))',
 	],
 	["-frame:old", "-(frame:1993 or frame:1997)"],
 	["t:goblin frame:modern", "t:goblin frame:2003"],
@@ -1038,6 +1037,18 @@ describe("operand dedup mirrors upstream's node hash", () => {
 		// ...and the three spellings of "playable in the format" are still one term.
 		expect(operandsOf("f:vintage legal:vintage format:vintage").length).toBe(1);
 		expect(operandsOf("restricted:vintage restricted:vintage").length).toBe(1);
+	});
+
+	test("two fields on one column do not collapse: date: and year: both read released_at", () => {
+		// Upstream #1098's `date_vs_year` (test_dedupe_compounds.py). Keyed on the column alone the
+		// pair deduplicated to `date:2020`, dropping the year.
+		expect(operandsOf("date:2020 year:2020").length).toBe(2);
+		expect(operandsOf("year:2020 date:2020").length).toBe(2);
+		expect(operandsOf("is:promo not:promo").length).toBe(2);
+		// ...and a repeated field, or two spellings of one, is still one term.
+		expect(operandsOf("year:2020 year:2020").length).toBe(1);
+		expect(operandsOf("t:elf type:elf").length).toBe(1);
+		expect(operandsOf("c=w color=w").length).toBe(1);
 	});
 });
 

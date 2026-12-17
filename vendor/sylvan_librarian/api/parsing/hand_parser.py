@@ -8,6 +8,7 @@ pyparsing-based parse_search_query pipeline.
 from __future__ import annotations
 
 import datetime
+import string
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -188,16 +189,18 @@ class Token:
 
 
 _ARITH_OPS: frozenset[TT] = frozenset({TT.PLUS, TT.MINUS, TT.STAR, TT.SLASH})
-# `~` IS AN ORDINARY VALUE CHARACTER, and leaving it out of both sets makes every BARE spelling a
-# LEX ERROR instead of a search: `o:~` falls through to "Unexpected character" below, while
-# api.scryfall.com answers 19,407 for it (2026-09-18). Measured there the same day, EVERY shape
-# parses and only the alias matches -- `o:~x` 0, `o:a~b` 0, `name:~` 0, `t:~` 0 and a bare `~` 0,
-# not one of them a query error -- so it is word-START and word-CONTINUATION both, and not a token
-# of its own. `o:a~b` is what settles the continuation half: it is a valid empty search there, so
-# the tilde joins the word rather than splitting it.
-_WORD_START = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_~")
-_WORD_CONT = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789.~")
-_DIGIT = frozenset("0123456789")
+# `~` is an ordinary value character, at the start of a word and inside one, so a bare value is the
+# same search as its quoted spelling. pyparsing_based's _VALUE_PUNCT holds the same character. What
+# `~` means in rules text (the card's own name) is not handled here.
+#
+# LOCAL PATCH (Cloudflare port, #895): upstream's sets also hold `,` (#1127), which makes a comma a
+# literal everywhere -- `jace, re` is `"jace," re` there, 2 cards where api.scryfall.com answers 6.
+# Here the comma keeps the measured rules below: skipped when it stands alone (_SKIPPED), carried by
+# the word it is attached to (_scan_word_end), shed from a bare name (_bare_name_node). Putting it
+# in _WORD_CONT as well would turn the NUMBER in `cmc=1, t:goblin` into the word `1,`.
+_WORD_START = frozenset(string.ascii_letters + "_~")
+_WORD_CONT = frozenset(string.ascii_letters + string.digits + "_.~")
+_DIGIT = frozenset(string.digits)
 _SPACE = frozenset(" \t\r\n")
 # A comma standing on its own is a natural-language separator, skipped like whitespace
 # (Scryfall: "rograkh , son" filters exactly as "rograkh son"). A comma ATTACHED to a word
@@ -779,11 +782,13 @@ class Parser:
                     return parity
                 return CardBinaryOperatorNode(CardAttributeNode(wl, ParserClass.NUMERIC), op, self.parse_num_expr_value())
             if next_tok.type in _ARITH_OPS and not next_tok.space_before:
+                start = self.pos
                 lhs = self._arith_tail(CardAttributeNode(wl, ParserClass.NUMERIC))
-                if isinstance(lhs, CardAttributeNode):
-                    # The operator has no numeric term after it, so this is not arithmetic: `power-sink`
-                    # is the hyphenated name word `some-word` is, and `power*sink` the starred one.
-                    # Returning the bare attribute left the operator unconsumed and failed the parse.
+                if self.pos == start:
+                    # The operator has no numeric term after it, so nothing was consumed and this is not
+                    # arithmetic: `power-sink` is the hyphenated name word `some-word` is, and `power*sink`
+                    # the starred one. Returning the bare attribute left the operator unconsumed and failed
+                    # the parse.
                     return self.parse_hyphenated_name(word)
                 lhs = self._spaced_arith_tail(lhs)
                 if self.peek().type == TT.OP:
