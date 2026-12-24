@@ -229,8 +229,8 @@ pub fn search_partitions(
                 NameRecordView { collated: names.at_collated(e.collated), lower: names.at_derived(e.lower), classes: e.classes, flavor: &flavor };
             q.card_matches(&view, bit)
         };
-        // The searcher of a word every match must hold, built once for every run. One ASCII letter is
-        // in most names, so stepping through them is cheaper than searching for the next one.
+        // The searcher of a word every match must hold, built once for every run. A common
+        // ASCII letter is in most names, and walking those costs less than searching hit by hit.
         let word = q.required_word().filter(|word| word.len() > 1).map(|word| Finder::new(word.as_bytes()));
         for run in names.runs() {
             if found.contains(&run.partition) {
