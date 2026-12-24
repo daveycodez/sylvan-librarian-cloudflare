@@ -56,15 +56,22 @@ describe("the cells that decide the design", () => {
 		expect(cells(half).slice(11, 15)).toEqual(["0.12", "0.38", "0.62", "1.12"]);
 	});
 
-	test("a mana value and a price in cents survive the extra parse exactly", () => {
-		const card = (over: Row) =>
-			JSON.parse(writeCard(JSON.stringify({ name: "x", scryfall_id: "ab", ...over }), BASE)) as {
-				cmc: number;
-				prices: { usd: string };
-			};
-		for (const cmc of [...Array.from({ length: 200 }, (_, i) => i / 2), 1_000_000]) expect(card({ cmc }).cmc).toBe(cmc);
+	// The expected cell is the stored f32 printed directly, NOT a second trip through writeCard: the
+	// extra parse is what is under test, and it moves this 3.9 to 3.900000095367432.
+	test("a mana value prints as the f32 the store holds, whatever the extra parse did to it", () => {
+		const cmcCell = (cmc: number) => cells({ name: "x", scryfall_id: "ab", cmc })[8];
+		expect(cmcCell(Math.fround(3.9))).toBe("3.9000000953674316");
+		for (let i = 0; i < 2_000; i++) {
+			const stored = Math.fround(i / 10);
+			expect(cmcCell(stored)).toBe(Number.isInteger(stored) ? `${stored}.0` : String(stored));
+		}
+		expect(cmcCell(1_000_000)).toBe("1000000.0");
+	});
+
+	test("a price in whole cents survives the extra parse exactly", () => {
 		for (let cents = 1; cents < 1_000_000; cents += 997) {
-			expect(card({ price_usd: cents / 100 }).prices.usd).toBe((cents / 100).toFixed(2));
+			const card = JSON.parse(writeCard(JSON.stringify({ name: "x", price_usd: cents / 100 }), BASE));
+			expect(card.prices.usd).toBe((cents / 100).toFixed(2));
 		}
 	});
 
