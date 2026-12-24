@@ -229,8 +229,8 @@ pub fn search_partitions(
                 NameRecordView { collated: names.at_collated(e.collated), lower: names.at_derived(e.lower), classes: e.classes, flavor: &flavor };
             q.card_matches(&view, bit)
         };
-        // The searcher of a word every match must hold, built once for every run. A single letter
-        // is in most names, so stepping through them is cheaper than searching for the next one.
+        // The searcher of a word every match must hold, built once for every run. One ASCII letter is
+        // in most names, so stepping through them is cheaper than searching for the next one.
         let word = q.required_word().filter(|word| word.len() > 1).map(|word| Finder::new(word.as_bytes()));
         for run in names.runs() {
             if found.contains(&run.partition) {
@@ -1150,10 +1150,10 @@ mod tests {
         format!("{NAMES_BLOB_HEADER_V2}{lines}").into_bytes()
     }
 
-    /// THE WORD SEARCH IS THE FULL WALK: every substring of every collated name and flavor key of
-    /// the fixture — one letter to a whole name, so words that occur everywhere, once, and only in a
-    /// flavor key — plus the same words spoiled so that they occur nowhere, under every gate, from a
-    /// format-2 load and a format-3 one.
+    /// THE WORD SEARCH IS THE FULL WALK: substrings from every position of every collated name and
+    /// flavor key of the fixture — 1, 2, 3, 4 and 7 characters and all the rest, so words that occur
+    /// everywhere, once, and only in a flavor key — plus the same words spoiled so that they occur
+    /// nowhere, under every gate, from a format-2 load and a format-3 one.
     #[test]
     fn a_word_search_names_what_a_walk_of_every_record_names() {
         let rows = index_corpus();
