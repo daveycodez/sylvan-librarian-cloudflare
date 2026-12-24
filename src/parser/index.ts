@@ -12,7 +12,7 @@
  * ParseError carrying the same message Python's ValueError does.
  */
 
-import { type TagAliasTables, withTagAliases } from "./card-query-nodes";
+import { type TagAliasTables, tagAliasProbe, withTagAliases } from "./card-query-nodes";
 import { ParseError } from "./errors";
 import type { DirectiveFound, ExpandedDerivedTerm, FilterTree, LoweredRegexTerm, Query } from "./nodes";
 import { parseQuery } from "./parser";
@@ -130,6 +130,48 @@ export function parseScryfallQueryWithDirectives(
 			expandedDerivedTerms: parsed.expandedDerivedTerms,
 		};
 	});
+}
+
+/** A parsed query whose tag spellings are still to be resolved, and everything else it carried. */
+export interface DeferredTagParse {
+	/**
+	 * The engine-wire tree. `loadTagAliases` is called at most once, and only for a query with a tag
+	 * term in it; what it rejects with, this rejects with. There is deliberately no way to read the
+	 * tree without offering the tables: one written without them answers an alias spelling with
+	 * nothing, silently.
+	 */
+	resolveTree(loadTagAliases: () => Promise<TagAliasTables>): Promise<FilterTree>;
+	directives: readonly DirectiveFound[];
+	warnings: readonly string[];
+	loweredRegexTerms: readonly LoweredRegexTerm[];
+	expandedDerivedTerms: readonly ExpandedDerivedTerm[];
+}
+
+/**
+ * `parseScryfallQueryWithDirectives` for a caller whose alias tables cost something to get: a
+ * route, where they are a cache or KV read and ~1.5ms of parsing on a fresh isolate (measured
+ * locally, 2026-12-24) that every search paid and only a tag term uses.
+ *
+ * Everything a parse can throw is thrown HERE, synchronously and before any read: resolving a tag
+ * cannot fail, so the first serialization raises every serialization-time error there is. A query
+ * without a tag term keeps that serialization's tree. One with a tag term is serialized — not
+ * parsed — a second time under the tables; nothing the first pass did is visible to the second.
+ */
+export function parseScryfallQueryDeferringTags(
+	query: string | null | undefined,
+	options?: LexOptions,
+): DeferredTagParse {
+	const parsed = parseScryfallQueryAst(query, options);
+	const probe = tagAliasProbe();
+	const unresolved = withTagAliases(probe.tables, () => parsed.toJson());
+	return {
+		resolveTree: async (loadTagAliases) =>
+			probe.consulted() ? withTagAliases(await loadTagAliases(), () => parsed.toJson()) : unresolved,
+		directives: parsed.directives,
+		warnings: parsed.warnings,
+		loweredRegexTerms: parsed.loweredRegexTerms,
+		expandedDerivedTerms: parsed.expandedDerivedTerms,
+	};
 }
 
 /** The suffix that closes a span left open — escaping a dangling `\` first, or the closer would escape THAT. */

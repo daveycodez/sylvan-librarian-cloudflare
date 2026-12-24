@@ -17,6 +17,9 @@ export interface RouteContext {
 	 * The alias -> slug tables of the store build this request queries, for the parse
 	 * (src/engine/tag-aliases.ts). Never rejects on a KV fault: the parse then resolves no aliases
 	 * for this one request, which is a plain-slug query rather than an error.
+	 *
+	 * Hand it to `resolveTree` (parser-bridge.ts) rather than awaiting it up front: a fresh isolate
+	 * pays a read and a ~1.5ms parse for it, and only a query with a tag term needs it.
 	 */
 	tagAliases(): Promise<TagAliasTables>;
 	request: Request;

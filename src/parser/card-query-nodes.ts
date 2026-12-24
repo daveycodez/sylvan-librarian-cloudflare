@@ -178,7 +178,8 @@ export function slugifyTag(val: string): string {
  * The tables are NOT a module constant. They belong to a store build — Scryfall renames tags, and
  * the map has to name the slugs the store actually carries — so the route reads them for the
  * build it is about to query and hands them to the parse (`withTagAliases`). A parse without
- * tables resolves nothing, which is exactly a plain-slug query.
+ * tables resolves nothing, which is exactly a plain-slug query — and most queries name no tag at
+ * all, so the route asks which kind it has first (`tagAliasProbe`) and reads nothing for those.
  */
 export interface TagAliasTables {
 	readonly oracle: ReadonlyMap<string, string>;
@@ -216,6 +217,31 @@ export function withTagAliases<T>(tables: TagAliasTables | undefined, fn: () => 
 	} finally {
 		activeTagAliases = previous;
 	}
+}
+
+/**
+ * Empty tables that remember whether a serialization CONSULTED them. A tree written under these
+ * without consulting them is the tree any tables would have written, so its query needs no map.
+ *
+ * The question is asked of the lookup itself rather than of the query's text or a second walk over
+ * its nodes, because only the lookup knows: `is:fetchland` reaches a tag column with no `otag:` in
+ * sight, `o:"otag:ramp"` never does, `otag:/ramp/` is lowered to a tag and `otag:/^ramp/` is not.
+ */
+export function tagAliasProbe(): { tables: TagAliasTables; consulted(): boolean } {
+	let consulted = false;
+	return {
+		tables: {
+			get oracle() {
+				consulted = true;
+				return EMPTY_TAG_ALIASES.oracle;
+			},
+			get art() {
+				consulted = true;
+				return EMPTY_TAG_ALIASES.art;
+			},
+		},
+		consulted: () => consulted,
+	};
 }
 
 /**

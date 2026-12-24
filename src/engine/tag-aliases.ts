@@ -25,9 +25,10 @@
 // per build, like the chunks, so readers cache it hard.
 //
 // UNLIKE THE ROUTING FILTER IT IS AWAITED. A missing routing filter costs a fan-out; a missing
-// alias map costs a WRONG ANSWER (the alias spelling matches nothing), so the first request in a
-// fresh isolate pays one ~70KB KV read before it parses. Every request after it reads the
-// isolate's copy, and the value is colo-cached for a week.
+// alias map costs a WRONG ANSWER (the alias spelling matches nothing), so the first search in a
+// fresh isolate that HAS a tag term waits for the map — the colo's copy, or one KV read — before its
+// tree is written. A search without one never asks (parser/index.ts DeferredTagParse), and every tag
+// search after the first reads the isolate's copy.
 
 import { EMPTY_TAG_ALIASES, type TagAliasTables } from "../parser/card-query-nodes";
 import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";

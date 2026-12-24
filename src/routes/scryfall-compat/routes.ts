@@ -611,8 +611,9 @@ export async function cardsSearchHandler(
 	// `is:split` into `layout:split`, and only one of those two forces the extras gate.
 	let expandedDerivedTerms: readonly ExpandedDerivedTerm[] = [];
 	try {
-		const parsed = parser.parseWithDirectives(policy.query, await ctx.tagAliases(), SCRYFALL_LEX);
-		filterTree = parsed.tree;
+		const parsed = parser.parseWithDirectives(policy.query, SCRYFALL_LEX);
+		// Reads the build's alias map only for a query with a tag term (DeferredTagParse).
+		filterTree = await parsed.resolveTree(() => ctx.tagAliases());
 		// The policy has already lifted every display option out of the query text (they are not
 		// terms on Scryfall); anything the parser still finds is folded after them.
 		directives = [...policy.directives, ...parsed.directives];
@@ -1169,8 +1170,9 @@ export async function cardsRandomHandler(
 		let loweredRegexTerms: readonly LoweredRegexTerm[] = [];
 		let expandedDerivedTerms: readonly ExpandedDerivedTerm[] = [];
 		try {
-			const parsed = parser.parseWithDirectives(policy.query, await ctx.tagAliases(), SCRYFALL_LEX);
-			tree = parsed.tree;
+			const parsed = parser.parseWithDirectives(policy.query, SCRYFALL_LEX);
+			// Reads the build's alias map only for a query with a tag term (DeferredTagParse).
+			tree = await parsed.resolveTree(() => ctx.tagAliases());
 			// Out of band from the tree for the same two reasons `/cards/search` carries them out of
 			// band: `name:/bolt/` is lowered to a literal and `is:split` is expanded to `layout:split`
 			// before the wire tree exists, and the gate has to tell each pair apart. See extras-gate.ts.
