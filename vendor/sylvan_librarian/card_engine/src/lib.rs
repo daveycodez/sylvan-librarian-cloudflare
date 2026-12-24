@@ -22770,7 +22770,15 @@ const ARCHIVE_MAGIC: [u8; 8] = *b"ATCARDS\0";
 //                cards (`shared_representatives`); this code reading a 2026101003 store would
 //                read an index that is not there. Paired with STORE_CONTENT_GENERATION 96 and
 //                the key packet's shared-artwork flag (no SORT_KEY_VERSION: no key changes).
-const ARCHIVE_FORMAT_VERSION: u32 = 2026101004;
+//   2026122401 — EVERY FACE'S RULES TEXT IS ITS OWN (LOCAL PATCH). `oracle_text_lower` strips each
+//                face's reminder text apart, and both it and `oracle_full_lower` keep the place of
+//                a blank face of two (`searched_oracle_text`). No layout moves, so the header
+//                cannot see it: an older reader counts a text's segments against the faces that
+//                HAVE a text (`face_self_names`), so on a card with a blank face it would let `~`
+//                in one face stand for the other's name — `o:/~ is 4/` answered Start Your
+//                Engines! // Max Speed. The new number publishes this store beside the one the
+//                running Worker reads. Paired with STORE_CONTENT_GENERATION 99.
+const ARCHIVE_FORMAT_VERSION: u32 = 2026122401;
 const ARCHIVE_HEADER_LEN: usize = 16;
 
 fn archive_header() -> [u8; ARCHIVE_HEADER_LEN] {

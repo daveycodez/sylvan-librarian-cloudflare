@@ -2521,8 +2521,22 @@ export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
  *      build (transform.rs `commander_role_tags`), so only a rebuild changes it, hence the
  *      generation. The same commit makes `f:`/`legal:` keep restricted cards and stops the parser
  *      deduplicating `f:x restricted:x` — both query-side, no store change.
+ *
+ *   99 (2026-12-24): EVERY FACE'S RULES TEXT IS ITS OWN. The text `o:` searches was the two faces
+ *      joined and THEN stripped of reminder text, so a back face opening with a reminder lost the
+ *      empty line it leaves (`o:/^$/ layout:transform` 128 printings of Scryfall's 275), and the
+ *      join dropped a blank face, separator and all, from what `o:` and `fo:` read
+ *      (`fo:/^$/ layout:transform` 0 of 7). Both counts are for printings before 2026-08-01. Each
+ *      face is stripped apart now and a blank one keeps its place (lib.rs
+ *      `searchable_oracle_text`, `searched_oracle_text`), and both columns are written at build,
+ *      hence the generation.
+ *
+ *      Paired with ARCHIVE_FORMAT_VERSION 2026101004 -> 2026122401, though no layout moves: a
+ *      deploy publishes its store before its Worker, and the running build would have bound `~` in
+ *      one face to a blank face's name (`o:/~ is 4/` answering Start Your Engines! // Max Speed).
+ *      Under a new format it goes on reading its own store (MANIFEST_KEY). No SORT_KEY_VERSION.
  */
-export const STORE_CONTENT_GENERATION = 98;
+export const STORE_CONTENT_GENERATION = 99;
 
 /**
  * Which per-build SIDE BLOBS — and which formats of them — the code publishing a store writes beside

@@ -1340,7 +1340,7 @@ pub(crate) fn self_names_of(name_lower: &str) -> Vec<String> {
 /// The names `~` may stand for, ONE LIST PER JOINED SEGMENT and in the same order.
 ///
 /// The segments come from splitting the stored text on the separator, one a face, blank or not
-/// (`searched_oracle_text`) — or, in a store built before 2026-12-24, one for each face that has a
+/// (`searched_oracle_text`) — or, in a text joined without that care, one for each face that has a
 /// text. When either count matches, each segment gets its own face's names and nothing else, which
 /// is the per-face binding Scryfall has.
 ///
