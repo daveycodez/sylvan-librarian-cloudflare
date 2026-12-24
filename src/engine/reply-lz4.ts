@@ -3,18 +3,20 @@
  *
  * WHAT IS COMPRESSED. A first page of card objects comes back from each sibling as one key packet of
  * 32–256KiB, most of it JSON that repeats itself. The work a frame costs is the sender's encode and
- * the coordinator's decode. It shipped behind a switch until production had been measured: 2026-12-24,
- * off / on / off over 26 first pages on both accounts, on took 68% off the bytes (72% for a full
- * page of 175) and the median gather of a full page from 256–298ms to 96ms on DeckGen and 61–64ms to
- * 32ms on the free account, for about 2ms more CPU a search summed over the objects, which was
- * within the noise. Pages of a few cards, whose replies are mostly under the bound, did not change.
+ * the coordinator's decode. It shipped behind a switch until production had been measured (2026-12-24,
+ * off / on / off over 26 first pages, both accounts): 68% fewer bytes of key packets, each query
+ * weighing the same, and 72% fewer for a full page of 175, whose median gather went from 256–298ms
+ * to 96ms on DeckGen and 61–64ms to 32ms on the free account. CPU there, summed over the objects,
+ * was about 2ms a search higher, on too few minutes to tell that from none (95%: -0.3 to +4.9ms).
+ * Small pages sent 7% fewer bytes, most of their replies being under the bound, and showed no clear
+ * change in latency.
  *
  * HOW IT IS NEGOTIATED. The coordinator names the encoding in the ask (`RowShaping.accept`), and a
  * reply that used it says so (`SearchKeysReply.encoding`); the bytes are never inspected to find
- * out. A sibling on a build before this ignores `accept` and answers raw; a coordinator on one never
- * sends it, so it is never sent a frame. The ask travels inside the shaping, so the retry, the
- * hedge, the neighbour's copy and a split gather's relay all repeat it, and a frame crosses the
- * relay as it was sent.
+ * out. A sibling on a build from before LZ4 ignores `accept` and answers raw. A coordinator on one,
+ * or on a build whose switch was off, never sends it, so it is never sent a frame. The ask travels
+ * inside the shaping, so the retry, the hedge, the neighbour's copy and a split gather's relay all
+ * repeat it, and a frame crosses the relay as it was sent.
  *
  * WHAT STAYS RAW: this object's own partition, every page but the first, row and column shapes (a CSV
  * page's among them, csv-page.ts), the deep-page probe, phase 2, a packet with no rows in it or

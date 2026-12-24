@@ -2582,8 +2582,9 @@ describe("LZ4 on a gather's card replies (reply-lz4.ts)", () => {
 	});
 	type Shaping = Parameters<typeof encodeReply>[2];
 
-	/** The coordinator engine-oc-p0, eleven siblings, and apac-se's copies of them. */
-	function twelve({ cold = false, old = [] as number[], stuck = -1, pushed = MANIFEST, damaged = 0 } = {}) {
+	/** The coordinator engine-oc-p0, eleven siblings, and apac-se's copies of them. The `preLz4` ones are
+	 * on a build that never heard of the encoding, so they ignore the ask. */
+	function twelve({ cold = false, preLz4 = [] as number[], stuck = -1, pushed = MANIFEST, damaged = 0 } = {}) {
 		gatherStore = {
 			ownLoad: Promise.resolve(),
 			loaded: !cold,
@@ -2606,7 +2607,7 @@ describe("LZ4 on a gather's card replies (reply-lz4.ts)", () => {
 				}
 				const packed = packet(p, inline);
 				const reply = {
-					...(old.includes(p) ? { packed } : encodeReply(packed, inline, shaping, lz4Codec.encode)),
+					...(preLz4.includes(p) ? { packed } : encodeReply(packed, inline, shaping, lz4Codec.encode)),
 					storeKey: `card-store-v1-7-p${p}.store`,
 					sortKeyVersion: 1,
 					shape: shaping.shape,
@@ -2697,8 +2698,8 @@ describe("LZ4 on a gather's card replies (reply-lz4.ts)", () => {
 		expect(lz4Runs).toEqual({ encoded: WIDTH - 1, decoded: WIDTH - 1 });
 	});
 
-	test("while a deploy is rolling: siblings on the build before answer raw, and the page is the same", async () => {
-		const { encodings, page } = twelve({ old: [2, 5, 11] });
+	test("beside siblings on a build from before LZ4: they answer raw, and the page is the same", async () => {
+		const { encodings, page } = twelve({ preLz4: [2, 5, 11] });
 		expect(await page()).toEqual(WHOLE);
 		expect(encodings.filter((e) => e === undefined)).toHaveLength(3);
 		expect(lz4Runs.decoded).toBe(WIDTH - 4);
@@ -2764,8 +2765,8 @@ describe("LZ4 on a gather's card replies (reply-lz4.ts)", () => {
 
 	test("a measured gather reports the bytes that crossed, and the rows as decoded (gather-telemetry.ts)", async () => {
 		const everySibling = Array.from({ length: WIDTH - 1 }, (_, i) => i + 1);
-		const measured = async (old: number[]) => {
-			const { engine } = twelve({ old });
+		const measured = async (preLz4: number[]) => {
+			const { engine } = twelve({ preLz4 });
 			const got = await engine.gatherScryfallSearch({ ...OPTS, measureGather: true }, "https://x");
 			expect(new TextDecoder().decode(got.cardsBytes)).toBe(WHOLE.bytes);
 			return Object.fromEntries((got.gatherReport ?? "").split(" ").map((f) => f.split("="))) as Record<string, string>;
