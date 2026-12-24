@@ -35,8 +35,8 @@ export function fnv1a64OracleId(oracleId: string): bigint {
 	for (let i = 0; i < lowered.length; i++) {
 		lo ^= lowered.charCodeAt(i);
 		// (hi:lo) * (2^40 + 0x1b3) mod 2^64. The 2^40 term is lo << 8 in the high half; the low half's
-		// product is taken 16 bits at a time, so its carry into the high half is exact and every
-		// intermediate stays an int32.
+		// product is taken 16 bits at a time, so those partial products are int32 and the
+		// carry into the high half is exact. The high half's sum can pass 32 bits; `| 0` reduces it.
 		const low = (lo & 0xffff) * FNV_PRIME_LOW;
 		const mid = (lo >>> 16) * FNV_PRIME_LOW + (low >>> 16);
 		hi = (Math.imul(hi, FNV_PRIME_LOW) + (mid >>> 16) + (lo << 8)) | 0;
