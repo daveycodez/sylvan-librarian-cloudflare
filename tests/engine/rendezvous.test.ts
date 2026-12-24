@@ -539,7 +539,8 @@ describe("a cold gather wakes every partition at once", () => {
 	/** What each sibling `searchKeys` was told the gather's router vouched for (store-vouch.ts). */
 	const siblingVouches: (string | undefined)[] = [];
 
-	function coldGather(siblingAcquireMs: number) {
+	/** `recorded`: whether this object was ever told of a manifest; if not, only its own load names a width. */
+	function coldGather(siblingAcquireMs: number, recorded = true) {
 		let finishOwnLoad = () => {};
 		const events: string[] = [];
 		gatherStore = {
@@ -576,11 +577,13 @@ describe("a cold gather wakes every partition at once", () => {
 				return { rowsBytes: encodeRowPacket([row(1)]), shape: "rows" };
 			},
 		};
+		if (!recorded) finishOwnLoad();
 		const live = JSON.stringify(WIDE);
 		const storage = {
 			sql: {
 				exec(query: string) {
-					if (query.trim().startsWith("SELECT json FROM live_manifest")) return { toArray: () => [{ json: live }] };
+					if (recorded && query.trim().startsWith("SELECT json FROM live_manifest"))
+						return { toArray: () => [{ json: live }] };
 					return { toArray: () => [] };
 				},
 			},
@@ -666,6 +669,16 @@ describe("a cold gather wakes every partition at once", () => {
 		const { engine } = coldGather(0);
 		const page = await engine.gatherSearchAsJson(OPTS, "rows");
 		expect(page.acquireMs).toBe(900);
+	});
+
+	test("measured, a load that was the only way to learn the width is in the report, and the page's own is as it was", async () => {
+		const { engine, events } = coldGather(0, false);
+		const sampled = { ...OPTS, measureGather: true };
+		const page = (await engine.gatherSearchAsJson(sampled, "rows")) as { acquireMs: number; gatherReport?: string };
+		// Loaded before anyone was asked, so no reply carries it.
+		expect(events).toEqual(["own:load-start", "own:loaded", "p1:searchKeys"]);
+		expect(page.gatherReport).toMatch(/ prep=900 .* load=900 /);
+		expect(page.acquireMs).toBe(0);
 	});
 
 	describe("a cold coordinator at twelve partitions asks all eleven siblings in one wave (sibling-split.ts)", () => {

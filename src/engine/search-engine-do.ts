@@ -1493,7 +1493,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const { gatherPartitions: _, ...opts } = listedOpts;
 		const named = await this.gatherNamed(opts, shaping, trace, meter);
 		if (named !== null) return named;
-		const { width, manifest } = await this.gatherWidth();
+		const { width, manifest } = await this.gatherWidth(meter);
 		// Nothing awaits between this and the fan-out below: the growth must land before any
 		// sibling call is issued, not merely before the load (see reserveOwnStore).
 		if (manifest) this.reserveOwnStore(manifest, width);
@@ -1501,7 +1501,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const clients = this.fullGatherClients(width, trace, manifest, tally);
 		let page = await runTwoPhase(clients, opts, shaping, undefined, meter);
 		// Free when the fan-out included this partition, which it always does at a correct width.
-		await this.engine();
+		await this.engineForGather(meter);
 		const loaded = currentManifest(this.label);
 		if (!loaded || !isPartitionedManifest(loaded)) {
 			rethrowForRpc(
@@ -1553,7 +1553,7 @@ export class SearchEngine extends DurableObject<Env> {
 		// would refuse to load): the list means nothing here, so do not spend a round on it.
 		const loaded = currentManifest(this.label);
 		if (loaded && String(loaded.built_at ?? "") !== list.build) return null;
-		const { width, manifest } = await this.gatherWidth();
+		const { width, manifest } = await this.gatherWidth(meter);
 		if ((partitions[partitions.length - 1] as number) >= width) return null;
 		const clients = this.partitionClients(width, trace, manifest, undefined, meter?.tally);
 		// x23, as in gatherRun: a cold coordinator that is one of the listed partitions grows its
@@ -1606,14 +1606,12 @@ export class SearchEngine extends DurableObject<Env> {
 		const builtAt = opts.namesBuild;
 		// Plainly not a name query: gather at once, never waiting on this object's own store first.
 		if (!builtAt || !mayBeNameOnly(opts.filterTreeJson)) return null;
-		const acquireStart = Date.now();
+		let acquireMs: number;
 		try {
-			await this.engine();
+			acquireMs = await this.engineForGather(meter);
 		} catch {
 			return null;
 		}
-		const acquireMs = Date.now() - acquireStart;
-		meter?.loaded(acquireMs);
 		const partitions = await namesSearchPartitions(this.env, this.loadContext(), opts, builtAt);
 		const loaded = currentManifest(this.label);
 		const width = loaded && isPartitionedManifest(loaded) ? (loaded.partition_count as number) : 0;
@@ -1646,13 +1644,27 @@ export class SearchEngine extends DurableObject<Env> {
 	}
 
 	/**
+	 * Acquire this object's own store as the coordinator, outside its own searchKeys: how long that
+	 * took. No reply carries such a load, so a measured gather is told of it here.
+	 */
+	private async engineForGather(meter: GatherMeter | null): Promise<number> {
+		const started = Date.now();
+		await this.engine();
+		const ms = Date.now() - started;
+		meter?.loaded(ms);
+		return ms;
+	}
+
+	/**
 	 * The partition count to fan out across, without loading this object's store. See gatherRun
 	 * for the order and for why a wrong answer here is caught rather than trusted.
 	 *
 	 * With it, the manifest that named it when this object's own store is NOT loaded — the record
 	 * its load will start from, and what reserveOwnStore sizes the reservation by. Null when warm.
 	 */
-	private async gatherWidth(): Promise<{ width: number; manifest: StoreManifest | null }> {
+	private async gatherWidth(
+		meter: GatherMeter | null = null,
+	): Promise<{ width: number; manifest: StoreManifest | null }> {
 		const loaded = currentManifest(this.label);
 		if (loaded && isPartitionedManifest(loaded)) return { width: loaded.partition_count as number, manifest: null };
 		const own = parseEngineName(this.label)?.partition;
@@ -1666,7 +1678,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const truth = await readManifest(this.env).catch(() => null);
 		if (truth && manifestServableBy(own, truth)) return { width: truth.partition_count as number, manifest: truth };
 		// Nothing names a width. Load, and let gatherRun's check refuse with the precise reason.
-		await this.engine();
+		await this.engineForGather(meter);
 		const after = currentManifest(this.label);
 		if (after && isPartitionedManifest(after)) return { width: after.partition_count as number, manifest: null };
 		rethrowForRpc(new EngineUnavailableError(`${this.label} cannot gather: no manifest names a partition count`));
