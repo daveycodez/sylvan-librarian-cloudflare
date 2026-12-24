@@ -10,6 +10,9 @@
 //! This crate holds the TABLES and nothing that answers a question: what a load builds from a
 //! blob of any format (`NameList`), and how format 3 stores what a format-2 load builds.
 
+use std::cell::OnceCell;
+use std::ops::Range;
+
 use card_engine::{CLASS_EXTRA_GATE, FuzzyProbe, FuzzySignature};
 
 /// Format 1's first line: `<collated>\t<printed>\n` per served pair. Read for autocomplete only —
@@ -52,6 +55,18 @@ pub struct Entry {
     pub flavor_len: u32,
 }
 
+/// Consecutive entries of one partition. Both publishers write the records sorted by partition, so
+/// a list holds one run per partition — the unit a name search works in, since it asks each
+/// partition only whether ANY of its records matches. (Entries in another order would only make
+/// more, shorter runs.)
+pub struct PartitionRun {
+    pub partition: u16,
+    pub entries: Range<usize>,
+    /// The run's entries that carry a flavor key, ascending: the ones a bare name word can match
+    /// without occurring in their collated name.
+    pub flavored: Vec<u32>,
+}
+
 /// The decoded blob: its text, its entries, and what the autocomplete scan precomputes.
 pub struct NameList {
     format: u8,
@@ -76,6 +91,9 @@ pub struct NameList {
     /// Formats 2 and 3: each entry's typo-stage signature (`FuzzyProbe::signature` of its folded
     /// name), so a fuzzy plan scores only the names that can clear the floor (`FuzzyProbe::could_clear`).
     signatures: Vec<FuzzySignature>,
+    /// Built by the first name search ([`runs`](Self::runs)), so a load that only autocompletes,
+    /// plans a fuzzy lookup or converts a format never pays for it.
+    runs: OnceCell<Vec<PartitionRun>>,
 }
 
 /// A little-endian column reader over format 3's tables, refusing to read past the blob.
@@ -246,6 +264,7 @@ impl NameList {
             collated: String::new(),
             collated_starts: Vec::new(),
             signatures: Vec::new(),
+            runs: OnceCell::new(),
         };
         let n = list.len();
         let joined: usize = list.entries.iter().map(|e| (e.collated.1 - e.collated.0) as usize + 1).sum();
@@ -470,7 +489,18 @@ impl NameList {
             return Err("card names blob (format 3): its derived names pass what a u32 offset addresses".to_owned());
         }
         derived.shrink_to_fit();
-        Ok(NameList { format: 3, text, derived, entries, flavor, trigram_counts, collated, collated_starts, signatures })
+        Ok(NameList {
+            format: 3,
+            text,
+            derived,
+            entries,
+            flavor,
+            trigram_counts,
+            collated,
+            collated_starts,
+            signatures,
+            runs: OnceCell::new(),
+        })
     }
 
     /// Whether two lists hold the same tables, read as every question reads them: each entry's
@@ -530,6 +560,24 @@ impl NameList {
         &self.entries
     }
 
+    /// The entries, cut into runs of one partition each, in order.
+    pub fn runs(&self) -> &[PartitionRun] {
+        self.runs.get_or_init(|| {
+            let mut runs: Vec<PartitionRun> = Vec::new();
+            for (i, e) in self.entries.iter().enumerate() {
+                if runs.last().is_none_or(|run| run.partition != e.partition) {
+                    runs.push(PartitionRun { partition: e.partition, entries: i..i, flavored: Vec::new() });
+                }
+                let run = runs.last_mut().expect("a run was just pushed");
+                run.entries.end = i + 1;
+                if e.flavor_len > 0 {
+                    run.flavored.push(i as u32);
+                }
+            }
+            runs
+        })
+    }
+
     /// Every entry's flavor keys: a span into the text and the key's `CLASS_*` bits.
     pub fn flavor(&self) -> &[(u32, u32, u8)] {
         &self.flavor
@@ -586,7 +634,8 @@ impl NameList {
             .collect()
     }
 
-    /// Bytes held: the two strings plus the tables — what a load adds to linear memory.
+    /// Bytes held: the two strings plus the tables — what a load adds to linear memory, and the
+    /// runs once a name search has built them.
     pub fn heap_bytes(&self) -> usize {
         self.text.capacity()
             + self.derived.capacity()
@@ -596,5 +645,9 @@ impl NameList {
             + self.collated.capacity()
             + self.collated_starts.capacity() * std::mem::size_of::<u32>()
             + self.signatures.capacity() * std::mem::size_of::<FuzzySignature>()
+            + self.runs.get().map_or(0, |runs| {
+                runs.capacity() * std::mem::size_of::<PartitionRun>()
+                    + runs.iter().map(|run| run.flavored.capacity() * std::mem::size_of::<u32>()).sum::<usize>()
+            })
     }
 }
