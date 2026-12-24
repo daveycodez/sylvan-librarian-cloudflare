@@ -49,7 +49,7 @@ jobs:
       - run: bun run check
       - run: bun test tests
 
-  # Five jobs side by side, because one after another they took 17 minutes. None
+  # Six jobs side by side, because one after another they took 17 minutes. None
   # needs another's output.
   rust:
     name: rust (${{ matrix.name }})
@@ -62,12 +62,14 @@ jobs:
           # clippy.sh pins its own toolchain (the one upstream CI runs).
           - name: clippy
             run: CLIPPY_FORCE=1 scripts/clippy.sh
-          # `cargo test --workspace` in three parts. The last one is everything the
-          # other two are not, so a new crate is tested without being listed here.
+          # `cargo test --workspace` in four parts. The last one is everything the
+          # others are not, so a new crate is tested without being listed here.
           - name: test engine
             run: scripts/with-rust.sh cargo test --profile fast-native -p card_engine
-          - name: test builder
-            run: scripts/with-rust.sh cargo test --profile fast-native -p sylvan-store-builder
+          - name: test builder 1
+            run: scripts/test-builder-half.sh 1 --profile fast-native
+          - name: test builder 2
+            run: scripts/test-builder-half.sh 2 --profile fast-native
           - name: test rest
             run: >-
               scripts/with-rust.sh cargo test --profile fast-native --workspace
