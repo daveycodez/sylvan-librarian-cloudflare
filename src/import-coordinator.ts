@@ -1203,7 +1203,7 @@ export class ImportCoordinator extends DurableObject<Env> {
 							? `${superseder.name} (archive format/content generation)`
 							: `${superseder.name} (epoch ${superseder.epoch}) holds the upload lease`
 			} after this coordinator (${this.metaGet("coordinator_name") ?? LEGACY_COORDINATOR_NAME}, epoch ` +
-				`${this.metaGet("coordinator_epoch") ?? 0}); retiring its staging and publishing nothing`,
+				`${this.metaGet("coordinator_epoch") ?? 0}); retiring its staging and publishing nothing more`,
 		);
 		this.ctx.storage.transactionSync(() => {
 			this.metaSet("superseded_by", superseder.name);
@@ -5815,6 +5815,11 @@ export class ImportCoordinator extends DurableObject<Env> {
 		const slices = Number(this.metaGet("purge_slices") ?? 0);
 		const ms = Date.now() - Number(this.metaGet("purge_started_ms") ?? t0);
 		let next = "";
+		// The upload lease of a run that only met other code: no run replaced it, so nobody else will
+		// give it back. BEFORE the phase goes idle: an object reset during this KV call must find the
+		// retire still to finish — an idle phase under a `running` record answers no alarm, kick or
+		// release again.
+		if (scope === "retire" && this.metaGet("superseded_kind") === "code") await this.releasePublishing();
 		this.ctx.storage.transactionSync(() => {
 			if (scope === "reset") {
 				this.metaSet("phase", "listing");
@@ -5833,7 +5838,7 @@ export class ImportCoordinator extends DurableObject<Env> {
 				next = `re-aggregating partition ${pp?.partition}`;
 			} else if (scope === "retire") {
 				this.metaSet("phase", "idle");
-				next = `retired: superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}, published nothing`;
+				next = `retired: superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}, publishing nothing more`;
 			} else if (pp) {
 				const isLast = pp.partition === pp.partitions.length - 1;
 				if (isLast) {
@@ -5852,9 +5857,8 @@ export class ImportCoordinator extends DurableObject<Env> {
 		console.log(`Staging purged (${scope}) in ${slices} slice(s), ${ms}ms; ${next}`);
 		if (scope === "retire") {
 			// Terminal, like failRun — but NOT failRun: the publishing marker it releases now belongs
-			// to the run that replaced this one. Except when only the code changed: no run did.
+			// to the run that replaced this one (or was given back above, when only the code changed).
 			const kind = this.metaGet("superseded_kind");
-			if (kind === "code") await this.releasePublishing();
 			const run = await this.getRun();
 			await this.storePut("run", {
 				...run,

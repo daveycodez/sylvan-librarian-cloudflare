@@ -10,7 +10,9 @@ import "./shims";
 import { FakeKV, MeteredStorage } from "./storage";
 
 const { ImportCoordinator } = await import("../../src/import-coordinator");
-const { ARCHIVE_FORMAT_VERSION, STORE_CONTENT_GENERATION } = await import("../../src/engine/store-kv");
+const { ARCHIVE_FORMAT_VERSION, PUBLISHING_KEY, STORE_CONTENT_GENERATION } = await import("../../src/engine/store-kv");
+const { encodeUploadLease } = await import("../../src/engine/kv-retention");
+const { LEGACY_COORDINATOR_NAME } = await import("../../src/import-watchdog");
 const { BULK_REFRESH_REASON } = await import("../../src/import-bulk-trigger");
 
 type Coordinator = { fetch(request: Request): Promise<Response>; alarm(): Promise<void> };
@@ -45,6 +47,47 @@ async function resume(change: (storage: MeteredStorage) => void) {
 	return { recorded: recorded[0]?.value, after, armed, again, released: storage.deleteAllCalls > 0 };
 }
 
+/**
+ * The object is reset while a retire waits on KV for its upload lease: a new instance over the same
+ * storage gets the platform's retry of that alarm. Returns the run's state and what stayed in KV.
+ */
+async function resetDuringRelease() {
+	const kv = new FakeKV();
+	const storage = new MeteredStorage();
+	const ctx = { storage, abort: (why?: string) => Promise.reject(new Error(`ctx.abort: ${why}`)) };
+	const env = { STORE_KV: kv, SCRYFALL_API_URL: "http://127.0.0.1:9" };
+	const instance = () =>
+		new (ImportCoordinator as unknown as new (c: unknown, e: unknown) => Coordinator)(ctx, env);
+	const first = instance();
+	await first.fetch(new Request("https://coordinator/start-import?reason=cron"));
+	// Mid-upload under other code: a family stamped, and its lease held.
+	storage.db.run("DELETE FROM meta WHERE key = 'run_code'");
+	storage.db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('built_at', '1700000000')");
+	await kv.put(PUBLISHING_KEY, encodeUploadLease({ built_at: "1700000000", owner: LEGACY_COORDINATOR_NAME, epoch: 0 }));
+
+	const read = kv.get.bind(kv);
+	const stalled = new Promise<void>((reached) => {
+		kv.get = ((key: string, ...rest: []) => {
+			if (key !== PUBLISHING_KEY) return read(key, ...rest);
+			reached();
+			return new Promise(() => {});
+		}) as typeof kv.get;
+	});
+	await storage.deleteAlarm();
+	void first.alarm();
+	await stalled;
+	kv.get = read;
+
+	const second = instance();
+	await second.alarm();
+	const response = await second.fetch(new Request("https://coordinator/status"));
+	return {
+		state: ((await response.json()) as { state: string }).state,
+		lease: await kv.get(PUBLISHING_KEY),
+		armed: (await storage.getAlarm()) !== null,
+	};
+}
+
 const setCode = (code: string) => (s: MeteredStorage) => {
 	s.db.run("UPDATE meta SET value = ? WHERE key = 'run_code'", [code]);
 };
@@ -57,6 +100,7 @@ const results = {
 	format: await resume(setCode(`${ARCHIVE_FORMAT_VERSION - 1}/${STORE_CONTENT_GENERATION}`)),
 	generation: await resume(setCode(`${ARCHIVE_FORMAT_VERSION}/${STORE_CONTENT_GENERATION - 1}`)),
 	unrecorded: await resume((s) => s.db.run("DELETE FROM meta WHERE key = 'run_code'")),
+	reset: await resetDuringRelease(),
 };
 log(JSON.stringify(results));
 process.exit(0);

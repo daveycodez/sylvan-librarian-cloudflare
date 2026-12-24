@@ -39,6 +39,7 @@ import {
 	projectedGbSeconds,
 	RETRIES_RESET_ROWS_READ_ADDED,
 	RETRIES_RESET_ROWS_WRITTEN_SAVED,
+	RUN_CODE_ROWS_READ_ADDED,
 	TOLL_2026_08_28,
 } from "../../src/import-budget";
 
@@ -168,11 +169,14 @@ describe("what the merged rows cost the row meters", () => {
 		// And the `retries` reset, written only when a retry was recorded: one read to see.
 		expect(RETRIES_RESET_ROWS_WRITTEN_SAVED).toBe(1);
 		expect(RETRIES_RESET_ROWS_READ_ADDED).toBe(1);
+		// And `run_code`, read to see whether other code started the run (2026-12-24).
+		expect(RUN_CODE_ROWS_READ_ADDED).toBe(1);
 		expect(FIXED_ROWS_READ_PER_ALARM).toBe(
 			TOLL_2026_08_28.read -
 				MERGED_METERS_ROWS_READ_SAVED -
 				MERGED_DAY_METERS_ROWS_READ_SAVED +
-				RETRIES_RESET_ROWS_READ_ADDED,
+				RETRIES_RESET_ROWS_READ_ADDED +
+				RUN_CODE_ROWS_READ_ADDED,
 		);
 		expect(FIXED_ROWS_WRITTEN_PER_ALARM).toBe(
 			TOLL_2026_08_28.written -
