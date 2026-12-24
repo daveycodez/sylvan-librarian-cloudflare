@@ -81,14 +81,7 @@ import { nameReplySettles } from "./name-settle";
 import { probePlacement } from "./placement";
 import { ENGINE_SHED_ERROR, SIBLING_CALL_DEADLINE_MS, siblingCall, withDeadline } from "./remote-engine";
 import { BURST_MEMORY_MS, foldWidthAnnouncement } from "./shard-controller";
-import {
-	type CrossTarget,
-	HedgePhase,
-	hedgeNeighbourOf,
-	PhaseBuild,
-	siblingHedgeLine,
-	siblingMemoryOf,
-} from "./sibling-hedge";
+import { type CrossTarget, HedgePhase, hedgeNeighbourOf, siblingHedgeLine, siblingMemoryOf } from "./sibling-hedge";
 import { SiblingLimiter, type SiblingLoad } from "./sibling-limit";
 import { type GroupedKeys, planSplit, type SearchKeysGroupReply, splitClients } from "./sibling-split";
 import {
@@ -142,6 +135,7 @@ import {
 	STALE_MODULUS_MARKER,
 	StaleModulusError,
 } from "./types";
+import { GatherEvidence, GroupCall, GroupDesk, warmSplitArm, warmSplitPlan } from "./warm-split";
 
 /**
  * `/cards/*` replies, wrapped so `instrumented` has an object to spread telemetry over. A bare
@@ -262,6 +256,8 @@ export class SearchEngine extends DurableObject<Env> {
 	private readonly siblingLoad: SiblingLoad = { open: 0, queued: 0 };
 	/** Gathers awaiting their siblings here, for the slow-gather line only (never a load signal). */
 	private inFlightGathers = 0;
+	/** The warm split's group calls sent and not yet started (warm-split.ts). */
+	private readonly groupDesk = new GroupDesk();
 	/** Arrivals per second, for the request-RATE the shard controller gates
 	 * expansion on. Rate is the cause-side measurement: latency rises for
 	 * reasons sharding cannot fix (KV slowness, network, a noisy neighbour),
@@ -1084,16 +1080,17 @@ export class SearchEngine extends DurableObject<Env> {
 		// for both phases of the gather these clients serve (and for a split gather's call to its
 		// own second invocation, which is passed the same one: see fullGatherClients).
 		limiter: SiblingLimiter = new SiblingLimiter(this.siblingLoad),
+		// What the gather has learnt so far: shared by both invocations of a warm split (warm-split.ts).
+		evidence: GatherEvidence = new GatherEvidence(),
 	): PartitionClient[] {
 		// x53: a call still out when its phase's other calls have long answered is sent once more —
 		// see sibling-hedge.ts. One phase per method: the calls judged against each other.
-		const phases = { searchKeys: new HedgePhase(), fetchRows: new HedgePhase() };
+		const phases = { searchKeys: new HedgePhase(Date.now, evidence.keys), fetchRows: new HedgePhase() };
 		// x55: what this isolate already knows about each sibling (awake? is this isolate's path the
 		// stuck one?), the build this region's phase-1 answers name, and which partitions' keys the
 		// neighbour supplied.
 		const memory = siblingMemoryOf(this.label);
-		const pinned = new PhaseBuild();
-		const keysFromNeighbour = new Set<number>();
+		const { build: pinned, keysFromNeighbour } = evidence;
 		const ownBuild = () => {
 			const built = String(currentManifest(this.label)?.built_at ?? "");
 			return built === "" ? undefined : built;
@@ -1167,7 +1164,7 @@ export class SearchEngine extends DurableObject<Env> {
 							mayBeWaking: () => memory.mayBeWaking(partition, Date.now()),
 							cooling: () => memory.cooling(partition, Date.now()),
 							cross: hedging.cross,
-							free: () => limiter.free,
+							free: () => evidence.keys.free(limiter),
 							// The other gathers this object is coordinating: at SIBLING_HEDGE_BUSY_GATHERS a
 							// late sibling is queued behind them all, and is asked of the neighbour instead.
 							// (A split gather's second invocation is not counted in inFlightGathers, so
@@ -1344,6 +1341,63 @@ export class SearchEngine extends DurableObject<Env> {
 	}
 
 	/**
+	 * A warm full gather's first page, when it is in the WARM_SPLIT_EXPERIMENT trial (warm-split.ts):
+	 * its clients, and `end` to call when the gather is over. Null, and nothing done, otherwise.
+	 */
+	private warmTrial(
+		width: number,
+		trace: SiblingCallTiming[],
+	): { clients: PartitionClient[]; end: (answered: boolean) => void } | null {
+		const plan = warmSplitPlan(width, parseEngineName(this.label)?.partition);
+		const arm = plan === null ? null : warmSplitArm(this.env);
+		if (plan === null || arm === null) return null;
+		const started = Date.now();
+		const limiter = new SiblingLimiter(this.siblingLoad);
+		const evidence = new GatherEvidence(width - 1);
+		type SelfStub = {
+			searchKeysGroup(...args: Parameters<SearchEngine["searchKeysGroup"]>): Promise<SearchKeysGroupReply>;
+		};
+		let group: GroupCall | null = null;
+		const clients =
+			arm === "control"
+				? this.partitionClients(width, trace, null, limiter)
+				: splitClients(
+						this.partitionClients(width, trace, null, limiter, evidence),
+						plan.grouped,
+						(opts, inlineRows, shaping) => {
+							const { shape, baseUrl } = shaping;
+							group = new GroupCall(this.groupDesk, evidence, (ticket) =>
+								limiter.run(() =>
+									siblingCall(
+										`grouped searchKeys (${plan.grouped.join(",")})`,
+										() => ownStub(this.env, this.ctx.id) as unknown as SelfStub,
+										(self) => self.searchKeysGroup(opts, inlineRows, { shape, baseUrl }, plan.grouped, width, ticket),
+									),
+								),
+							);
+							return group.ask();
+						},
+						(entry) => {
+							if (entry.timing) trace.push(entry.timing);
+						},
+					);
+		return {
+			clients,
+			end: (answered) => {
+				group?.close();
+				// The trial's own result, for split and control alike. Only enrolled gathers log it.
+				console.log(
+					`[${this.label}] warm split trial: arm=${arm} group=${group?.outcome ?? "none"} ` +
+						`ms=${Date.now() - started} answered=${answered ? "yes" : "no"} ` +
+						`rows_calls=${trace.filter((c) => c.method === "fetchRows").length} ` +
+						`hedged=${trace.filter((c) => c.hedge).length} ` +
+						`wake=${trace.reduce((max, c) => Math.max(max, c.acquireMs), 0)} inflight=${this.inFlightGathers - 1}`,
+				);
+			},
+		};
+	}
+
+	/**
 	 * The second invocation of a split gather (sibling-split.ts): ask `partitions` — siblings of this
 	 * object, never itself — for their phase-1 keys exactly as the gather would have, through a
 	 * gather's own clients (limiter, hedges, neighbour, retry), and hand back each reply with the
@@ -1351,6 +1405,10 @@ export class SearchEngine extends DurableObject<Env> {
 	 *
 	 * Refuses a width this object does not gather at, or a partition outside it: the caller then asks
 	 * every partition itself.
+	 *
+	 * `ticket` is a warm split's (warm-split.ts): the calls are judged against the whole gather's, and
+	 * the replies are left on the ticket. One that is no longer there means the coordinator has
+	 * stopped waiting, so nobody is asked.
 	 */
 	async searchKeysGroup(
 		opts: EngineSearchOptions,
@@ -1358,6 +1416,7 @@ export class SearchEngine extends DurableObject<Env> {
 		shaping: RowShaping,
 		partitions: number[],
 		width: number,
+		ticket?: string,
 	): Promise<SearchKeysGroupReply> {
 		const own = parseEngineName(this.label)?.partition;
 		const { width: here, manifest } = await this.gatherWidth();
@@ -1366,20 +1425,23 @@ export class SearchEngine extends DurableObject<Env> {
 				new Error(`${this.label} gathers at ${here} partitions; cannot ask ${partitions.join(",")} of ${width}`),
 			);
 		}
+		const taken = ticket === undefined ? null : this.groupDesk.take(ticket);
+		if (ticket !== undefined && taken === null) return { calls: [] };
 		const trace: SiblingCallTiming[] = [];
-		const clients = this.partitionClients(width, trace, manifest);
+		const clients = this.partitionClients(width, trace, manifest, undefined, taken?.evidence);
 		const settled = await Promise.allSettled(
 			partitions.map((p) => (clients[p] as PartitionClient).searchKeys(opts, inlineRows, shaping)),
 		);
-		return {
-			calls: settled.map((outcome, i): GroupedKeys => {
-				const partition = partitions[i] as number;
-				const timing = trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;
-				return outcome.status === "fulfilled"
-					? { partition, ok: true, reply: outcome.value, timing }
-					: { partition, ok: false, error: String(outcome.reason), timing };
-			}),
-		};
+		const calls = settled.map((outcome, i): GroupedKeys => {
+			const partition = partitions[i] as number;
+			const timing = trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;
+			return outcome.status === "fulfilled"
+				? { partition, ok: true, reply: outcome.value, timing }
+				: { partition, ok: false, error: String(outcome.reason), timing };
+		});
+		if (taken === null) return { calls };
+		taken.calls = calls;
+		return { calls: [] };
 	}
 
 	/**
@@ -1461,7 +1523,14 @@ export class SearchEngine extends DurableObject<Env> {
 		// Nothing awaits between this and the fan-out below: the growth must land before any
 		// sibling call is issued, not merely before the load (see reserveOwnStore).
 		if (manifest) this.reserveOwnStore(manifest, width);
-		let page = await runTwoPhase(this.fullGatherClients(width, trace, manifest), opts, shaping);
+		// Warm (`manifest` is null) and page one: in the split trial, when it is on.
+		const trial = manifest === null && opts.offset === 0 ? this.warmTrial(width, trace) : null;
+		let page: GatheredPage | null = null;
+		try {
+			page = await runTwoPhase(trial?.clients ?? this.fullGatherClients(width, trace, manifest), opts, shaping);
+		} finally {
+			trial?.end(page !== null);
+		}
 		// Free when the fan-out included this partition, which it always does at a correct width.
 		await this.engine();
 		const loaded = currentManifest(this.label);

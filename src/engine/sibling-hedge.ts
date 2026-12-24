@@ -496,17 +496,67 @@ export interface HedgeOptions<T> {
 class HedgeNotSentError extends Error {}
 
 /**
+ * What a phase's calls are judged against. Plain data, so a gather split over two invocations of one
+ * object can give both HedgePhases the same one (warm-split.ts); each keeps its own timers and slots.
+ */
+export class HedgeEvidence {
+	/** How long each un-hedged call that has answered took. */
+	readonly answers: number[] = [];
+	/** Calls sent, not yet landed, and not yet hedged: the ones a hedge's slot may still be needed for. */
+	unhedged = 0;
+	/** Calls sent and not yet settled, hedges included. */
+	open = 0;
+	private sent = 0;
+
+	/** `siblings`: how many the whole gather asks, when no one phase issues all of its calls. A call
+	 * asked again is then not counted again. */
+	constructor(private readonly siblings?: number) {}
+
+	noteIssued(): void {
+		this.sent += 1;
+	}
+
+	get issued(): number {
+		return this.siblings ?? this.sent;
+	}
+
+	/**
+	 * Slots free as the hedge rule should count them. The rule sends a late call straight to the
+	 * neighbour when one gather's six slots cannot hold two hedges for each; a gather with two
+	 * limiters has more room, and must not read that as fewer calls being stuck.
+	 */
+	free(limiter: { readonly free: number; readonly limit: number }): number {
+		return Math.min(limiter.free, limiter.limit - this.open);
+	}
+
+	/** Count `call`, just sent, as open until it settles. */
+	track<T>(call: Promise<T>): Promise<T> {
+		this.open += 1;
+		const settled = () => {
+			this.open -= 1;
+		};
+		call.then(settled, settled);
+		return call;
+	}
+}
+
+/**
  * The sibling calls of one phase of one gather (its searchKeys, or its fetchRows): they are issued
  * together, so each is judged against the others.
  */
 export class HedgePhase {
-	private issued = 0;
-	/** How long each un-hedged call that has answered took. */
-	private readonly answers: number[] = [];
-	/** Calls sent, not yet landed, and not yet hedged: the ones a hedge's slot may still be needed for. */
-	private unhedged = 0;
+	private readonly answers: number[];
 
-	constructor(private readonly now: () => number = Date.now) {}
+	constructor(
+		private readonly now: () => number = Date.now,
+		private readonly evidence = new HedgeEvidence(),
+	) {
+		this.answers = evidence.answers;
+	}
+
+	private get issued(): number {
+		return this.evidence.issued;
+	}
 
 	/**
 	 * Run one sibling call. `send` issues it — once at once, and once more if the call is hedged to
@@ -523,7 +573,7 @@ export class HedgePhase {
 		schedule: (task: () => Promise<T>) => Promise<T> = (task) => task(),
 		options: HedgeOptions<T> = {},
 	): Promise<HedgedCall<T>> {
-		this.issued += 1;
+		this.evidence.noteIssued();
 		const scheduleHedge = options.scheduleHedge ?? schedule;
 		return new Promise<HedgedCall<T>>((resolve) => {
 			const call = {
@@ -585,7 +635,7 @@ export class HedgePhase {
 							...(away ? { away } : {}),
 						};
 					then?.();
-					return target ? target.send() : send();
+					return this.evidence.track(target ? target.send() : send());
 				}).then((value) => {
 					if (target) {
 						let refused: string | null;
@@ -627,7 +677,7 @@ export class HedgePhase {
 					const target = coolTarget();
 					if (target) {
 						call.asked = true;
-						this.unhedged -= 1;
+						this.evidence.unhedged -= 1;
 						const sorted = [...this.answers].sort((a, b) => a - b);
 						const peerMedianMs = sorted[Math.floor((sorted.length - 1) / 2)] as number;
 						hedge({ answered: this.answers.length, issued: this.issued, peerMedianMs }, target, true, undefined, true);
@@ -652,7 +702,7 @@ export class HedgePhase {
 					return;
 				}
 				call.asked = true;
-				this.unhedged -= 1;
+				this.evidence.unhedged -= 1;
 				const target = tuning.crossRegion ? (options.cross?.() ?? null) : null;
 				// A busy coordinator or a slow phase: the sibling is late because it is queued, and a
 				// second call would queue behind the first (SIBLING_HEDGE_BUSY_GATHERS). The neighbour
@@ -666,7 +716,7 @@ export class HedgePhase {
 				// be hedged. When the limiter cannot give that, the neighbour alone is asked: its
 				// answer frees the slot in a round trip, where a second call that sticks holds it.
 				const slots = options.free?.() ?? Number.POSITIVE_INFINITY;
-				if (target && (!same || slots < 2 * (this.unhedged + 1))) {
+				if (target && (!same || slots < 2 * (this.evidence.unhedged + 1))) {
 					hedge(seen, target, true, undefined, false, away ?? undefined);
 				} else if (same) {
 					hedge(seen, null, false, () => {
@@ -681,17 +731,17 @@ export class HedgePhase {
 
 			schedule(() => {
 				call.sentAt = this.now();
-				this.unhedged += 1;
+				this.evidence.unhedged += 1;
 				if (tuning.enabled || tuning.crossRegion) {
 					const cooled = tuning.crossRegion && (options.cooling?.() ?? false);
 					timer = setTimeout(consider, cooled ? tuning.coolingFloorMs : tuning.floorMs);
 				}
-				const sent = send();
+				const sent = this.evidence.track(send());
 				// Registered before the limiter's own continuation, so it runs before the slot is
 				// handed on: a hedge waiting for THIS slot sees that the call has landed.
 				const landed = () => {
 					call.landed = true;
-					if (!call.asked) this.unhedged -= 1;
+					if (!call.asked) this.evidence.unhedged -= 1;
 					clearTimeout(timer);
 					clearTimeout(crossTimer);
 				};

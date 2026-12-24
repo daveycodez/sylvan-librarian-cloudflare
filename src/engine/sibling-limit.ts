@@ -54,7 +54,7 @@ export class SiblingLimiter {
 
 	constructor(
 		private readonly load: SiblingLoad = { open: 0, queued: 0 },
-		private readonly limit = SIBLING_CALLS_AT_ONCE,
+		readonly limit = SIBLING_CALLS_AT_ONCE,
 	) {}
 
 	/** This gather's calls sent and not yet settled. */

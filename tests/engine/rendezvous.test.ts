@@ -2098,3 +2098,379 @@ describe("an abandoned object gives its storage back only when nobody is calling
 		expect(acquire.slice(0, 120)).toContain("lastServedAt.set(this.label, Date.now());");
 	});
 });
+
+describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMENT enrols it (warm-split.ts)", () => {
+	const WIDTH = 12;
+	const row = (p: number) => new TextEncoder().encode(`{"name":"p${p}"}`);
+	const storeKey = (p: number, build = "7") => `card-store-v1-${build}-p${p}.store`;
+	const OPTS = { filterTreeJson: "{}", unique: "printing", orderby: "name", limit: 20, offset: 0, fields: ["name"] };
+	const GROUP = [6, 7, 8, 9, 10, 11];
+	const SIBLINGS = Array.from({ length: WIDTH - 1 }, (_, i) => i + 1);
+	const wholePage = (width: number) => `[${Array.from({ length: width }, (_, p) => `{"name":"p${p}"}`).join(",")}]`;
+
+	/** The warm coordinator engine-oc-p0, its siblings, and the neighbour region's (apac-se). */
+	function region(experiment?: string, width = WIDTH) {
+		const at = {
+			/** Siblings whose keys calls hang until `release`, for searches with the OPTS filter. */
+			stuck: new Set<number>(),
+			/** Siblings that carry no rows with their keys, so the page owes them a fetchRows. */
+			bare: new Set<number>(),
+			/** Siblings whose first keys call throws, or answers from build 6, or in sort-key version 2. */
+			failing: new Set<number>(),
+			behind: new Set<number>(),
+			reversioned: new Set<number>(),
+			neighbourBuild: "7",
+			keys: [] as number[],
+			rows: [] as number[],
+			neighbour: [] as string[],
+			groups: [] as number[][],
+			open: 0,
+			peak: 0,
+			released: false,
+			release: () => {},
+			/** What happens to the coordinator's call to itself; `run` is the second invocation. */
+			self: (run: () => Promise<unknown>): Promise<unknown> => run(),
+		};
+		const released = new Promise<void>((resolve) => {
+			at.release = () => {
+				at.released = true;
+				resolve();
+			};
+		});
+		const packet = (p: number, inline: number) =>
+			encodeKeyPacket({
+				total: 1,
+				entries: [{ key: new Uint8Array([p + 1]), vpid: 0 }],
+				inlineRows: inline > 0 && !at.bare.has(p) ? [row(p)] : [],
+			});
+		const partitions = Array.from({ length: width }, (_, p) => ({
+			store_key: storeKey(p),
+			store_bytes: 10,
+			chunk_count: 1,
+			card_count: 1,
+		}));
+		gatherStore = {
+			ownLoad: Promise.resolve(),
+			loaded: true,
+			ownLoadMs: 0,
+			events: [],
+			manifest: {
+				store_key: "card-store-v1-7.store",
+				store_bytes: 10 * width,
+				built_at: "7",
+				card_count: width,
+				partition_count: width,
+				format_version: ARCHIVE_FORMAT_VERSION,
+				partitions,
+			},
+			ops: {
+				storeKey: storeKey(0),
+				sortKeyVersion: () => 1,
+				queryKeys: () => packet(0, 0),
+				fetchRows: () => encodeRowPacket([row(0)]),
+			},
+		};
+		const sibling = (p: number) => ({
+			async searchKeys(opts: { filterTreeJson: string }, inline: number, shaping: { shape: string }) {
+				const first = !at.keys.includes(p);
+				const held = at.stuck.has(p) && opts.filterTreeJson === OPTS.filterTreeJson;
+				at.keys.push(p);
+				at.peak = Math.max(at.peak, ++at.open);
+				try {
+					if (first && at.failing.has(p)) throw new Error("query failed");
+					await (held ? released : new Promise((resolve) => setTimeout(resolve, 2)));
+				} finally {
+					at.open--;
+				}
+				return {
+					packed: packet(p, inline),
+					storeKey: storeKey(p, first && at.behind.has(p) ? "6" : "7"),
+					sortKeyVersion: at.reversioned.has(p) ? 2 : 1,
+					shape: shaping.shape,
+					acquireMs: 0,
+				};
+			},
+			async fetchRows() {
+				at.rows.push(p);
+				return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows" };
+			},
+		});
+		const neighbour = (p: number) => ({
+			async searchKeys(_opts: unknown, inline: number, shaping: { shape: string }) {
+				at.neighbour.push(`keys:${p}`);
+				return {
+					packed: packet(p, inline),
+					storeKey: storeKey(p, at.neighbourBuild),
+					sortKeyVersion: 1,
+					shape: shaping.shape,
+					acquireMs: 0,
+				};
+			},
+			async fetchRows() {
+				at.neighbour.push(`rows:${p}`);
+				return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows" };
+			},
+		});
+		const selfId = { name: "engine-oc-p0" };
+		type Gatherer = {
+			gatherSearchAsJson(o: unknown, shape: string): Promise<{ totalCards: number; cardsBytes: Uint8Array }>;
+			searchKeysGroup(...args: unknown[]): Promise<unknown>;
+			groupDesk: { size: number };
+		};
+		const env = {
+			WARM_SPLIT_EXPERIMENT: experiment,
+			SEARCH_ENGINE: {
+				idFromName: (name: string) => name,
+				get: (id: string | typeof selfId) => {
+					if (id === selfId) {
+						return {
+							searchKeysGroup: (...args: unknown[]) => {
+								at.groups.push(args[3] as number[]);
+								return at.self(() => engine.searchKeysGroup(...args));
+							},
+						};
+					}
+					const p = Number((id as string).slice((id as string).lastIndexOf("-p") + 2));
+					return (id as string).startsWith("engine-oc-p") ? sibling(p) : neighbour(p);
+				},
+			},
+		};
+		const storage = { sql: { exec: () => ({ toArray: () => [] }) } };
+		const engine = new SearchEngine(
+			{ waitUntil: () => {}, storage, id: selfId } as never,
+			env as never,
+		) as unknown as Gatherer;
+		const gather = async (opts: unknown = OPTS) => {
+			const page = await engine.gatherSearchAsJson(opts, "rows");
+			return new TextDecoder().decode(page.cardsBytes);
+		};
+		/** The page, and whether it came without waiting for the stuck calls. */
+		const rescued = async (opts: unknown = OPTS) => {
+			const page = gather(opts);
+			const before = await Promise.race([
+				page.then(() => true),
+				new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 600)),
+			]);
+			at.release();
+			return { page: await page, before };
+		};
+		return { at, engine, gather, rescued };
+	}
+
+	const sorted = (list: number[]) => [...list].sort((a, b) => a - b);
+	let restoreHedge = () => {};
+	let roll: ReturnType<typeof spyOn>;
+	let logged: string[] = [];
+	const real = { log: console.log, warn: console.warn };
+	beforeEach(() => {
+		nowSpy?.mockRestore(); // Real time: these tests hold calls open, not a clock still.
+		resetSiblingMemoryForTests();
+		resetGatherHealthForTests();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 30, wakingFloorMs: 30, crossAfterMs: 10 });
+		roll = spyOn(Math, "random").mockImplementation(() => 0);
+		logged = [];
+		console.log = (...args: unknown[]) => logged.push(args.join(" "));
+		console.warn = console.log;
+	});
+	afterEach(() => {
+		Object.assign(console, real);
+		roll.mockRestore();
+		restoreHedge();
+		gatherStore = null;
+		resetGatherHealthForTests();
+	});
+
+	test("off: no second invocation, six calls at a time, no line logged", async () => {
+		for (const value of [undefined, "0", "true"]) {
+			const { at, gather } = region(value);
+			expect(await gather()).toBe(wholePage(WIDTH));
+			expect(at.groups).toEqual([]);
+			expect(at.peak).toBe(6);
+			expect(sorted(at.keys)).toEqual(SIBLINGS);
+			expect(logged).toEqual([]);
+		}
+	});
+
+	test("the control arm gathers as it does when off, and logs", async () => {
+		roll.mockImplementation(() => 0.75);
+		const { at, gather } = region("100");
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(at.groups).toEqual([]);
+		expect(at.peak).toBe(6);
+		expect(logged).toEqual([
+			expect.stringMatching(
+				/^\[engine-oc-p0\] warm split trial: arm=control group=none ms=\d+ answered=yes rows_calls=0 hedged=0 wake=0 inflight=0$/,
+			),
+		]);
+	});
+
+	test("the split arm: all eleven at once, each asked once, the same page, and no ticket left", async () => {
+		const { at, engine, gather } = region("100");
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(at.groups).toEqual([GROUP]);
+		expect(at.peak).toBe(WIDTH - 1);
+		expect(sorted(at.keys)).toEqual(SIBLINGS);
+		expect(engine.groupDesk.size).toBe(0);
+		expect(logged).toEqual([expect.stringContaining("arm=split group=answered")]);
+	});
+
+	for (const stuck of [
+		[6, 7, 8, 9],
+		[6, 7, 8, 9, 10],
+		[1, 2, 3, 4],
+		[3, 4, 7, 8],
+	]) {
+		test(`siblings ${stuck.join(",")} stuck: the neighbour answers, and the page does not wait`, async () => {
+			const { at, rescued } = region("100");
+			for (const p of stuck) at.stuck.add(p);
+			expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+			expect(at.groups).toEqual([GROUP]);
+			expect([...at.neighbour].sort()).toEqual(stuck.map((p) => `keys:${p}`).sort());
+		});
+	}
+
+	test("a neighbour's keys from the group keep their owner: phase 2 asks the neighbour for those rows", async () => {
+		const { at, rescued } = region("100");
+		for (const p of [6, 7, 8, 9]) {
+			at.stuck.add(p);
+			at.bare.add(p);
+		}
+		at.bare.add(10);
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(at.rows).toEqual([10]);
+		expect(at.neighbour.filter((a) => a.startsWith("rows")).sort()).toEqual(["rows:6", "rows:7", "rows:8", "rows:9"]);
+	});
+
+	test("a neighbour on another build is refused in the group too, and the originals waited for", async () => {
+		const { at, rescued } = region("100");
+		at.neighbourBuild = "8";
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: false });
+		expect(logged.filter((l) => l.includes("build 8 where 7 is pinned"))).not.toEqual([]);
+	});
+
+	test("a grouped sibling a build behind is asked again by the coordinator itself", async () => {
+		const { at, gather } = region("100");
+		at.behind.add(9);
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(at.groups).toHaveLength(1);
+		expect(sorted(at.keys)).toEqual(sorted([...SIBLINGS, 9]));
+	});
+
+	test("a grouped sibling in another sort-key version refuses the page, as unsplit", async () => {
+		const messages: string[] = [];
+		for (const value of [undefined, "100"]) {
+			const { at, engine, gather } = region(value);
+			at.reversioned.add(9);
+			await gather().catch((err) => messages.push(String(err)));
+			expect(engine.groupDesk.size).toBe(0);
+		}
+		expect(messages).toHaveLength(2);
+		expect(messages[0]).toContain("sort-key version 2");
+		expect(messages[1]).toBe(messages[0] as string);
+	});
+
+	test("one grouped call failing is asked again directly; the rest of the group stands", async () => {
+		const { at, gather } = region("100");
+		at.failing.add(8);
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(sorted(at.keys)).toEqual(sorted([...SIBLINGS, 8]));
+	});
+
+	test("the group call failing outright: every grouped sibling asked directly, and hedged there too", async () => {
+		const { at, rescued } = region("100");
+		at.self = () => Promise.reject(new Error("broken"));
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(at.groups).toHaveLength(1);
+		expect(logged.filter((l) => l.includes("group=failed"))).toHaveLength(1);
+	});
+
+	test("the group call not arriving: its siblings asked directly, and nobody asked twice when it lands", async () => {
+		const { at, engine, gather } = region("100");
+		let land = () => {};
+		const lands = new Promise<void>((resolve) => {
+			land = resolve;
+		});
+		let late: Promise<unknown> = Promise.resolve();
+		at.self = (run) => {
+			late = lands.then(run);
+			return late;
+		};
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(logged.at(-1)).toContain("group=abandoned");
+		land();
+		expect(await late).toEqual({ calls: [] });
+		expect(sorted(at.keys)).toEqual(SIBLINGS);
+		expect(engine.groupDesk.size).toBe(0);
+	});
+
+	test("the group's return lost on its way back: its replies are used all the same", async () => {
+		const { at, gather } = region("100");
+		at.self = (run) => run().then(() => new Promise(() => {}));
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(sorted(at.keys)).toEqual(SIBLINGS);
+		expect(logged.at(-1)).toContain("group=recovered");
+	});
+
+	test("two gathers at once: each its own evidence and ticket, and the healthy one is not held up", async () => {
+		const { at, engine, gather, rescued } = region("100");
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		const late = rescued();
+		const healthy = gather({ ...OPTS, filterTreeJson: '{"other":1}' });
+		expect(await healthy).toBe(wholePage(WIDTH));
+		expect(at.neighbour).toEqual([]);
+		expect(await late).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(at.groups).toEqual([GROUP, GROUP]);
+		expect(at.neighbour).toHaveLength(4);
+		expect(engine.groupDesk.size).toBe(0);
+	});
+
+	test("one gather's answers are no evidence for another: six stuck stay past the quorum beside a healthy one", async () => {
+		const { at, gather, rescued } = region("100");
+		for (const p of GROUP) at.stuck.add(p);
+		const late = rescued();
+		expect(await gather({ ...OPTS, filterTreeJson: '{"other":1}' })).toBe(wholePage(WIDTH));
+		expect(await late).toEqual({ page: wholePage(WIDTH), before: false });
+		expect(at.neighbour).toEqual([]);
+	});
+
+	test("the late originals land after the page: nothing breaks, and the next gather is clean", async () => {
+		const { at, engine, rescued, gather } = region("100");
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		await rescued();
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		at.keys.length = 0;
+		at.stuck.clear();
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(sorted(at.keys)).toEqual(SIBLINGS);
+		expect(engine.groupDesk.size).toBe(0);
+	});
+
+	test("a gather that fails before its group starts withdraws it: no sibling is asked for nobody", async () => {
+		const { at, engine, gather } = region("100");
+		at.failing.add(2);
+		let late: Promise<unknown> = Promise.resolve();
+		at.self = (run) => {
+			late = new Promise((resolve) => setTimeout(resolve, 10)).then(run);
+			return late;
+		};
+		await expect(gather()).rejects.toThrow("query failed");
+		expect(engine.groupDesk.size).toBe(0);
+		await late;
+		expect(at.keys.filter((p) => GROUP.includes(p))).toEqual([]);
+	});
+
+	test("never split: a later page, a list gather, or a width one wave holds", async () => {
+		const deep = region("100");
+		expect(await deep.gather({ ...OPTS, offset: 1 })).toBe(wholePage(WIDTH).replace('{"name":"p0"},', ""));
+		expect(deep.at.groups).toEqual([]);
+		const listed = region("100");
+		await listed.gather({ ...OPTS, gatherPartitions: { build: "7", partitions: SIBLINGS } });
+		expect(listed.at.groups).toEqual([]);
+		const narrow = region("100", 7);
+		expect(await narrow.gather()).toBe(wholePage(7));
+		expect(narrow.at.groups).toEqual([]);
+		expect(logged.filter((l) => l.includes("warm split trial"))).toEqual([]);
+	});
+});

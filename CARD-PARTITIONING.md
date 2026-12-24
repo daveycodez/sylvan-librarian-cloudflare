@@ -254,6 +254,39 @@ Per-route notes:
 - **`autocomplete` and `fuzzy_card_by_name`** — genuinely need fan-out plus a merge, since name order is global. Small result sets, so naive scatter-gather is fine.
 - **Single-card routes** — route directly to the owning partition, as in §3.
 
+### The warm split (an experiment, off by default)
+
+A gather may have six sibling calls open at once (`sibling-limit.ts`), so at twelve partitions five of the eleven siblings wait for a slot. A cold gather already avoids that second wave by sending the calls past five through a second invocation of the coordinator (`sibling-split.ts`). `src/engine/warm-split.ts` does the same for a warm gather's first page, for the share of them that `WARM_SPLIT_EXPERIMENT` enrols. Unset, nothing changes: no gather is enrolled, no second invocation is made and no line is logged.
+
+Eligible: a warm coordinator asking every partition for a page at offset 0, at a partition count where the split saves a whole wave of calls. Cold gathers, card-list and name-index gathers, later pages, and every re-ask keep the paths they had.
+
+**Recovery is judged over the whole gather.** Splitting naively breaks it: a late call is hedged only once half its fellows have answered, and four stalls that land together in the group of six leave it with two answers, so nothing is hedged. Both invocations run in the same object, so they share one in-memory record: the answers so far, the calls open and late, the build those answers name, and which partitions the neighbour region answered for (phase 2 asks the neighbour for those rows too). A single-use ticket hands the record over. A group call that has not started within 50 ms is withdrawn and its siblings are asked directly; if it lands later it asks nobody.
+
+**Local numbers, not production ones.** `bun scripts/bench-warm-split.ts` runs the real `SearchEngine` class in workerd over loopback RPC, with made-up rows of realistic size and synthetic delays (December 23, 2026, 12 partitions):
+
+| Case | Unsplit | Naive split | Split |
+|---|---:|---:|---:|
+| No delay, median | 2.4 ms | – | 2.6 ms |
+| 15 ms timer in every sibling, median | 35.2 ms | – | 18.9 ms |
+| 15 ms timer, eight gathers at once, median | 42.3 ms | – | 29.8 ms |
+| No delay, eight gathers at once, median | 13.5 ms | – | 14.7 ms |
+| Four siblings stalled 3.2 s, all in the group | 520–523 ms | 3,202–3,203 ms | 515–516 ms |
+| Four stalled, two in each half | 514–518 ms | 3,202 ms | 508 ms |
+| Six stalled (past the hedge's quorum) | 3,208 ms | 3,202–3,203 ms | 3,202–3,203 ms |
+
+**To evaluate.** Set `WARM_SPLIT_EXPERIMENT` to a whole percentage of eligible gathers, starting at `"10"`. Half of the enrolled gathers split and half are controls, chosen at random per gather, so both arms see the same traffic. In `wrangler.jsonc`'s `"vars"` it reaches both accounts on the next push; set in one Worker's dashboard it reaches that account only, until the next deploy removes it. Each enrolled gather logs one line:
+
+`[engine-wnam-p5] warm split trial: arm=split group=answered ms=23 answered=yes rows_calls=0 hedged=0 wake=0 inflight=1`
+
+- Compare the median, p95 and p99 of `ms` between arms, over lines with `wake=0` and similar `inflight`, leaving out the first minutes after a deploy (it restarts every object). `ms` is the gather's wall time on the coordinator, not the user's.
+- `group=` should nearly always be `answered`. `abandoned` means the object's call to itself took over 50 ms to start, `recovered` that its return was late or lost, `failed` that it broke. Each of the last three loses the saving, not the page.
+- `answered=no` and `hedged=` should be no more common in the split arm, and `sibling hedge` lines should be rescued as often.
+- Compare CPU as well: a split gather is one more Durable Object request, and its siblings are asked closer together.
+
+Stop if the split arm fails more often, has a worse p99, or shows no gain at the median. **To roll back**, remove the variable and deploy. Nothing is stored, no format changes, and a gather in flight finishes on the path it began.
+
+**Not known until it is tried:** whether the runtime really gives the second invocation six connections of its own on a warm object (the evidence is the cold split's), how quickly an object's call to itself starts, and whether siblings asked eleven at once under a burst queue for longer than the wave saved. Fifty milliseconds is a choice, not a measurement. The cold split still judges its two halves separately, as before; giving it the shared record is a change for after this one is proven.
+
 ### The sort-key contract
 
 Phase 1 requires the coordinator to reproduce the engine's ordering *exactly* from sort keys alone, including tiebreaks. Today ordering lives entirely in Rust (`SortCol`, `prefer_score`, the `set_rank`/`artist_rank` dense ranks that exist precisely because a set code is a string and intern order is not alphabetical).
