@@ -549,7 +549,7 @@ export async function runSearchParts(
 	const prep = await prepareSearch(ctx, opts);
 	let result: EngineSerializedResult;
 	try {
-		result = await prep.timer.time("engine_query", () => prep.engine.searchCardsAsJson(prep.engineOpts, shape));
+		result = await prep.timer.timeAsync("engine_query", () => prep.engine.searchCardsAsJson(prep.engineOpts, shape));
 	} catch (err) {
 		logSearchShape(prep, prep.via, shape, null, failedStatus(err));
 		engineFailure(prep.query, err);
@@ -580,7 +580,7 @@ export async function runSearchPartsAtAddress(
 	if (atAddress === undefined) return null;
 	let result: EngineSerializedResult | null;
 	try {
-		result = await prep.timer.time("engine_query", () => atAddress(prep.engineOpts, shape, addressKey));
+		result = await prep.timer.timeAsync("engine_query", () => atAddress(prep.engineOpts, shape, addressKey));
 	} catch (err) {
 		logSearchShape(prep, "card-addr", shape, null, failedStatus(err));
 		engineFailure(prep.query, err);
