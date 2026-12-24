@@ -29,13 +29,22 @@ export type Difference = { kind: "missing" | "extra" | "ignored"; line: string }
 type Yaml = Record<string, unknown>;
 const isMap = (value: unknown): value is Yaml => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** Matrix commands known to run no tests. */
+/**
+ * The matrix commands this understands: one plain command, nothing for a shell to decide. An `if` on
+ * the event would skip a job's tests on a pull request and still list them here at night.
+ */
+const PLAIN = "[\\w./=:,@+ -]+";
+const RUNS_TESTS = [
+	new RegExp(`^scripts/with-rust\\.sh cargo test( ${PLAIN})?$`),
+	new RegExp(`^scripts/test-builder-part\\.sh ${PLAIN}$`),
+];
 const RUNS_NO_TESTS = [
 	/^(CLIPPY_FORCE=1 )?scripts\/clippy\.sh$/,
-	/^scripts\/with-rust\.sh cargo (build|check|clippy|rustc) [^;&|`$\n]*$/,
+	new RegExp(`^scripts/with-rust\\.sh cargo (build|check|clippy|rustc) ${PLAIN}$`),
 ];
-/** What a command that could run Rust tests has in it, for the jobs that are not the matrix. */
-const COULD_RUN_TESTS = /\b(cargo|with-rust|test-builder|gate|nextest)\b/;
+/** What a command that runs Rust tests has in it, for the jobs that are not the matrix. */
+const COULD_RUN_TESTS =
+	/\b(cargo|wasm-pack)\b[^;&|\n]*\b(test|t|nextest|bench|miri|llvm-cov|tarpaulin)\b|\b(test-builder-part|gate)\b/;
 
 /**
  * The matrix entries of ci.yml's `rust` job whose name starts with `test`, and the job's env.
@@ -62,7 +71,7 @@ export function fastJobs(yml: string): FastJobs {
 
 	const root = Bun.YAML.parse(yml);
 	if (!isMap(root) || !isMap(root.jobs) || !isMap(root.jobs.rust)) return refuse("there is no `rust` job");
-	only(root, ["name", "on", "jobs", "permissions"], "the workflow");
+	only(root, ["name", "on", "jobs", "permissions", "concurrency", "run-name"], "the workflow");
 	if (!Bun.deepEquals(root.on, { pull_request: null, push: { branches: ["main"] } })) {
 		refuse("it does not run on exactly every pull request and every push to main");
 	}
@@ -99,10 +108,13 @@ export function fastJobs(yml: string): FastJobs {
 			return refuse("a rust matrix entry is not exactly `name` and `run`");
 		}
 		const name = literal(entry.name, "a matrix name");
-		const run = literal(entry.run, "a matrix command");
-		if (/^test\b/.test(name)) jobs.push({ name, run });
-		else if (!RUNS_NO_TESTS.some((known) => known.test(run.trim()))) {
-			refuse(`matrix entry \`${name}\` is not named \`test …\` and its command may run tests: ${run.trim()}`);
+		const run = literal(entry.run, "a matrix command").trim();
+		const isOneOf = (known: RegExp[]) => known.some((command) => command.test(run));
+		if (/^test\b/.test(name)) {
+			if (!isOneOf(RUNS_TESTS)) refuse(`matrix entry \`${name}\` is not one plain test command: ${run}`);
+			jobs.push({ name, run });
+		} else if (!isOneOf(RUNS_NO_TESTS)) {
+			refuse(`matrix entry \`${name}\` is not named \`test …\` and its command may run tests: ${run}`);
 		}
 	}
 	if (jobs.length === 0) refuse("no rust matrix entry is named `test …`");
@@ -111,7 +123,7 @@ export function fastJobs(yml: string): FastJobs {
 		if (name === "rust") continue;
 		const steps = isMap(job) && Array.isArray(job.steps) ? job.steps.filter(isMap) : undefined;
 		if (!steps) return refuse(`job \`${name}\` has no steps to read`);
-		const suspect = steps.find((step) => COULD_RUN_TESTS.test(String(step.run ?? "")));
+		const suspect = steps.find((step) => COULD_RUN_TESTS.test(String(step.run ?? "").replaceAll("\\\n", " ")));
 		if (suspect) refuse(`job \`${name}\` may run Rust tests beside the matrix: ${String(suspect.run).trim()}`);
 	}
 
@@ -126,9 +138,9 @@ export function fastJobs(yml: string): FastJobs {
  * The tests one command recorded, matched against the binaries cargo said it was running.
  *
  * A record alone cannot tell a library's unit tests from those of a program of the same name; cargo's
- * `Running unittests src/lib.rs (…/name-hash)` line can; two programs built from one source file differ
- * only in the name before the hash, so a target is named by both. And a `Running` line without its record is a
- * binary the recorder never saw, which would otherwise read as tests that do not exist.
+ * `Running unittests src/lib.rs (…/name-hash)` line can. Two programs built from one source file differ
+ * only in the name before the hash, so a target is named by both. And a `Running` line without its
+ * record is a binary the recorder never saw, which would otherwise read as tests that do not exist.
  */
 export function seenBy(job: string, records: TestRecord[], cargoOutput: string): Seen[] {
 	const targets = new Map<string, string>();
@@ -151,17 +163,22 @@ export function seenBy(job: string, records: TestRecord[], cargoOutput: string):
 				`(not recorded: ${lost.join(", ") || "none"}; not announced: ${stray.join(", ") || "none"})`,
 		);
 	}
-	const seen = records.flatMap((r) =>
-		r.tests.map((test) => ({
-			package: r.package,
-			target:
-				r.kind === "doctests"
-					? `doctests of ${r.unit}`
-					: `${targets.get(r.unit)} (${r.unit.replace(/-[0-9a-f]{16}$/, "")})`,
-			...test,
-			job,
-		})),
-	);
+	// Two binaries under one identity could stand in for each other: cargo names the programs `a-b`
+	// and `a_b` alike, and only the hash, which no two profiles share, would tell them apart.
+	const units = new Map<string, string>();
+	const seen = records.flatMap((r) => {
+		const target =
+			r.kind === "doctests"
+				? `doctests of ${r.unit}`
+				: `${targets.get(r.unit)} (${r.unit.replace(/-[0-9a-f]{16}$/, "")})`;
+		const id = `${r.package} | ${target}`;
+		const other = units.get(id) ?? r.unit;
+		if (other !== r.unit) {
+			throw new Error(`${job}: ${other} and ${r.unit} are both ${id}: two targets of one name, or one built twice`);
+		}
+		units.set(id, r.unit);
+		return r.tests.map((test) => ({ package: r.package, target, ...test, job }));
+	});
 	if (seen.length === 0) throw new Error(`${job}: no tests at all, from ${records.length} test binaries`);
 	return seen;
 }

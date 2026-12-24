@@ -143,6 +143,14 @@ describe("what one command ran", () => {
 		expect(compare(both, ran(unit("one", "c"), unit("one", "c"))).map((d) => d.kind)).toEqual(["extra", "missing"]);
 	});
 
+	// rustc 1.97.1 on programs `one-two` and `one_two`, both from src/main.rs.
+	test("two binaries cargo gives one name are refused, not counted as one target twice", () => {
+		const units = ["one_two-58aa1c6744a09dc8", "one_two-02a565d8e7b83632"];
+		const lines = units.map((u) => `     Running unittests src/main.rs (target/x/deps/${u})\n`).join("");
+		const records = units.map((u) => record(u, ["same"]));
+		expect(() => seenBy("j", records, lines)).toThrow("two targets of one name, or one built twice");
+	});
+
 	test("a binary cargo ran and nobody recorded is an error, not a target without tests", () => {
 		expect(() => seenBy("j", [record("p-1111", ["t"])], lib + main)).toThrow("not recorded: binary p-2222");
 		expect(() => seenBy("j", [record("p-1111", ["t"])], `${lib}   Doc-tests p\n`)).toThrow("not recorded: doctests p");
@@ -156,8 +164,39 @@ describe("what one command ran", () => {
 });
 
 describe("ci.yml", () => {
-	const yml = readFileSync(join(import.meta.dir, "../../.github/workflows/ci.yml"), "utf-8");
-	/** The real file with one edit, which has to have found its place. */
+	const root = join(import.meta.dir, "../..");
+	const real = readFileSync(join(root, ".github/workflows/ci.yml"), "utf-8");
+	/** ci.yml in small: edits are tried here, so that rewording the real file breaks no test. */
+	const yml = `name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  js:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bun run typecheck
+  rust:
+    name: rust (${"$"}{{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy
+            run: CLIPPY_FORCE=1 scripts/clippy.sh
+          - name: test engine
+            run: scripts/with-rust.sh cargo test --profile fast-native -p card_engine
+          - name: test builder 1
+            run: scripts/test-builder-part.sh 1 1 --profile fast-native
+    env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: ${"$"}{{ matrix.run }}
+`;
+	/** That file with one edit, which has to have found its place. */
 	const edited = (from: string, to: string) => {
 		expect(yml.split(from).length).toBe(2);
 		return yml.replace(from, () => to);
@@ -167,15 +206,33 @@ describe("ci.yml", () => {
 	const CLIPPY = "          - name: clippy\n";
 
 	test("the real file still has the shape the nightly check reads", () => {
-		const { env, jobs } = fastJobs(yml);
+		const { env, jobs } = fastJobs(real);
 		expect(env.RUSTUP_TOOLCHAIN).toMatch(/^\d+\.\d+\.\d+$/);
 		expect(jobs.length).toBeGreaterThan(0);
 		for (const job of jobs) expect(job.name).toStartWith("test");
 		expect(jobs.map((job) => job.name)).not.toContain("clippy");
 	});
 
+	// A command is read off ci.yml; what the scripts behind it decide by themselves is not.
+	test("the scripts behind the test jobs do not ask which event or runner they are on", () => {
+		for (const script of ["scripts/with-rust.sh", "scripts/test-builder-part.sh"]) {
+			expect(readFileSync(join(root, script), "utf-8")).not.toMatch(/\b(GITHUB|RUNNER)_[A-Z]|\$\{?CI\b/);
+		}
+	});
+
+	test("edits that select no other tests are accepted", () => {
+		const { jobs } = fastJobs(yml);
+		expect(jobs.map((job) => job.name)).toEqual(["test engine", "test builder 1"]);
+		const same = (from: string, to: string) => expect(fastJobs(edited(from, to)).jobs).toEqual(jobs);
+		same("\njobs:\n", "\nconcurrency: { group: x, cancel-in-progress: true }\njobs:\n");
+		same("bun run typecheck", "bun run lint:types");
+		same("bun run typecheck", "cargo --version && bun test tests");
+		same("  js:\n", "  lint:\n");
+	});
+
 	// Each of these would leave the comparison equal while the jobs on GitHub ran something else.
 	const engine = "scripts/with-rust.sh cargo test -p card_engine";
+	const ENGINE = "scripts/with-rust.sh cargo test --profile fast-native -p card_engine";
 	const cases: [string, string, string, string][] = [
 		["a job that waits for one a pull request skips", RUST, `  rust:\n    needs: smoke\n    name:`, "has `needs`"],
 		["a condition on the job", RUST, `  rust:\n    if: false\n    name:`, "has `if`"],
@@ -213,6 +270,22 @@ describe("ci.yml", () => {
 			"job `js` may run Rust tests",
 		],
 		["a command filled in by GitHub", `-p card_engine\n`, "-p ${" + "{ github.actor }}\n", "not plain text"],
+		[
+			"tests skipped on one event",
+			`run: ${ENGINE}\n`,
+			`run: |\n              if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then exit 0; fi\n              ${ENGINE}\n`,
+			"not one plain test command",
+		],
+		["a variable in the command", "-p card_engine\n", "-p card_engine $EXTRA\n", "not one plain test command"],
+		["a command before the tests", ENGINE, `true || ${ENGINE}`, "not one plain test command"],
+		["a failure let through", ENGINE, `${ENGINE} || true`, "not one plain test command"],
+		["a test entry that runs none", ENGINE, "scripts/with-rust.sh cargo build -p x", "not one plain test command"],
+		[
+			"tests in another job over two lines",
+			"bun run typecheck",
+			"|\n          cargo \\\n            test",
+			"job `js` may",
+		],
 	];
 	for (const [what, from, to, why] of cases) {
 		test(`refused: ${what}`, () => {

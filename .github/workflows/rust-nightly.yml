@@ -2,7 +2,7 @@
 #
 #   1. THE OPTIMISED CODE. ci.yml tests at opt-level 1 without LTO, because under --release the ~50
 #      test binaries are most of a 17-minute job. A failure only the optimiser brings out is seen
-#      here, the next morning at the latest, instead of only when somebody runs `bun run gate`.
+#      here the next morning instead of only when somebody runs `bun run gate`.
 #   2. THE SPLIT. ci.yml deals the suite out over several jobs, and a test that no job selects does
 #      not fail, it is simply not run. scripts/rust-test-parity.ts lists what those jobs' own
 #      commands select and what the whole workspace holds, and fails on any difference.
@@ -10,7 +10,8 @@
 # Not on pull requests: it takes about 16 minutes. One job, because the second step wants the
 # binaries the first one built. No cache, which would only push ci.yml's entries out.
 #
-# A red scheduled run mails the workflow's owner, as canary.yml's does.
+# A red scheduled run is a GitHub Actions notification to whoever last changed the cron line below,
+# by email unless they turned that off.
 name: rust-nightly
 on:
   schedule: [{ cron: "37 8 * * *" }]
