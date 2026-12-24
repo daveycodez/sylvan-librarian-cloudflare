@@ -723,6 +723,12 @@ export async function cardsSearchHandler(
 	//
 	// next_page is computed up front because it does not depend on the counts: the DO drops it when
 	// has_more is false, which is the one fact it needs the counts for.
+	//
+	// EXACTLY `csv`, lowercase: `format=CSV` serves JSON on api.scryfall.com (measured 2026-08-16), so
+	// this comparison is deliberately not case-folded the way `format` is on the single-card routes —
+	// which honour `text`/`image` and ignore `csv`, the mirror image of this route. See csv.ts for the
+	// whole measured table.
+	const csv = params.format === "csv";
 	let status = 0;
 	/** The page or the error, for what a sampled gather measured of it (gather-telemetry.ts). */
 	let outcome: unknown;
@@ -748,11 +754,7 @@ export async function cardsSearchHandler(
 				pageOffset: (page - 1) * PAGE_SIZE,
 				noMatchDetails: NO_MATCH_DETAILS,
 				beyondEndDetails: BEYOND_END_DETAILS,
-				// EXACTLY `csv`, lowercase: `format=CSV` serves JSON on api.scryfall.com (measured
-				// 2026-08-16), so this comparison is deliberately not case-folded the way `format` is
-				// on the single-card routes — which honour `text`/`image` and ignore `csv`, the mirror
-				// image of this route. See csv.ts for the whole measured table.
-				csv: params.format === "csv",
+				csv,
 				nextPageUrl: buildPageUrl(
 					selfBaseUrl(ctx, "/cards/search"),
 					{
@@ -807,7 +809,9 @@ export async function cardsSearchHandler(
 		// ONE LINE PER MISS — every request that gets here missed the Workers Cache — and the route's
 		// only per-request record, as `collection batch:` is for POST /cards/collection: what the
 		// searches that are not pinned ask, and what each cost, so the next shape worth pinning is
-		// picked from data. The shape is values-free (query-shape.ts). `pin` is whether
+		// picked from data. The shape is values-free (query-shape.ts). `format` is the page asked for,
+		// `csv` or `json` and never the parameter's own text: the rows siblings send for a CSV
+		// page are usually far smaller than its JSON twin's (src/engine/csv-page.ts). `pin` is whether
 		// PartitionedEngine ANSWERED from one pinned partition (an oracle id's owner or a `!"Name"`'s
 		// sole partition) rather than the gather; `calls` is its partition RPC count before
 		// RemoteEngine's transient retry — a gather is 1 from here (the coordinator fans out), a
@@ -823,7 +827,7 @@ export async function cardsSearchHandler(
 			listPartitions?: string | null;
 		};
 		console.log(
-			`cards/search: shape=${userShape} unique=${unique} order=${orderby} dir=${direction} page=${page} extras=${includeExtras ? 1 : 0} variations=${includeVariations ? 1 : 0} multilingual=${includeMultilingual ? 1 : 0} pin=${partitioned.pinnedAnswer ? 1 : 0} list=${partitioned.listPartitions ?? "-"} calls=${partitioned.partitionCalls ?? -1} gathered=${partitioned.gatheredPartitions ?? "-"} status=${status}${gatherLogSuffix(outcome)}`,
+			`cards/search: shape=${userShape} unique=${unique} order=${orderby} dir=${direction} page=${page} format=${csv ? "csv" : "json"} extras=${includeExtras ? 1 : 0} variations=${includeVariations ? 1 : 0} multilingual=${includeMultilingual ? 1 : 0} pin=${partitioned.pinnedAnswer ? 1 : 0} list=${partitioned.listPartitions ?? "-"} calls=${partitioned.partitionCalls ?? -1} gathered=${partitioned.gatheredPartitions ?? "-"} status=${status}${gatherLogSuffix(outcome)}`,
 		);
 	}
 }

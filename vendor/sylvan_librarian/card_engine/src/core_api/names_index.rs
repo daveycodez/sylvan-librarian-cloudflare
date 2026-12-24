@@ -599,6 +599,27 @@ impl NameQuery {
         Some(NameQuery { predicate, extra_gate: gates.0, variation_gate: gates.1 })
     }
 
+    /// A word every matching card's `collated` name or one of its flavor keys CONTAINS, so a reader
+    /// may put to [`card_matches`](Self::card_matches) only the records holding it — or None, and
+    /// it must put every record.
+    ///
+    /// Only a conjunction of bare name words has one (its longest): each `Collated` leaf is a
+    /// substring test on exactly those two strings. A quoted literal reads `lower` instead, an OR
+    /// requires no one word, and a filter with a REGEX in it walks every record so that the regex
+    /// budget is spent, and exhausted, on the same names as ever ([`scan`](Self::scan)).
+    pub fn required_word(&self) -> Option<&str> {
+        fn longest(pred: &crate::NamePredicate) -> Option<&str> {
+            match pred {
+                crate::NamePredicate::Collated(word) => Some(word),
+                crate::NamePredicate::All(parts) => {
+                    parts.iter().map(longest).try_fold("", |best, word| word.map(|w| if w.len() > best.len() { w } else { best }))
+                }
+                crate::NamePredicate::Any(_) | crate::NamePredicate::Literal(_) | crate::NamePredicate::Regex(_) => None,
+            }
+        }
+        longest(&self.predicate).filter(|word| !word.is_empty())
+    }
+
     /// The `CLASS_*` bit a card or flavor key must carry to be read: the class of printings the
     /// search's rows come from. `include_multilingual` widens to every printing.
     pub fn class_bit(&self, multilingual: bool) -> u8 {

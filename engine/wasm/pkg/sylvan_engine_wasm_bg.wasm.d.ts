@@ -40,7 +40,6 @@ export const collection_batch: (a: number, b: number, c: number, d: number, e: n
 export const cards_containing_all_words: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const autocomplete: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const load_names: (a: number, b: number) => [number, number, number];
-export const names_heap_bytes: () => number;
 export const names_autocomplete: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const names_format: () => number;
 export const names_search_partitions: (a: number, b: number, c: number) => [number, number, number, number];
@@ -62,6 +61,7 @@ export const fuzzy_candidates: (a: number, b: number, c: number, d: number, e: n
 export const named_fuzzy_bundle: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number, number];
 export const size: () => number;
 export const card_count: () => number;
+export const names_heap_bytes: () => number;
 export const __init_panic_hook: () => void;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;

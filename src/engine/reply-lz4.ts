@@ -15,9 +15,9 @@
  * hedge, the neighbour's copy and a split gather's relay all repeat it, and a frame crosses the
  * relay as it was sent.
  *
- * WHAT STAYS RAW: this object's own partition, every page but the first, row and column shapes, the
- * deep-page probe, phase 2, a packet with no rows in it or outside the bounds, and one a frame would
- * not shrink.
+ * WHAT STAYS RAW: this object's own partition, every page but the first, row and column shapes (a CSV
+ * page's among them, csv-page.ts), the deep-page probe, phase 2, a packet with no rows in it or
+ * outside the bounds, and one a frame would not shrink.
  *
  * WHERE IT IS UNDONE. Once per accepted reply, in runTwoPhase, after the replies agree on a build (the
  * caller's, where it can use only one), a sort-key version and a shape, and the caller still wants

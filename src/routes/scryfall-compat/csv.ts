@@ -104,10 +104,16 @@ function priceCell(value: unknown): string | null {
 	return Number.isInteger(n) ? `${n}.0` : String(n);
 }
 
-/** `cmc` as a decimal, matching the JSON's own decimal typing: `1` is `1.0`, `0.5` stays `0.5`. */
+/**
+ * `cmc` as a decimal, matching the JSON's own decimal typing: `1` is `1.0`, `0.5` stays `0.5`.
+ *
+ * `fround` because the store holds an f32. It is a no-op on a value the engine wrote straight out, and
+ * restores one a gathered page parsed an extra time (src/engine/csv-page.ts).
+ */
 function cmcCell(value: unknown): string | null {
 	if (typeof value !== "number" || !Number.isFinite(value)) return null;
-	return Number.isInteger(value) ? `${value}.0` : String(value);
+	const cmc = Math.fround(value);
+	return Number.isInteger(cmc) ? `${cmc}.0` : String(cmc);
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {

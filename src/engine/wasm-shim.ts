@@ -224,6 +224,8 @@ export interface EngineHandle {
 	sort_key_version(): number;
 	scryfall_search(filterTreeJson: string, optsJson: string, baseUrl: string): Uint8Array;
 	query_widens(filterTreeJson: string, optsJson: string): boolean;
+	/** One row as a card object. Pure: answers with no store loaded (csv-page.ts). */
+	scryfall_card_from_row(rowJson: string, baseUrl: string): string;
 	catalog(): string;
 	random_search(n: number, seed: bigint, filterTreeJson: string, fieldsJson: string): string;
 	random_search_shaped(n: number, seed: bigint, filterTreeJson: string, fieldsJson: string, shape: string): Uint8Array;
@@ -333,6 +335,7 @@ export function engineFor(label: string): EngineHandle {
 		sort_key_version: wrap("sort_key_version"),
 		scryfall_search: wrap("scryfall_search"),
 		query_widens: wrap("query_widens"),
+		scryfall_card_from_row: wrap("scryfall_card_from_row"),
 		catalog: wrap("catalog"),
 		random_search: wrap("random_search"),
 		random_search_shaped: wrap("random_search_shaped"),

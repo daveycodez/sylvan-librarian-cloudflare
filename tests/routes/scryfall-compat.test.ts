@@ -76,9 +76,27 @@ describe("GET /cards/search", () => {
 		);
 		expect(lines.length).toBe(1);
 		expect(lines[0]).toMatch(
-			/^cards\/search: shape=card_name:coll unique=artwork order=released dir=\w+ page=2 extras=[01] variations=[01] multilingual=0 pin=0 list=- calls=-1 gathered=- status=\d{3}$/,
+			/^cards\/search: shape=card_name:coll unique=artwork order=released dir=\w+ page=2 format=json extras=[01] variations=[01] multilingual=0 pin=0 list=- calls=-1 gathered=- status=\d{3}$/,
 		);
 		expect(lines[0]).not.toContain("elf");
+	});
+
+	test("the line says which format was asked for, and never the parameter's own text", async () => {
+		const formatOf = async (query: string, engine = new FakeEngine()) => {
+			const [line] = await loggedLines("cards/search: ", () =>
+				testDispatch(makeCtx({ engine }), `/cards/search?q=bolt${query}`),
+			);
+			return / page=1 format=(\S+) extras=/.exec(line as string)?.[1];
+		};
+		expect(await formatOf("")).toBe("json");
+		expect(await formatOf("&format=csv")).toBe("csv");
+		// Served as JSON (csv.ts), so logged as JSON; and nothing a client typed reaches the log.
+		expect(await formatOf("&format=CSV")).toBe("json");
+		expect(await formatOf("&format=x%20status%3D200")).toBe("json");
+		// A failed CSV page answers in JSON, but it is the CSV search that failed.
+		expect(await formatOf("&format=csv", Object.assign(new FakeEngine(), { searchError: new Error("boom") }))).toBe(
+			"csv",
+		);
 	});
 
 	test("the line carries the engine's pin and partition-call count, and a failed search's status", async () => {
