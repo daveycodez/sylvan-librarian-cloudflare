@@ -42,9 +42,12 @@ export function tagAliasesKey(formatVersion: number, builtAt: string): string {
 	return `store:card-aliases-v${formatVersion}-${builtAt}.store:0`;
 }
 
+/** The two stamps that name a build's alias map; every manifest carries them. */
+export type AliasBuild = Pick<StoreManifest, "format_version" | "built_at">;
+
 /** The alias-map key for a manifest's own generation, or null when the manifest
  * does not carry the stamps to name one. */
-export function tagAliasesKeyFor(manifest: StoreManifest): string | null {
+export function tagAliasesKeyFor(manifest: AliasBuild): string | null {
 	if (!manifest.format_version || !manifest.built_at) return null;
 	return tagAliasesKey(manifest.format_version, String(manifest.built_at));
 }
@@ -137,7 +140,7 @@ export function tagAliasesEdgeUrl(key: string): string {
 export const ALIAS_MISS_RETRY_MS = 300_000;
 
 /** Read a build's alias map, or null when none was published for it. Throws on a KV fault. */
-export async function readTagAliases(env: Env, manifest: StoreManifest): Promise<TagAliasTables | null> {
+export async function readTagAliases(env: Env, manifest: AliasBuild): Promise<TagAliasTables | null> {
 	const key = tagAliasesKeyFor(manifest);
 	if (!key) return null;
 	// Through the colo's Cache API first (edge-cache.ts), like the routing filter: a metered KV read
@@ -168,8 +171,22 @@ export async function writeTagAliases(env: Env, formatVersion: number, builtAt: 
 
 /** Cached per isolate and keyed by BUILD, because the map is immutable per build — a new
  * generation is a new key, not a new value under the old one. A build with no map is remembered
- * as EMPTY so the isolate stops asking KV for it once per request. */
-let aliasCache: { builtAt: string; tables: TagAliasTables; missAt: number | null } | null = null;
+ * as EMPTY so the isolate stops asking KV for it once per request.
+ *
+ * TWO builds, the last two read: around a publish the router is on one and the engine objects on
+ * the other, and every tag search then asks for both (EngineSearchOptions.treeForBuild). With room
+ * for one, each search would read both again. */
+const aliasCache = new Map<string, { tables: TagAliasTables; missAt: number | null }>();
+const ALIAS_CACHE_BUILDS = 2;
+
+function rememberAliases(builtAt: string, tables: TagAliasTables, missAt: number | null): void {
+	aliasCache.delete(builtAt);
+	aliasCache.set(builtAt, { tables, missAt });
+	for (const oldest of aliasCache.keys()) {
+		if (aliasCache.size <= ALIAS_CACHE_BUILDS) break;
+		aliasCache.delete(oldest);
+	}
+}
 let aliasLoad: { builtAt: string; done: Promise<TagAliasTables> } | null = null;
 
 /**
@@ -187,10 +204,10 @@ export function setAliasJoinForTests(ms: number): void {
 
 /** Whether the isolate's copy answers for `builtAt` right now. */
 function cachedAliases(builtAt: string): TagAliasTables | null {
-	const cached = aliasCache;
+	const cached = aliasCache.get(builtAt);
 	// A published table is the build's for the isolate's life; an unpublished one is re-asked after
 	// ALIAS_MISS_RETRY_MS, since a late publish is exactly what the miss can be hiding.
-	if (cached?.builtAt === builtAt && (cached.missAt === null || Date.now() - cached.missAt < ALIAS_MISS_RETRY_MS)) {
+	if (cached !== undefined && (cached.missAt === null || Date.now() - cached.missAt < ALIAS_MISS_RETRY_MS)) {
 		return cached.tables;
 	}
 	return null;
@@ -206,7 +223,7 @@ function cachedAliases(builtAt: string): TagAliasTables | null {
  * by then is treated as lost with the request that began it, and this request reads for itself —
  * taking over the slot, so whoever comes next joins a read that is alive.
  */
-export async function liveTagAliases(env: Env, manifest: StoreManifest): Promise<TagAliasTables> {
+export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<TagAliasTables> {
 	const builtAt = String(manifest.built_at ?? "");
 	if (!builtAt) return EMPTY_TAG_ALIASES;
 	const cached = cachedAliases(builtAt);
@@ -233,10 +250,10 @@ export async function liveTagAliases(env: Env, manifest: StoreManifest): Promise
 					`tag aliases for build ${builtAt} are not published (${tagAliasesKeyFor(manifest)}); ` +
 						"alias spellings (otag:reanimate-copy for copy-from-graveyard) match nothing until a publisher writes them",
 				);
-				aliasCache = { builtAt, tables: EMPTY_TAG_ALIASES, missAt: Date.now() };
+				rememberAliases(builtAt, EMPTY_TAG_ALIASES, Date.now());
 				return EMPTY_TAG_ALIASES;
 			}
-			aliasCache = { builtAt, tables, missAt: null };
+			rememberAliases(builtAt, tables, null);
 			console.log(`tag aliases loaded for build ${builtAt}: ${tables.oracle.size} oracle, ${tables.art.size} art`);
 			return tables;
 		} catch (err) {
@@ -253,6 +270,6 @@ export async function liveTagAliases(env: Env, manifest: StoreManifest): Promise
 
 /** Test hook: forget the isolate's cached alias map. */
 export function forgetLiveTagAliases(): void {
-	aliasCache = null;
+	aliasCache.clear();
 	aliasLoad = null;
 }

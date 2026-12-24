@@ -21,7 +21,7 @@ import { RemoteEngine } from "./engine/remote-engine";
 import { runRetiredEngineSweep } from "./engine/retired-engine-sweep";
 import { SearchEngine } from "./engine/search-engine-do";
 import { effectiveShardCap, markShardReady, pickShard, takeWarmTarget, unmarkPending } from "./engine/shard-controller";
-import { readManifest } from "./engine/store-kv";
+import { ARCHIVE_FORMAT_VERSION, readManifest } from "./engine/store-kv";
 import { liveTagAliases } from "./engine/tag-aliases";
 import type { Engine, Env } from "./engine/types";
 import { EngineUnavailableError } from "./engine/types";
@@ -372,9 +372,12 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, record:
 								.then((e) => stages.watch(e)),
 						// The same manifest the engine is pinned to (isolate-cached for 60s), so the parse
 						// resolves aliases against the build that will answer it.
-						tagAliases: () =>
+						// A tag search asks again for the build that DID answer, when it was another.
+						tagAliases: (builtAt) =>
 							stages.track("tag-aliases", () =>
-								livePartitionedManifest(env).then((manifest) => liveTagAliases(env, manifest)),
+								builtAt === undefined
+									? livePartitionedManifest(env).then((manifest) => liveTagAliases(env, manifest))
+									: liveTagAliases(env, { format_version: ARCHIVE_FORMAT_VERSION, built_at: builtAt }),
 							),
 						// The KV-only routes' reads (catalog, sets, rulings, the oracle index) as stages too.
 						track: (label, work) => stages.track(label, work),

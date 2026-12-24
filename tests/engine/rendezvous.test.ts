@@ -1124,6 +1124,38 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		expect(text(page.cardsBytes)).toBe('[{"name":"p2"}]');
 	});
 
+	test("a gathered search and a gathered page of rows name the build they are of", async () => {
+		type Named = Promise<{ answeredBuild?: string }>;
+		const { engine } = gather();
+		const both = engine as unknown as { gatherSearchAsObjects(o: unknown): Named; gatherSearchAsJson: () => Named };
+		expect((await both.gatherSearchAsObjects(OPTS)).answeredBuild).toBe("7");
+		expect(((await engine.gatherSearchAsJson(OPTS, "rows")) as { answeredBuild?: string }).answeredBuild).toBe("7");
+		expect(((await engine.gatherSearchAsJson(OPTS, "columns")) as { answeredBuild?: string }).answeredBuild).toBe("7");
+	});
+
+	test("so does every search answered from this object's own store, and a random draw", async () => {
+		type Named = Promise<{ answeredBuild?: string; totalCards: number }>;
+		const { engine } = gather();
+		const own = engine as unknown as Record<string, (...args: unknown[]) => Named>;
+		const store = fakeEngine as typeof fakeEngine & Record<string, unknown>;
+		const cards = async () => ({ totalCards: 1, cardsBytes: new Uint8Array(), rowCount: 0 });
+		Object.assign(store, { scryfallSearch: cards, randomCardsAsJson: cards });
+		try {
+			for (const [call, args] of [
+				["searchCardsAsObjects", [OPTS]],
+				["searchCardsAsJson", [OPTS, "rows"]],
+				["scryfallSearch", [OPTS, "https://x"]],
+				["randomCardsAsJson", [1, [], "rows"]],
+			] as const) {
+				const { answeredBuild, totalCards } = await (own[call] as (...a: unknown[]) => Named).apply(engine, [...args]);
+				expect({ call, answeredBuild, totalCards }).toEqual({ call, answeredBuild: "7", totalCards: 1 });
+			}
+		} finally {
+			delete store.scryfallSearch;
+			delete store.randomCardsAsJson;
+		}
+	});
+
 	test("no partition holds a match: the empty page, with no partition asked", async () => {
 		namesIndexAnswer = [];
 		const { engine, asked } = gather();
@@ -1404,8 +1436,21 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 			expect(csv.headers.get("x-scryfall-has-more")).toBe(hasMore);
 			expect(csv.headers.get("x-total-cards")).toBe(String(CSV_TEST_ROWS.length));
 			expect(csv.headers.get("x-row-count")).toBe(String(json.data.length));
+			expect(csv.headers.get("x-answered-build")).toBe("7");
 		});
 	}
+
+	test("every gathered page names the build it is of, an empty one above all", async () => {
+		// A tag asked in another build's spelling matches nothing: the 404 is the reply that must say so.
+		for (const envelope of [{}, { csv: true }, { pageOffset: 90 }, { csv: true, pageOffset: 90 }]) {
+			const res = await region().page(envelope);
+			expect({ envelope, status: res.status, build: res.headers.get("x-answered-build") }).toEqual({
+				envelope,
+				status: envelope.pageOffset === undefined ? 200 : 422,
+				build: "7",
+			});
+		}
+	});
 
 	test("a pinned page is still the object's own whole card objects, asking no partition", async () => {
 		const cards = CSV_TEST_ROWS.map((row) => write(projectRow(row, CARD_OBJECT_FIELDS), BASE));

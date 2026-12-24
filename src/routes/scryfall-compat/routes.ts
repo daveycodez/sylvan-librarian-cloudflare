@@ -55,6 +55,7 @@ import { loadParser } from "../parser-bridge";
 import { arithmeticNotComparedMessage, usesValueAsPredicate } from "../query-validation";
 import { type RouteContext, tracked } from "../registry";
 import { applyDirectives } from "../search";
+import { type ResolvedTags, resolveTags } from "../tag-trees";
 import {
 	badRequestError,
 	buildPageUrl,
@@ -603,6 +604,7 @@ export async function cardsSearchHandler(
 	const engine = await ctx.getEngine();
 	const parser = await loadParser();
 	let filterTree: unknown;
+	let tags: ResolvedTags;
 	let directives: readonly DirectiveFound[] = [];
 	// Out of band from the tree on purpose — the rewrite lowers a metacharacter-free regex into a
 	// plain literal, and `extrasTriggers` has to tell the two apart. See `Query.loweredRegexTerms`.
@@ -613,7 +615,8 @@ export async function cardsSearchHandler(
 	try {
 		const parsed = parser.parseWithDirectives(policy.query, SCRYFALL_LEX);
 		// Reads the build's alias map only for a query with a tag term (DeferredTagParse).
-		filterTree = await parsed.resolveTree(() => ctx.tagAliases());
+		tags = await resolveTags(ctx, parsed);
+		filterTree = tags.tree;
 		// The policy has already lifted every display option out of the query text (they are not
 		// terms on Scryfall); anything the parser still finds is folded after them.
 		directives = [...policy.directives, ...parsed.directives];
@@ -646,16 +649,18 @@ export async function cardsSearchHandler(
 	// The query as the USER wrote it, before the gate's `NOT is:extra` conjuncts: what the per-miss
 	// log line at the end records (query-shape.ts — no values, only the tree's shape).
 	const userShape = queryShape(filterTree);
-	const gate = await applyExtrasGate(
-		engine,
-		filterTree,
-		{ loweredRegexTerms, expandedDerivedTerms },
-		{
-			includeExtras: policy.include.extras || asBool(params.include_extras),
-			includeVariations: policy.include.variations || asBool(params.include_variations),
-			quietSets: policy.quietSets,
-		},
-	);
+	const gated = (tree: unknown) =>
+		applyExtrasGate(
+			engine,
+			tree,
+			{ loweredRegexTerms, expandedDerivedTerms },
+			{
+				includeExtras: policy.include.extras || asBool(params.include_extras),
+				includeVariations: policy.include.variations || asBool(params.include_variations),
+				quietSets: policy.quietSets,
+			},
+		);
+	const gate = await gated(filterTree);
 	const { includeExtras, includeVariations } = gate;
 	filterTree = gate.tree;
 
@@ -747,6 +752,9 @@ export async function cardsSearchHandler(
 				// Always present, never omitted: false IS Scryfall's default (English/canonical
 				// printings only), and fixing it on the wire keeps "absent" from meaning anything.
 				includeMultilingual,
+				...tags.forBuild(async (tree) =>
+					canonicalStringify(scryfallNegations((await gated(tree)).tree) as FilterValue),
+				),
 			},
 			apiBaseUrl(ctx),
 			{
@@ -1146,6 +1154,7 @@ export async function cardsRandomHandler(
 	const q = truncateScryfallQuery(params.q);
 
 	let filterTreeJson = TRUE_TREE;
+	let forBuild: ReturnType<ResolvedTags["forBuild"]> = {};
 	if (q?.trim()) {
 		// The same ignore-and-continue policy `/cards/search` runs, because Scryfall runs it here
 		// too: `/cards/random?q=subtype:elf` is a 400 "All of your terms were ignored." and not a
@@ -1167,12 +1176,14 @@ export async function cardsRandomHandler(
 		}
 		const parser = await loadParser();
 		let tree: unknown;
+		let tags: ResolvedTags;
 		let loweredRegexTerms: readonly LoweredRegexTerm[] = [];
 		let expandedDerivedTerms: readonly ExpandedDerivedTerm[] = [];
 		try {
 			const parsed = parser.parseWithDirectives(policy.query, SCRYFALL_LEX);
 			// Reads the build's alias map only for a query with a tag term (DeferredTagParse).
-			tree = await parsed.resolveTree(() => ctx.tagAliases());
+			tags = await resolveTags(ctx, parsed);
+			tree = tags.tree;
 			// Out of band from the tree for the same two reasons `/cards/search` carries them out of
 			// band: `name:/bolt/` is lowered to a literal and `is:split` is expanded to `layout:split`
 			// before the wire tree exists, and the gate has to tell each pair apart. See extras-gate.ts.
@@ -1216,17 +1227,21 @@ export async function cardsRandomHandler(
 		// what ~70% of two ungated draws look like — evidence of nothing. Gating it on the strength
 		// of the `q` measurement would quietly remove a sixth of the corpus from the endpoint on an
 		// inference, so it stays as it is until someone measures it.
-		const gate = await applyExtrasGate(
-			engine,
-			tree,
-			{ loweredRegexTerms, expandedDerivedTerms },
-			{
-				includeExtras: policy.include.extras || asBool(params.include_extras),
-				includeVariations: policy.include.variations || asBool(params.include_variations),
-				quietSets: policy.quietSets,
-			},
-		);
-		filterTreeJson = canonicalStringify(scryfallNegations(gate.tree) as FilterValue);
+		const write = async (tree: unknown) => {
+			const gate = await applyExtrasGate(
+				engine,
+				tree,
+				{ loweredRegexTerms, expandedDerivedTerms },
+				{
+					includeExtras: policy.include.extras || asBool(params.include_extras),
+					includeVariations: policy.include.variations || asBool(params.include_variations),
+					quietSets: policy.quietSets,
+				},
+			);
+			return canonicalStringify(scryfallNegations(gate.tree) as FilterValue);
+		};
+		filterTreeJson = await write(tree);
+		forBuild = tags.forBuild(write);
 	}
 
 	try {
@@ -1237,7 +1252,13 @@ export async function cardsRandomHandler(
 		// match set is tiny — and then the picked partition answers NO row, which is visible, and
 		// the count-then-offset draw below takes over. That draw is two gathered searches, 2N
 		// requests, and it was every draw's cost before this (~20 on the ten-partition store).
-		const sampled = await engine.randomCardsAsJson(1, [...CARD_OBJECT_FIELDS], "rows", filterTreeJson);
+		const sampled = await engine.randomCardsAsJson(
+			1,
+			[...CARD_OBJECT_FIELDS],
+			"rows",
+			filterTreeJson,
+			forBuild.treeForBuild,
+		);
 		const sampledRows = JSON.parse(new TextDecoder().decode(sampled.cardsBytes)) as EngineRow[];
 		const sampledRow = sampledRows[0];
 		if (sampledRow) {
@@ -1263,6 +1284,7 @@ export async function cardsRandomHandler(
 				limit: 1,
 				offset: 0,
 				fields: [],
+				...forBuild,
 			},
 			baseUrl,
 		);
@@ -1281,6 +1303,7 @@ export async function cardsRandomHandler(
 				limit: 1,
 				offset,
 				fields: [],
+				...forBuild,
 			},
 			baseUrl,
 		);

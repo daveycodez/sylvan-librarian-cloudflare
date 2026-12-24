@@ -27,8 +27,9 @@ export interface WireParser {
 	 * rewrite passes raised — today, `is:` values this server has no data for, which the search
 	 * route surfaces so a no-match says WHY rather than looking like an empty corpus.
 	 *
-	 * Throws every parse error itself. The tree comes from `resolveTree(ctx.tagAliases)`, which
-	 * reads the build's alias map only for a query that has a tag term (DeferredTagParse).
+	 * Throws every parse error itself. The tree comes from `resolveTree`, which reads the
+	 * build's alias map only for a query that has a tag term (DeferredTagParse); a route asks for it
+	 * through `resolveTags` (tag-trees.ts).
 	 */
 	parseWithDirectives(
 		query: string,

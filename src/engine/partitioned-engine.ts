@@ -157,6 +157,7 @@ import {
 	type SearchPageEnvelope,
 	StaleModulusError,
 	type StoreManifest,
+	type TreeForBuild,
 } from "./types";
 
 /**
@@ -994,7 +995,65 @@ export class PartitionedEngine implements Engine {
 		return restriction !== null && restriction.partitions.length < this.n ? restriction : null;
 	}
 
+	/**
+	 * One search, and for a tag search (`opts.treeForBuild`) the check that the build which answered is
+	 * the one its aliases came from. When it is another, and that build's map writes ANOTHER tree, the
+	 * search is asked once more with it: one more search, for a tag whose spelling moved in a publish
+	 * the router and the objects have not both heard of. Every other answer stands as it came. Once
+	 * and no more — an answer from a third build is kept.
+	 */
 	private async pinnedOrGathered<T>(
+		search: EngineSearchOptions,
+		pinned: (owner: RemoteEngine, partitionCount: number, opts: EngineSearchOptions) => Promise<T>,
+		gathered: (coordinator: RemoteEngine, gatherOpts: EngineSearchOptions) => Promise<T>,
+		empty: (answer: T) => boolean,
+	): Promise<T> {
+		// Without a tag term there is nothing to check: the search goes straight through.
+		if (search.treeForBuild === undefined) {
+			return this.pinnedOrGatheredOnce(search, (owner, n) => pinned(owner, n, search), gathered, empty);
+		}
+		const { treeForBuild, ...opts } = search;
+		let answeredBuild: string | null = null;
+		const noting = async (engine: RemoteEngine, run: Promise<T>): Promise<T> => {
+			const answer = await run;
+			answeredBuild = engine.answeredBuild;
+			return answer;
+		};
+		const ask = (asked: EngineSearchOptions) =>
+			this.pinnedOrGatheredOnce(
+				asked,
+				(owner, n) => noting(owner, pinned(owner, n, asked)),
+				(coordinator, gatherOpts) => noting(coordinator, gathered(coordinator, gatherOpts)),
+				empty,
+			);
+		const answer = await ask(opts);
+		const tree = await this.treeOfAnswer(treeForBuild, answeredBuild, opts.filterTreeJson);
+		if (tree === null) return answer;
+		// The page that is not used: its stream would otherwise hold the object's pipe open.
+		if (answer instanceof Response) answer.body?.cancel().catch(() => {});
+		this.pinnedAnswer = false;
+		this.listPartitions = null;
+		this.gatheredPartitions = null;
+		return ask({ ...opts, filterTreeJson: tree });
+	}
+
+	/** The tree `answeredBuild`'s aliases write, when it is not `sent`; null when the answer stands. */
+	private async treeOfAnswer(
+		treeForBuild: TreeForBuild,
+		answeredBuild: string | null,
+		sent: string | undefined,
+	): Promise<string | null> {
+		if (answeredBuild === null) return null;
+		const tree = await treeForBuild(answeredBuild);
+		if (tree === null || tree === sent) return null;
+		console.warn(
+			`tag search answered from build ${answeredBuild}, whose aliases differ from the ones it was asked with ` +
+				`(router on ${this.storeBuild}); asking once more`,
+		);
+		return tree;
+	}
+
+	private async pinnedOrGatheredOnce<T>(
 		opts: EngineSearchOptions,
 		pinned: (owner: RemoteEngine, partitionCount: number) => Promise<T>,
 		gathered: (coordinator: RemoteEngine, gatherOpts: EngineSearchOptions) => Promise<T>,
@@ -1116,7 +1175,7 @@ export class PartitionedEngine implements Engine {
 	searchCardsAsObjects(opts: EngineSearchOptions): Promise<EngineSearchResult> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.searchCardsAsObjects(opts, n),
+			(owner, n, o) => owner.searchCardsAsObjects(o, n),
 			(c, o) => c.gatherSearchAsObjects(o),
 			(r) => r.totalCards === 0,
 		);
@@ -1125,7 +1184,7 @@ export class PartitionedEngine implements Engine {
 	searchCardsAsJson(opts: EngineSearchOptions, shape: ResultShape): Promise<EngineSerializedResult> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.searchCardsAsJson(opts, shape, n),
+			(owner, n, o) => owner.searchCardsAsJson(o, shape, n),
 			(c, o) => c.gatherSearchAsJson(o, shape),
 			(r) => r.totalCards === 0,
 		);
@@ -1139,7 +1198,7 @@ export class PartitionedEngine implements Engine {
 	 * answering, is null: the caller runs the whole search, which is what it cost before.
 	 */
 	async searchCardsAtAddress(
-		opts: EngineSearchOptions,
+		{ treeForBuild: _, ...opts }: EngineSearchOptions,
 		shape: ResultShape,
 		addressKey: string,
 	): Promise<EngineSerializedResult | null> {
@@ -1158,7 +1217,7 @@ export class PartitionedEngine implements Engine {
 	scryfallSearch(opts: EngineSearchOptions, baseUrl: string): Promise<EngineSerializedResult> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.scryfallSearch(opts, baseUrl, n),
+			(owner, n, o) => owner.scryfallSearch(o, baseUrl, n),
 			(c, o) => c.gatherScryfallSearch(o, baseUrl),
 			(r) => r.totalCards === 0,
 		);
@@ -1172,7 +1231,7 @@ export class PartitionedEngine implements Engine {
 	): Promise<Response> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.scryfallSearchPage(opts, baseUrl, envelope, cache, "cards", n),
+			(owner, n, o) => owner.scryfallSearchPage(o, baseUrl, envelope, cache, "cards", n),
 			async (c, o) => {
 				const page = await c.scryfallSearchPage(o, baseUrl, envelope, cache, "cards2");
 				this.gatheredPartitions = c.gatheredPartitions;
@@ -1299,13 +1358,19 @@ export class PartitionedEngine implements Engine {
 		return this.at(this.weightedPartition()).randomCardsAsObjects(numCards, fields, filterTreeJson);
 	}
 
-	randomCardsAsJson(
+	async randomCardsAsJson(
 		numCards: number,
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
+		treeForBuild?: TreeForBuild,
 	): Promise<EngineSerializedResult> {
-		return this.at(this.weightedPartition()).randomCardsAsJson(numCards, fields, shape, filterTreeJson);
+		const partition = this.weightedPartition();
+		const engine = this.at(partition);
+		const drawn = await engine.randomCardsAsJson(numCards, fields, shape, filterTreeJson);
+		if (treeForBuild === undefined) return drawn;
+		const tree = await this.treeOfAnswer(treeForBuild, engine.answeredBuild, filterTreeJson);
+		return tree === null ? drawn : this.at(partition).randomCardsAsJson(numCards, fields, shape, tree);
 	}
 
 	// ── bare-UUID and external ids: ONE RPC when the filter knows the id ────────

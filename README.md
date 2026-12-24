@@ -1028,7 +1028,11 @@ The complete list of intentional differences:
   store is rebuilt nightly from fresh dumps and Scryfall renames tags: a
   committed map froze on 2026-08-11 while the slugs moved, and when
   `copy-from-graveyard` and `reanimate-copy` swapped roles both spellings
-  returned zero for five weeks. Upstream keeps its design — 10MB of JSONB does
+  returned zero for five weeks. Around a publish the router and the engine
+  objects are on different builds for a few minutes, in either order, so a reply
+  names the build that answered; when that is not the build the aliases came
+  from *and* its map spells the query differently, the search is asked once more
+  (`src/routes/tag-trees.ts`). Upstream keeps its design — 10MB of JSONB does
   not bite on Postgres, and its parser has no seam to resolve through; the
   corrected cost is recorded in that PR.
 - HTML minification is off (upstream's own default).
