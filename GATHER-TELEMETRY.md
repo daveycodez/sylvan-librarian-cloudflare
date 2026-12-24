@@ -68,7 +68,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 
 | Field | Meaning |
 |---|---|
-| `passes` | Runs of the two phases. More than 1 means a page was thrown away for the build it came from; 0 means the names index answered alone. |
+| `passes` | Runs of the two phases. More than 1 means a page was thrown away, for the build it came from or for having asked the wrong number of partitions; 0 means the names index answered alone. |
 | `asked`, `remote` | Partitions in the last run, and those that are other objects |
 | `calls` | Sibling calls the gather wanted |
 | `rpcs` | Sibling RPCs sent for them |
@@ -90,7 +90,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 | `row_calls`, `row_bytes`, `rows_asked` | Follow-up calls, their packets as they arrived, and the rows they were for |
 | `page`, `own_rows` | Rows on the page, and those from the coordinator's own partition |
 | `probe_calls`, `probe_bytes` | The deep probe's |
-| `old`, `old_bytes` | Replies that arrived and were discarded for coming from another build |
+| `old`, `old_bytes` | Replies that arrived and were discarded: from another build, or from a run at the wrong number of partitions |
 
 `page = own_rows + inline_used + rows_asked`. Everything accepted from siblings is `key_bytes + row_bytes + probe_bytes + old_bytes`.
 
@@ -129,5 +129,5 @@ At 1% a quiet hour may hold a handful of samples. Quote medians with their count
 
 - **What losers did.** A hedge that lost is counted as sent. What it computed, moved or loaded is not known, so it is not estimated: real sibling traffic is at least the bytes shown. The same goes for a call that failed.
 - **CPU.** A Worker's clock moves only across I/O. Decoding and merging show as 0, and CPU time comes from Cloudflare's own metrics.
-- **Wire size.** Bytes are packet payloads, without RPC framing. If packets are ever compressed, `key_bytes` and `row_bytes` shrink and the `inline_…bytes` do not, because those are measured on decoded rows. Do not divide one by the other.
+- **Wire size.** Bytes are packet payloads, without RPC framing. Where key packets are compressed (`SEARCH_REPLY_LZ4`), `key_bytes` shrinks and the `inline_…bytes` do not, because those are measured on decoded rows. Do not divide one by the other.
 - **Everything the coordinator sent.** The refresh told to a sibling on an old build is not counted, nor is the store it then loads. Nor is it separated when rows asked of the neighbour region fell back to this one: `rpcs − calls − retries − hedges` is how many did.

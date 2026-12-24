@@ -637,6 +637,62 @@ fn lz4_frame_of(bytes: &[u8], index: usize) -> Vec<u8> {
     out
 }
 
+// ─── LZ4 phase-1 replies between Durable Objects (src/engine/reply-lz4.ts) ───────────────────
+//
+// One key packet as ONE frame of the cache codec above — same header, same xxh3 bit, same block
+// encoder. What the frame is a frame OF, and whether bytes are a frame at all, is never read from
+// the bytes: the RPC reply names its encoding (`SearchKeysReply.encoding`) and the asker named it
+// first. Both exports are pure (no store) and keep nothing: a packet and a frame are resident per call
+// and freed before the next, so linear memory grows by the largest reply and not by how many there
+// were. Measured on a fresh instance (which holds no freed space to reuse): 640KB at the upper bound,
+// 384KB at 170KB, the largest packet in the 2026-12-23 lab, the same after one call or two hundred.
+
+/// The key packets worth compressing, raw bytes, inclusive. Below, the saving is a few KB; above,
+/// one reply would cost a wasm instance (whose memory never shrinks) more than it is given here.
+/// Twinned in reply-lz4.ts, which refuses on the same bounds BEFORE any byte crosses into wasm.
+pub const REPLY_LZ4_MIN_RAW: usize = 32 * 1024;
+pub const REPLY_LZ4_MAX_RAW: usize = 256 * 1024;
+
+/// `packet` as one LZ4 frame, or empty when it should go as it is: out of bounds, or no smaller.
+#[wasm_bindgen]
+pub fn reply_lz4_encode(packet: &[u8]) -> Vec<u8> {
+    if !(REPLY_LZ4_MIN_RAW..=REPLY_LZ4_MAX_RAW).contains(&packet.len()) {
+        return Vec::new();
+    }
+    let frame = lz4_frame_of(packet, 0);
+    if frame.len() > LZ4_FRAME_HEADER && frame.len() < packet.len() { frame } else { Vec::new() }
+}
+
+/// The packet a [`reply_lz4_encode`] frame holds, or an error. Bounds, lengths and checksum are checked
+/// before the output is allocated; that the block decodes to the raw length declared, by decoding it.
+#[wasm_bindgen]
+pub fn reply_lz4_decode(frame: &[u8]) -> Result<Vec<u8>, JsError> {
+    reply_lz4_decode_inner(frame).map_err(|e| JsError::new(&e))
+}
+
+fn reply_lz4_decode_inner(frame: &[u8]) -> Result<Vec<u8>, String> {
+    if frame.len() <= LZ4_FRAME_HEADER {
+        return Err(format!("reply_lz4_decode: {} bytes are no frame", frame.len()));
+    }
+    let (raw, comp, sum) = frame_header(frame);
+    if !(REPLY_LZ4_MIN_RAW..=REPLY_LZ4_MAX_RAW).contains(&raw) {
+        return Err(format!("reply_lz4_decode: frame declares {raw} raw bytes"));
+    }
+    let block = &frame[LZ4_FRAME_HEADER..];
+    if comp != block.len() || frame.len() >= raw {
+        return Err(format!("reply_lz4_decode: frame declares {comp} compressed bytes of {raw} and carries {}", block.len()));
+    }
+    if !sum.xxh3 || FrameSum::of(true, block).value != sum.value {
+        return Err("reply_lz4_decode: frame checksum mismatch".to_string());
+    }
+    let mut out = vec![0u8; raw];
+    match lz4_flex::block::decompress_into(block, &mut out) {
+        Ok(n) if n == raw => Ok(out),
+        Ok(n) => Err(format!("reply_lz4_decode: frame decoded to {n} bytes, header says {raw}")),
+        Err(e) => Err(format!("reply_lz4_decode: {e}")),
+    }
+}
+
 /// Drop the active store, keeping its buffer as the spare the next load refills
 /// (see `store_buffer`: a freed store buffer is NOT reused by the allocator, so
 /// dropping it outright would grow linear memory by a whole store on the next
@@ -2770,6 +2826,69 @@ mod tests {
 
         let err = lz4_decode(&stream, raw.len() - 1, 4096).expect_err("past the total");
         assert!(err.contains("declared total"), "{err}");
+    }
+
+    /// A phase-1 reply round-trips at both ends of its bounds, and goes raw (empty) outside them or
+    /// when a frame would be no smaller.
+    #[test]
+    fn reply_lz4_round_trips_within_its_bounds_and_declines_outside_them() {
+        let packet = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        for len in [REPLY_LZ4_MIN_RAW, 100_003, REPLY_LZ4_MAX_RAW] {
+            let raw = packet(len);
+            let frame = reply_lz4_encode(&raw);
+            assert!(!frame.is_empty() && frame.len() < raw.len(), "{len}");
+            assert_eq!(reply_lz4_decode_inner(&frame).expect("decode"), raw, "{len}");
+        }
+        for len in [0, REPLY_LZ4_MIN_RAW - 1, REPLY_LZ4_MAX_RAW + 1] {
+            assert!(reply_lz4_encode(&packet(len)).is_empty(), "{len} is out of bounds");
+        }
+        let mut state = 0x9E37_79B9u32;
+        let noise: Vec<u8> = (0..REPLY_LZ4_MIN_RAW)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        assert!(reply_lz4_encode(&noise).is_empty(), "a frame no smaller than its packet is not sent");
+    }
+
+    /// Every malformed frame is an error: cut short, grown, flipped anywhere, with either length or
+    /// the checksum kind changed, or honestly checksummed around a block that decodes to another size.
+    #[test]
+    fn reply_lz4_refuses_what_the_encoder_could_not_have_written() {
+        let raw = codec_sample(100_000);
+        let frame = reply_lz4_encode(&raw);
+        let refused = |bytes: &[u8], why: &str| {
+            let err = reply_lz4_decode_inner(bytes).expect_err(why);
+            assert!(err.contains(why), "{err} (expected {why})");
+        };
+        refused(&[], "no frame");
+        refused(&frame[..LZ4_FRAME_HEADER], "no frame");
+        refused(&frame[..frame.len() - 1], "compressed bytes");
+        refused(&[&frame[..], &[0]].concat(), "compressed bytes");
+        refused(&raw, "raw bytes");
+        let with = |at: usize, word: u32| {
+            let mut f = frame.clone();
+            f[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            f
+        };
+        for claimed in [0, REPLY_LZ4_MIN_RAW as u32 - 1, REPLY_LZ4_MAX_RAW as u32 + 1, u32::MAX >> 1] {
+            refused(&with(0, claimed | LZ4_FRAME_XXH3), "raw bytes");
+        }
+        refused(&with(0, raw.len() as u32), "checksum"); // the kind bit lost
+        refused(&with(4, u32::MAX), "compressed bytes");
+        for at in [8, LZ4_FRAME_HEADER, LZ4_FRAME_HEADER + 40, frame.len() - 1] {
+            let mut flipped = frame.clone();
+            flipped[at] ^= 0x01;
+            refused(&flipped, "checksum");
+        }
+        // The checksum covers the block, not the header: a wrong raw length is caught by the decode,
+        // whichever side of the truth it is on.
+        for claimed in [raw.len() as u32 - 1, raw.len() as u32 + 1] {
+            assert!(reply_lz4_decode_inner(&with(0, claimed | LZ4_FRAME_XXH3)).is_err(), "{claimed}");
+        }
     }
 
     /// The frames every cache held before xxh3 — the same header with xxh32 in it and no kind bit —

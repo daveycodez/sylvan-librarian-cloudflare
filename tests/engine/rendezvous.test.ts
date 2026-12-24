@@ -15,9 +15,11 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
+import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
 import { ENGINE_STREAM_PATH } from "../../src/engine/types";
+import { newEngine } from "./wasm-engine";
 
 let clock = 5_000_000;
 let nowSpy: ReturnType<typeof spyOn> | null = null;
@@ -93,6 +95,21 @@ const holdersAsked: string[][] = [];
 
 /** store-vouch.ts: the load context of every getEngine call, for what the caller vouched. */
 const engineContexts: { vouchedBuiltAt?: string }[] = [];
+
+/** reply-lz4.ts: the committed codec, and how often each half ran. */
+const lz4Engine = newEngine();
+type Lz4Glue = { reply_lz4_encode(b: Uint8Array): Uint8Array; reply_lz4_decode(b: Uint8Array): Uint8Array };
+const lz4Runs = { encoded: 0, decoded: 0 };
+const lz4Codec = {
+	encode: (packet: Uint8Array) => {
+		lz4Runs.encoded += 1;
+		return lz4Engine.use((g) => (g as unknown as Lz4Glue).reply_lz4_encode(packet));
+	},
+	decode: (frame: Uint8Array) => {
+		lz4Runs.decoded += 1;
+		return lz4Engine.use((g) => (g as unknown as Lz4Glue).reply_lz4_decode(frame));
+	},
+};
 
 /** x56: the engine labels the fake isolate holds — the `holds=` of a slow gather's line. */
 let residentLabels: string[] = [];
@@ -182,6 +199,7 @@ mock.module("../../src/engine/store", () => ({
 	// entry point on the local single-store path, which these tests exercise.
 	currentManifest: () => (gatherStore?.loaded ? gatherStore.manifest : null),
 	gatherOps: () => (gatherStore?.loaded ? gatherStore.ops : null),
+	replyLz4: () => lz4Codec,
 }));
 
 // The placement probe fetches a trace URL; tests must never touch the network.
@@ -198,7 +216,6 @@ const { CSV_ROW_FIELDS } = await import("../../src/engine/csv-page");
 const { CSV_COLUMNS, cardsToCsv } = await import("../../src/routes/scryfall-compat/csv");
 const { CARD_OBJECT_FIELDS } = await import("../../src/routes/scryfall-compat/objects");
 const { CSV_TEST_ROWS, projectRow } = await import("./csv-rows");
-const { newEngine } = await import("./wasm-engine");
 const { encodeKeyPacket, encodeRowPacket } = await import("../../src/engine/gather");
 const { resetGatherHealthForTests } = await import("../../src/engine/gather-health");
 
@@ -2528,5 +2545,342 @@ describe("an abandoned object gives its storage back only when nobody is calling
 		// And every serving call is what marks the object as in use.
 		const acquire = src.slice(src.indexOf("private async engine(vouched?: string): Promise<Engine> {"));
 		expect(acquire.slice(0, 120)).toContain("lastServedAt.set(this.label, Date.now());");
+	});
+});
+
+describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4.ts)", () => {
+	const WIDTH = 12;
+	const MANIFEST = {
+		store_key: "card-store-v1-7.store",
+		store_bytes: 10 * WIDTH,
+		built_at: "7",
+		card_count: WIDTH,
+		partition_count: WIDTH,
+		format_version: ARCHIVE_FORMAT_VERSION,
+		partitions: Array.from({ length: WIDTH }, (_, p) => ({
+			store_key: `card-store-v1-7-p${p}.store`,
+			store_bytes: 10,
+			chunk_count: 1,
+			card_count: 1,
+		})),
+	};
+	const OPTS = { filterTreeJson: "{}", unique: "card", orderby: "name", limit: WIDTH, offset: 0, fields: ["name"] };
+	/** One card a partition, ~40KB of it repetitive: a packet inside the bounds. */
+	const row = (p: number) =>
+		new TextEncoder().encode(`{"object":"card","name":"p${p}","text":"${`p${p} draws a card. `.repeat(2_500)}"}`);
+	const packet = (p: number, inline: number) =>
+		encodeKeyPacket({
+			total: 1,
+			entries: [{ key: new Uint8Array([p + 1]), vpid: 0 }],
+			inlineRows: inline > 0 ? [row(p)] : [],
+		});
+	const ops = (p: number) => ({
+		storeKey: `card-store-v1-7-p${p}.store`,
+		sortKeyVersion: () => 1,
+		queryKeys: (_opts: unknown, inline: number) => packet(p, inline),
+		fetchRows: () => encodeRowPacket([row(p)]),
+	});
+	type Shaping = Parameters<typeof encodeReply>[2];
+
+	/** The coordinator engine-oc-p0, eleven siblings, and apac-se's copies of them. */
+	function twelve(
+		setting: unknown,
+		{ cold = false, old = [] as number[], stuck = -1, pushed = MANIFEST, damaged = 0 } = {},
+	) {
+		gatherStore = {
+			ownLoad: Promise.resolve(),
+			loaded: !cold,
+			ownLoadMs: 0,
+			events: [],
+			manifest: MANIFEST,
+			ops: ops(0),
+		};
+		/** Every searchKeys a sibling was sent, `<region>:<partition>`, and the shaping with it. */
+		const asks: { to: string; shaping: Shaping }[] = [];
+		const encodings: (string | undefined)[] = [];
+		const sibling = (region: string, p: number) => ({
+			async searchKeys(_opts: unknown, inline: number, shaping: Shaping) {
+				asks.push({ to: `${region}:${p}`, shaping });
+				if (region === "oc" && p === stuck) {
+					// The others answer first; then the fake clock shows this one late, and it stays out.
+					await new Promise((resolve) => setTimeout(resolve, 2));
+					clock += 600;
+					await new Promise((resolve) => setTimeout(resolve, 60));
+				}
+				const packed = packet(p, inline);
+				const reply = {
+					...(old.includes(p) ? { packed } : encodeReply(packed, inline, shaping, lz4Codec.encode)),
+					storeKey: `card-store-v1-7-p${p}.store`,
+					sortKeyVersion: 1,
+					shape: shaping.shape,
+					acquireMs: 0,
+				};
+				encodings.push(reply.encoding);
+				// The declared raw length, off by one: a frame the codec refuses.
+				if (asks.length <= damaged) reply.packed[0] = (reply.packed[0] as number) ^ 1;
+				return reply;
+			},
+			async fetchRows() {
+				return { rowsBytes: encodeRowPacket([row(p)]), shape: "cards" };
+			},
+		});
+		const groups: Shaping[] = [];
+		const id = { name: "engine-oc-p0" };
+		type Engine = {
+			gatherScryfallSearch(
+				o: unknown,
+				baseUrl: string,
+			): Promise<{ totalCards: number; cardsBytes: Uint8Array; gatherReport?: string }>;
+			gatherSearchAsJson(o: unknown, shape: string): Promise<{ cardsBytes: Uint8Array }>;
+			fetch(request: Request): Promise<Response>;
+			searchKeys(o: unknown, inline: number, s: unknown): Promise<{ packed: Uint8Array; encoding?: string }>;
+			searchKeysGroup(o: unknown, i: number, s: Shaping, partitions: number[], width: number): Promise<unknown>;
+		};
+		let engine: Engine;
+		const env = {
+			...(setting === undefined ? {} : { SEARCH_REPLY_LZ4: setting }),
+			SEARCH_ENGINE: {
+				idFromName: (name: string) => name,
+				get: (name: string | typeof id) => {
+					if (name === id) {
+						return {
+							searchKeysGroup: (o: unknown, i: number, s: Shaping, partitions: number[], width: number) => {
+								groups.push(s);
+								return engine.searchKeysGroup(o, i, s, partitions, width);
+							},
+						};
+					}
+					const m = /^engine-(.+)-p(\d+)$/.exec(name as string) as RegExpExecArray;
+					return sibling(m[1] as string, Number(m[2]));
+				},
+			},
+		};
+		const live = JSON.stringify(pushed);
+		const storage = {
+			sql: {
+				exec: (query: string) => ({
+					toArray: () => (query.trim().startsWith("SELECT json FROM live_manifest") ? [{ json: live }] : []),
+				}),
+			},
+		};
+		engine = new SearchEngine({ waitUntil: () => {}, storage, id } as never, env as never) as never;
+		const page = async (opts: unknown = OPTS) => {
+			const got = await engine.gatherScryfallSearch(opts, "https://x");
+			return { total: got.totalCards, bytes: new TextDecoder().decode(got.cardsBytes) };
+		};
+		return { engine, asks, encodings, groups, page };
+	}
+
+	const WHOLE = {
+		total: WIDTH,
+		bytes: `[${Array.from({ length: WIDTH }, (_, p) => new TextDecoder().decode(row(p))).join(",")}]`,
+	};
+	const realWarn = console.warn;
+	let restoreHedge = () => {};
+	beforeEach(() => {
+		resetGatherHealthForTests();
+		resetSiblingMemoryForTests();
+		// No call is late unless a test makes it so.
+		restoreHedge = setSiblingHedgeForTests({ enabled: false, crossRegion: false });
+		Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
+		console.warn = () => {};
+	});
+	afterEach(() => {
+		console.warn = realWarn;
+		restoreHedge();
+		gatherStore = null;
+		resetGatherHealthForTests();
+		resetSiblingMemoryForTests();
+	});
+
+	test("unset, off or unrecognised: no sibling is offered it and the codec never runs", async () => {
+		for (const setting of [undefined, "off", "0", "yes"]) {
+			const { asks, encodings, page } = twelve(setting);
+			expect(await page()).toEqual(WHOLE);
+			expect(asks).toHaveLength(WIDTH - 1);
+			expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
+			expect(encodings.every((e) => e === undefined)).toBe(true);
+			expect(lz4Runs).toEqual({ encoded: 0, decoded: 0 });
+		}
+	});
+
+	test("on: eleven frames, decoded once each, the same page; its own partition is never encoded", async () => {
+		const { asks, encodings, page } = twelve("on");
+		expect(await page()).toEqual(WHOLE);
+		expect(asks.map((a) => a.shaping.accept)).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
+		expect(encodings).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
+		expect(lz4Runs).toEqual({ encoded: WIDTH - 1, decoded: WIDTH - 1 });
+	});
+
+	test("on, while a deploy is rolling: siblings on the build before answer raw, and the page is the same", async () => {
+		const { encodings, page } = twelve("on", { old: [2, 5, 11] });
+		expect(await page()).toEqual(WHOLE);
+		expect(encodings.filter((e) => e === undefined)).toHaveLength(3);
+		expect(lz4Runs.decoded).toBe(WIDTH - 4);
+	});
+
+	test("on: a second page and a /search page are asked as they always were", async () => {
+		const { engine, asks, page } = twelve("on");
+		await page({ ...OPTS, offset: 1 });
+		await engine.gatherSearchAsJson(OPTS, "rows");
+		expect(asks).toHaveLength(2 * (WIDTH - 1));
+		expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
+	});
+
+	test("on: a CSV page's narrow rows are asked raw, and the CSV is the one it is when off", async () => {
+		cardWriter = (rowJson) => rowJson;
+		try {
+			const csv = async (setting: unknown) => {
+				const { engine, asks } = twelve(setting);
+				const envelope = { csv: true, pretty: false, pageOffset: 0, noMatchDetails: "", beyondEndDetails: "" };
+				const body = JSON.stringify({ call: "cards2", opts: OPTS, baseUrl: "https://x", cache: {}, envelope });
+				const page = await engine.fetch(new Request("https://engine/engine/payload", { method: "POST", body }));
+				expect(page.status).toBe(200);
+				expect(asks.map((a) => a.shaping.shape)).toEqual(Array(WIDTH - 1).fill("rows"));
+				expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
+				return page.text();
+			};
+			const on = await csv("on");
+			expect(on.trim().split("\n")).toHaveLength(1 + WIDTH);
+			expect(on).toBe(await csv(undefined));
+			expect(lz4Runs).toEqual({ encoded: 0, decoded: 0 });
+		} finally {
+			cardWriter = null;
+		}
+	});
+
+	test("a percentage draws the arm once a gather: all of its calls offer it, or none do", async () => {
+		const random = spyOn(Math, "random");
+		try {
+			for (const [draw, offered] of [
+				[0.29, true],
+				[0.3, false],
+			] as const) {
+				random.mockClear();
+				random.mockImplementation(() => draw);
+				const { asks, page } = twelve("30");
+				expect(await page()).toEqual(WHOLE);
+				expect(asks.every((a) => (a.shaping.accept === REPLY_LZ4) === offered)).toBe(true);
+				expect(random).toHaveBeenCalledTimes(1);
+			}
+		} finally {
+			random.mockRestore();
+		}
+	});
+
+	test("a cold gather's second invocation offers it for its six siblings and relays their frames undecoded", async () => {
+		const { asks, encodings, groups, page } = twelve("on", { cold: true });
+		expect(await page()).toEqual(WHOLE);
+		expect(groups).toEqual([{ shape: "cards", baseUrl: "https://x", accept: REPLY_LZ4 }]);
+		expect(asks.map((a) => a.shaping.accept)).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
+		expect(encodings).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
+		expect(lz4Runs).toEqual({ encoded: WIDTH - 1, decoded: WIDTH - 1 });
+		// Off, the relay's ask is what it was before the field existed.
+		const off = twelve(undefined, { cold: true });
+		resetSiblingMemoryForTests();
+		expect(await off.page()).toEqual(WHOLE);
+		expect(off.groups).toEqual([{ shape: "cards", baseUrl: "https://x" }]);
+	});
+
+	test("a list or names gather answered from another build decodes nothing of it, then asks every partition", async () => {
+		namesIndexAnswer = [1, 2];
+		try {
+			const name = JSON.stringify({
+				node_type: "CardBinaryOperatorNode",
+				kwargs: { op: ":", lhs: { node_type: "CardAttributeNode", kwargs: { attribute_name: "card_name" } } },
+			});
+			for (const [cold, chosen] of [
+				// Cold: an object already holding another build than the list's does not try the list.
+				[true, { gatherPartitions: { build: "8", partitions: [1, 2] } }],
+				[false, { filterTreeJson: name, namesBuild: "8" }],
+			] as const) {
+				Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
+				resetSiblingMemoryForTests();
+				const { asks, page } = twelve("on", { cold });
+				expect(await page({ ...OPTS, ...chosen })).toEqual(WHOLE);
+				expect(asks).toHaveLength(2 + WIDTH - 1);
+				expect(lz4Runs).toEqual({ encoded: 2 + WIDTH - 1, decoded: WIDTH - 1 });
+			}
+		} finally {
+			namesIndexAnswer = null;
+		}
+	});
+
+	test("a measured gather reports the bytes that crossed, and the rows as decoded (gather-telemetry.ts)", async () => {
+		const measured = async (setting: unknown) => {
+			const { engine } = twelve(setting);
+			const got = await engine.gatherScryfallSearch({ ...OPTS, measureGather: true }, "https://x");
+			expect(new TextDecoder().decode(got.cardsBytes)).toBe(WHOLE.bytes);
+			return Object.fromEntries((got.gatherReport ?? "").split(" ").map((f) => f.split("="))) as Record<string, string>;
+		};
+		const [off, on] = [await measured(undefined), await measured("on")];
+		const rows = Array.from({ length: WIDTH - 1 }, (_, i) => row(i + 1).byteLength).reduce((a, b) => a + b);
+		expect([off.inline_bytes, on.inline_bytes]).toEqual([String(rows), String(rows)]);
+		expect(Number(off.key_bytes)).toBeGreaterThan(rows);
+		expect(Number(on.key_bytes)).toBeLessThan(rows / 10);
+	});
+
+	describe("asked at a width the store turns out not to have", () => {
+		const FIVE = { ...MANIFEST, card_count: 5, partition_count: 5, partitions: MANIFEST.partitions.slice(0, 5) };
+
+		test("nothing of that pass is decoded, so a bad frame in it cannot stop the gather at the right width", async () => {
+			for (const damaged of [0, 1]) {
+				Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
+				resetSiblingMemoryForTests();
+				const { asks, page } = twelve("on", { cold: true, pushed: FIVE, damaged });
+				expect(await page()).toEqual(WHOLE);
+				expect(asks).toHaveLength(4 + WIDTH - 1);
+				expect(lz4Runs).toEqual({ encoded: 4 + WIDTH - 1, decoded: WIDTH - 1 });
+			}
+		});
+
+		test("a store that is back at the first width by the next look is gathered again, not answered empty", async () => {
+			const { asks, page } = twelve("on", { cold: true, pushed: FIVE });
+			let looks = 0;
+			Object.defineProperty(gatherStore, "manifest", { get: () => (looks++ === 0 ? MANIFEST : FIVE) });
+			expect((await page()).total).toBe(5);
+			expect(asks).toHaveLength(2 * 4);
+			expect(lz4Runs.decoded).toBe(4);
+		});
+
+		test("at the right width a bad frame still fails the search", async () => {
+			await expect(twelve("on", { damaged: 1 }).page()).rejects.toThrow("reply_lz4_decode");
+		});
+	});
+
+	test("a late sibling's hedge and the neighbour's copy are offered it too, and one answer is decoded", async () => {
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({
+			enabled: true,
+			crossRegion: true,
+			floorMs: 5,
+			wakingFloorMs: 5,
+			crossAfterMs: 5,
+		});
+		const { asks, page } = twelve("on", { stuck: 4 });
+		expect(await page()).toEqual(WHOLE);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		const toFour = asks.filter((a) => a.to.endsWith(":4"));
+		expect(toFour.map((a) => a.to)).toContain("apac-se:4");
+		expect(toFour.length).toBeGreaterThan(1);
+		expect(toFour.every((a) => a.shaping.accept === REPLY_LZ4)).toBe(true);
+		expect(lz4Runs.decoded).toBe(WIDTH - 1);
+	});
+
+	test("a partition answers searchKeys with a labelled frame only when asked for one", async () => {
+		const { engine } = twelve(undefined);
+		const asked = await engine.searchKeys(OPTS, 1, { shape: "cards", baseUrl: "", accept: REPLY_LZ4 });
+		expect(asked.encoding).toBe(REPLY_LZ4);
+		expect(Bun.deepEquals(lz4Codec.decode(asked.packed), packet(0, 1))).toBe(true);
+		for (const [inline, shaping] of [
+			[1, { shape: "cards", baseUrl: "" }],
+			[1, undefined],
+			[0, { shape: "cards", baseUrl: "", accept: REPLY_LZ4 }],
+			[1, { shape: "rows", baseUrl: "", accept: REPLY_LZ4 }],
+		] as const) {
+			const raw = await engine.searchKeys(OPTS, inline, shaping);
+			expect("encoding" in raw).toBe(false);
+			expect(raw.packed).toEqual(packet(0, inline));
+		}
 	});
 });

@@ -16,6 +16,7 @@
 // be merged — memcmp across encodings is meaningless — so the run refuses them
 // by partition name.
 
+import { decodeReply, REPLY_LZ4, type ReplyEncoding } from "./reply-lz4";
 import type { EngineSearchOptions } from "./types";
 
 /** One phase-1 entry: an opaque sort key and the virtual printing id owning it. */
@@ -660,14 +661,20 @@ export type RowShape = "rows" | "cards" | "columns";
 export interface RowShaping {
 	shape: RowShape;
 	baseUrl: string;
+	/** An encoding the asker can undo, should the partition care to use it (reply-lz4.ts). A build
+	 * without it ignores the field and answers raw. */
+	accept?: ReplyEncoding;
 }
 
 export const ROWS_SHAPING: RowShaping = { shape: "rows", baseUrl: "" };
 
 /** One partition's phase-1 answer, as the RPC carries it. */
 export interface SearchKeysReply {
-	/** encodeKeyPacket layout — the wasm export's bytes, forwarded opaquely. */
+	/** encodeKeyPacket layout — the wasm export's bytes, forwarded opaquely — unless `encoding`
+	 * names something else. Always the bytes that crossed the wire: nothing decodes them in place. */
 	packed: Uint8Array;
+	/** How `packed` is encoded; absent for a plain packet. Only ever what the ask's `accept` named. */
+	encoding?: ReplyEncoding;
 	/** The archive that answered — the pinned-generation check's input. */
 	storeKey: string;
 	/** Leading version byte of every key in `packed`. */
@@ -759,6 +766,19 @@ const encoder = new TextEncoder();
  */
 export interface GatherShaping extends RowShaping {
 	reshape: (row: Record<string, unknown>) => Uint8Array;
+	/** Set on a gather that asks its siblings for LZ4 replies, and what undoes one (reply-lz4.ts). It
+	 * never leaves this object: runTwoPhase asks with `accept`. */
+	decodeLz4?: (frame: Uint8Array) => Uint8Array;
+	/** The one build the caller can use a page from: a gather over partitions chosen by that build's
+	 * index. Phase 1 answered from any other comes back as an empty page naming that build
+	 * (`GatheredPage.builtAt`), with no reply decoded and no phase 2, for the caller to throw away.
+	 * Read here, never sent. */
+	onlyBuild?: string;
+	/** Asked once by a gather that offered LZ4, when its replies are final and before one is decoded:
+	 * false, and the page comes back `discarded`. For a caller that learns only from its own load
+	 * whether it asked the right partitions (search-engine-do.ts `gatherPasses`): a frame it was going
+	 * to throw away must not be able to fail the gather that replaces it. Read here, never sent. */
+	stillWanted?: () => Promise<boolean>;
 }
 
 /** Row JSON in, row JSON out: the shaping /search's row and columnar transports run in. */
@@ -809,7 +829,8 @@ export function tolerateUnknownShape(client: PartitionClient, shape: RowShape): 
 			}
 			const reply = await client.searchKeys(opts, inlineRows, ROWS_SHAPING);
 			return {
-				packed: reply.packed,
+				// Asked for plain bytes: a reply that names an encoding is refused, not passed on unnamed.
+				packed: decodeReply(reply, undefined, undefined),
 				storeKey: reply.storeKey,
 				sortKeyVersion: reply.sortKeyVersion,
 				...(reply.acquireMs === undefined ? {} : { acquireMs: reply.acquireMs }),
@@ -853,6 +874,8 @@ export interface GatheredPage {
 	 * index's build (search-engine-do.ts `gatherRun`).
 	 */
 	builtAt: string;
+	/** `GatherShaping.stillWanted` said no: nothing was decoded or fetched, and this is not a page. */
+	discarded?: true;
 }
 
 /** Parse the slots a route needs as VALUES — the objects path, and columnar. */
@@ -878,7 +901,7 @@ async function askKeys(
 	clients: PartitionClient[],
 	phase1: EngineSearchOptions,
 	budget: number,
-	shaping: GatherShaping,
+	shaping: RowShaping,
 	sleep: (ms: number) => Promise<void>,
 ): Promise<SearchKeysReply[]> {
 	const replies = await Promise.all(clients.map((c) => c.searchKeys(phase1, budget, shaping)));
@@ -937,10 +960,11 @@ async function askKeys(
 export async function runTwoPhase(
 	partitionClients: PartitionClient[],
 	opts: EngineSearchOptions,
-	shaping: GatherShaping,
+	gatherShaping: GatherShaping,
 	sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 	observer: GatherObserver | null = null,
 ): Promise<GatheredPage> {
+	const { decodeLz4, onlyBuild, stillWanted, ...shaping } = gatherShaping;
 	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
 	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
 	const clients = (observer?.observe(partitionClients) ?? partitionClients).map((c) =>
@@ -973,7 +997,7 @@ export async function runTwoPhase(
 		const probe = await askKeys(clients, { ...opts, offset: 0, limit: 1 }, 0, shaping, sleep);
 		observer?.phase("page");
 		acquireMs = probe.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), 0);
-		const probed = probe.map((r) => decodeKeyPacket(r.packed));
+		const probed = probe.map((r) => decodeKeyPacket(decodeReply(r, undefined, undefined)));
 		// The art-less group's row is in no partition's total, and neither is the row of an
 		// artwork two cards share — see ArtlessCandidate and SharedCandidate.
 		const total =
@@ -996,11 +1020,19 @@ export async function runTwoPhase(
 	// (or a build that ignores the argument) simply leaves rows for phase 2 to
 	// fetch, so nothing about the answer depends on it. See inlineRowBudget.
 	const budget = inlineRowBudget(opts.offset, opts.limit, clients.length);
+	// Only this ask may be answered compressed: it is the one whose replies carry whole cards.
+	const accept = decodeLz4 !== undefined && budget > 0 && shaping.shape === "cards" ? REPLY_LZ4 : undefined;
+	const asked: RowShaping = accept === undefined ? shaping : { shape: shaping.shape, baseUrl: shaping.baseUrl, accept };
 	observer?.phase("keys");
-	const replies = await askKeys(clients, phase1, budget, shaping, sleep);
+	const replies = await askKeys(clients, phase1, budget, asked, sleep);
 	observer?.phase("page");
 
 	acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), acquireMs);
+
+	const builtAt = pinnedBuild(replies);
+	if (onlyBuild !== undefined && builtAt !== onlyBuild) {
+		return { total: 0, slots: [], acquireMs, widened: false, builtAt };
+	}
 
 	// Version gate BEFORE any merge: memcmp across key encodings is meaningless.
 	const version = (replies[0] as SearchKeysReply).sortKeyVersion;
@@ -1034,7 +1066,13 @@ export async function runTwoPhase(
 		);
 	}
 
-	const packets = replies.map((r) => decodeKeyPacket(r.packed));
+	if (accept !== undefined && stillWanted !== undefined && !(await stillWanted())) {
+		return { total: 0, slots: [], acquireMs, widened: false, builtAt, discarded: true };
+	}
+
+	// The replies are final here — one build, one key encoding, the shape asked — so a compressed one
+	// is undone exactly once, into bytes of its own: `replies` keeps what crossed the wire.
+	const packets = replies.map((r) => decodeKeyPacket(decodeReply(r, accept, decodeLz4)));
 	// The widening decision is a pure function of the options and the bound filter, so every
 	// partition answers the same; the first packet speaks for the fleet.
 	const widened = packets[0]?.widened ?? false;
@@ -1049,7 +1087,6 @@ export async function runTwoPhase(
 	const total = packets.reduce((s, p) => s + p.total, 0) + apart;
 	const carried = packets.map((p) => p.inlineRows.length);
 	const { page, byPartition } = selectPage(merged, opts.offset, opts.limit, carried);
-	const builtAt = pinnedBuild(replies);
 	observer?.page(
 		page,
 		packets.map((p) => p.inlineRows),
