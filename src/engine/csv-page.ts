@@ -2,9 +2,9 @@
 // the rows the page kept.
 //
 // A CSV row reads a dozen keys of the card object, and the gather used to have every partition
-// build the whole object for every row it offered — ~4.8KB each, most of them losing the merge —
-// for the coordinator to parse and discard. Here the partitions answer in the `"rows"` shape with
-// CSV_ROW_FIELDS alone, and the coordinator runs the engine's own card writer over the survivors.
+// build the whole object, ~4.8KB, for every row it offered, the many that lose the merge included.
+// Here the partitions answer in the `"rows"` shape with CSV_ROW_FIELDS alone, and the coordinator
+// runs the engine's own card writer over the survivors.
 //
 // THE WRITER IS THE ENGINE'S, NOT `toScryfallCard`. Every cell then comes out of the code that wrote
 // it before: `toFixed(2)` and Rust's `{:.2}` round an exact half cent differently (0.125 is "0.13"
