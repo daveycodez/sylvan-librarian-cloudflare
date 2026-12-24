@@ -16,42 +16,60 @@ const SMALL = "a|an|and|as|at|but|by|en|for|if|in|of|on|or|the|to|v\\.?|via|vs\\
 const PUNCT = "!\"“#$%&'‘()*+,\\-–‒—―./:;?@\\[\\\\\\]_`{|}~";
 
 // Python re's \w for str patterns: Unicode alphanumerics + underscore.
-const W = "[\\p{L}\\p{N}_]";
+const UNICODE_W = "[\\p{L}\\p{N}_]";
 // Python re's \b, spelled as lookarounds over the Unicode \w class.
-const B = `(?:(?<=${W})(?!${W})|(?<!${W})(?=${W}))`;
+const UNICODE_B = `(?:(?<=${UNICODE_W})(?!${UNICODE_W})|(?<!${UNICODE_W})(?=${UNICODE_W}))`;
 
-// BUILT ON FIRST USE, not at module evaluation. Every `u`-flagged pattern over \p{L}/\p{N} — and
-// the `iu` ones most of all, which V8 case-closes through ICU at construction — cost ~0.56ms of
-// module evaluation in every isolate (node 24, warm compile cache, 60 cold processes), and only a
-// `name:`/`artist:` term ever reaches titlecase(). Same objects, same flags, built once: SUBPHRASE
-// carries `g`, and String.prototype.replace resets its lastIndex, exactly as before.
-function buildPatterns() {
+function buildPatterns(W: string, B: string, u: "u" | "") {
 	return {
-		SMALL_WORDS: new RegExp(`^(${SMALL})$`, "iu"),
-		SMALL_FIRST: new RegExp(`^([${PUNCT}]*)(${SMALL})${B}`, "iu"),
-		SMALL_LAST: new RegExp(`${B}(${SMALL})[${PUNCT}]?$`, "iu"),
+		SMALL_WORDS: new RegExp(`^(${SMALL})$`, `i${u}`),
+		SMALL_FIRST: new RegExp(`^([${PUNCT}]*)(${SMALL})${B}`, `i${u}`),
+		SMALL_LAST: new RegExp(`${B}(${SMALL})[${PUNCT}]?$`, `i${u}`),
 		// Note: case-sensitive in Python (compiled without re.I).
-		SUBPHRASE: new RegExp(`([:.;?!\\-–‒—―][ ])(${SMALL})`, "gu"),
+		SUBPHRASE: new RegExp(`([:.;?!\\-–‒—―][ ])(${SMALL})`, `g${u}`),
 		// Python '.' matches everything except \n (not JS's wider line-terminator set).
-		MAC_MC: new RegExp(`^([Mm]c|MC)(${W}[^\\n]+)`, "u"),
-		MR_MRS_MS_DR: /^((m((rs?)|s))|Dr)$/iu,
-		INLINE_PERIOD: new RegExp(`${W}[.]${W}`, "iu"),
-		UC_ELSEWHERE: new RegExp(`^[${PUNCT}]*?[a-zA-Z]+[A-Z]+?`, "u"),
-		CAPFIRST: new RegExp(`^[${PUNCT}]*?(${W})`, "u"),
-		APOS_SECOND: new RegExp(`^[dol]['‘]${W}+(?:['s]{2})?$`, "iu"),
-		UC_INITIALS: /^(?:[A-Z]\.|[A-Z]\.[A-Z])+$/u,
-		CONSONANTS_RE: /^[bcdfghjklmnpqrstvwxz]+$/iu,
+		MAC_MC: new RegExp(`^([Mm]c|MC)(${W}[^\\n]+)`, u),
+		MR_MRS_MS_DR: new RegExp("^((m((rs?)|s))|Dr)$", `i${u}`),
+		INLINE_PERIOD: new RegExp(`${W}[.]${W}`, `i${u}`),
+		UC_ELSEWHERE: new RegExp(`^[${PUNCT}]*?[a-zA-Z]+[A-Z]+?`, u),
+		CAPFIRST: new RegExp(`^[${PUNCT}]*?(${W})`, u),
+		APOS_SECOND: new RegExp(`^[dol]['‘]${W}+(?:['s]{2})?$`, `i${u}`),
+		UC_INITIALS: new RegExp("^(?:[A-Z]\\.|[A-Z]\\.[A-Z])+$", u),
+		CONSONANTS_RE: new RegExp("^[bcdfghjklmnpqrstvwxz]+$", `i${u}`),
 	};
 }
-let patterns: ReturnType<typeof buildPatterns> | null = null;
+type Patterns = ReturnType<typeof buildPatterns>;
+
+// BUILT ON FIRST USE, not at module evaluation: only a `name:`/`artist:` term ever reaches
+// titlecase(), and every other isolate would pay for the patterns too. SUBPHRASE carries `g`, and
+// String.prototype.replace resets its lastIndex, so sharing the objects between calls is safe.
+//
+// TWO SETS, because the Unicode one cost the first name of an isolate ~3ms of CPU (node 26, local):
+// V8 builds each \p{L}/\p{N} class through ICU and case-closes the `iu` ones. On ASCII text JS's
+// own \w and \b are Python's, and without `u` an `i` folds only A-Z there, so the second set
+// answers the same for a fraction of it. The whole text decides: one character outside ASCII (an
+// accent, a curly apostrophe, a dash) takes the Unicode set for the call, recursion included.
+let unicodePatterns: Patterns | null = null;
+let asciiPatterns: Patterns | null = null;
+
+function patternsFor(text: string): Patterns {
+	if (/[\u0080-\uffff]/.test(text)) {
+		unicodePatterns ??= buildPatterns(UNICODE_W, UNICODE_B, "u");
+		return unicodePatterns;
+	}
+	asciiPatterns ??= buildPatterns("\\w", "\\b", "");
+	return asciiPatterns;
+}
 
 /**
  * Port of titlecase.titlecase(text) with the upstream call shape:
  * no callback, preserve_blank_lines=False.
  */
 export function titlecase(text: string, smallFirstLast = true): string {
-	patterns ??= buildPatterns();
-	const P = patterns;
+	return titlecaseWith(patternsFor(text), text, smallFirstLast);
+}
+
+function titlecaseWith(P: Patterns, text: string, smallFirstLast: boolean): string {
 	const lines = text.split(/[\r\n]+/);
 	const processed: string[] = [];
 	for (const line of lines) {
@@ -81,7 +99,7 @@ export function titlecase(text: string, smallFirstLast = true): string {
 
 			const macMatch = P.MAC_MC.exec(word);
 			if (macMatch) {
-				tcLine.push(`${pyCapitalize(macMatch[1] as string)}${titlecase(macMatch[2] as string, true)}`);
+				tcLine.push(`${pyCapitalize(macMatch[1] as string)}${titlecaseWith(P, macMatch[2] as string, true)}`);
 				continue;
 			}
 
@@ -105,7 +123,7 @@ export function titlecase(text: string, smallFirstLast = true): string {
 				tcLine.push(
 					word
 						.split("/")
-						.map((t) => titlecase(t, false))
+						.map((t) => titlecaseWith(P, t, false))
 						.join("/"),
 				);
 				continue;
@@ -115,7 +133,7 @@ export function titlecase(text: string, smallFirstLast = true): string {
 				tcLine.push(
 					word
 						.split("-")
-						.map((t) => titlecase(t, false))
+						.map((t) => titlecaseWith(P, t, false))
 						.join("-"),
 				);
 				continue;
