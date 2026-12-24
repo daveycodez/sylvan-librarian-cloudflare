@@ -1295,13 +1295,14 @@ export class SearchEngine extends DurableObject<Env> {
 						(reply) => reply.acquireMs ?? 0,
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
-							// region's answers are pinned to, in the shape asked — see PhaseBuild.
+							// region's answers are pinned to, in the shape asked — see PhaseBuild (and, for a
+							// split gather, warm-split.ts TakenReplies).
 							cross: neighbourCall(p, `partition-${p} searchKeys`, sent(keys), (reply) =>
 								reply.shape !== shaping.shape
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
-									: evidence.refuse(reply, ownBuild()),
+									: evidence.refuse(p, reply, ownBuild()),
 							),
-							heard: (reply) => evidence.noteBuild(reply),
+							heard: (reply) => evidence.heard(reply),
 						},
 					);
 				},
@@ -1429,11 +1430,10 @@ export class SearchEngine extends DurableObject<Env> {
 		const before = trace.length;
 		const limiter = new SiblingLimiter(this.siblingLoad);
 		let group: GroupCall | null = null;
-		const build = String(currentManifest(this.label)?.built_at ?? "");
-		const evidence = new GatherEvidence({ siblings: width - 1, build });
+		const evidence = new GatherEvidence(width - 1);
 		const split = () =>
 			splitClients(
-				this.partitionClients(width, trace, null, limiter, tally, evidence),
+				evidence.watch(this.partitionClients(width, trace, null, limiter, tally, evidence)),
 				plan.grouped,
 				(opts, inlineRows, shaping) => {
 					const half = evidence.half();
@@ -1525,7 +1525,8 @@ export class SearchEngine extends DurableObject<Env> {
 			);
 		}
 		const trace: SiblingCallTiming[] = [];
-		const clients = this.partitionClients(width, trace, manifest, undefined, tally, evidence);
+		const asked = this.partitionClients(width, trace, manifest, undefined, tally, evidence);
+		const clients = evidence?.watch(asked) ?? asked;
 		return Promise.all(
 			partitions.map(async (partition): Promise<GroupedKeys> => {
 				const timing = () => trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;

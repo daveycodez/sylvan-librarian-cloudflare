@@ -109,18 +109,20 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 | Field | Meaning |
 |---|---|
 | `relay_sends` | Calls to itself: 1, or 2 with a retry. Not in `calls` or `rpcs`. |
-| `relay_wait`, `relay_ms` | Its wait for a slot, then sent to answered. `relay_ms` is absent when it failed; the gather then asked those siblings directly. |
+| `relay_wait`, `relay_ms` | Its wait for a slot, then sent to answered. `relay_ms` is absent when it failed or was given up on; the gather then asked directly whichever of those siblings it had no reply from. |
 | `relay_inner` | How long the second invocation spent on its siblings, by its own clock |
 | `relay_replies`, `relay_bytes` | Replies it brought back. The same bytes are also counted where the reply ended up: `key_bytes`, `probe_bytes` when the relay carried a deep page's probe, or `old_bytes` when it was discarded. They crossed twice, once from the sibling and once from the relay. |
 
 A warm split hands its replies over in memory, so there `relay_replies` and `relay_bytes` are 0, `relay_inner` is absent, and `keys_last_wait` and `keys_last_call` are the sibling's own. That also tells the two kinds of relay apart.
 
-A warm split whose `relay_ms` is absent lost the call to itself. It keeps the replies it had and asks directly only for the rest, so do not use that sample's call counts: `calls` can include some that were never sent, and `hedges` can miss some that were. Its page, bytes and rows are right.
+A warm split's second invocation hands its answers over together, when it has them all. So the last reply can be one that had long been in, waiting for that call to return: `keys_last_p` is then only the last sibling of that half to answer, and `keys_last_call` is well below `call_max` or `keys_last`. Leave warm splits out when looking for a slow sibling.
+
+A warm split whose `relay_ms` is absent lost or gave up on the call to itself. It keeps the replies it had and asks directly only for the rest, if any. Do not use that sample's counts or timings of calls: `calls`, `queued` and `wait_max` can include some that were never sent, `hedges` can miss some that were, and a call it stopped waiting for can overwrite the timing of the one that replaced it. Its page, bytes and rows are right. This is about these diagnostics only: the trial's own result (CARD-PARTITIONING.md, "The warm split") counts every enrolled gather, these too, or it would leave out the split's failures.
 
 ## Reading it
 
 - **Is the six-call limit costing anything?** Compare `keys_last_wait` with `keys_last_call`. A large `wait_max` with a small `keys_last_wait` cost nothing: the call that queued was not the one the page waited for.
-- **Is one sibling slow?** Group by `keys_last_p`. One partition far over its share is an object, not the fan-out.
+- **Is one sibling slow?** Group by `keys_last_p`, leaving out warm splits (above). One partition far over its share is an object, not the fan-out.
 - **Are inline rows worth sending?** `inline_used_bytes / inline_bytes` is the share that was needed; `row_calls` is what sending fewer would add to.
 - **Would a smaller packet help?** Correlate `keys_last_call` with `key_bytes / remote` among samples with `cold=0`, `retries=0` and `hedges=0`. A wake hides everything else.
 - **Slow with everything here small?** Look at `rpc − total`, then at `ask − rpc`.

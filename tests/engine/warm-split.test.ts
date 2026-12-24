@@ -3,6 +3,7 @@
 // SearchEngine object is in rendezvous.test.ts, beside the store it mocks.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { PartitionClient } from "../../src/engine/gather";
 import { HedgeEvidence, HedgePhase, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { SiblingLimiter } from "../../src/engine/sibling-limit";
 import type { GroupedKeys } from "../../src/engine/sibling-split";
@@ -128,54 +129,89 @@ describe("a split gather hedges as an ordinary one does", () => {
 	});
 });
 
-describe("evidence of a gather's two halves", () => {
-	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
+const reply = (build: string, sortKeyVersion = 1) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion });
 
-	test("each reads both; once a half is ended its answers stand, and nothing it has out or hears counts", () => {
-		const whole = new GatherEvidence({ siblings: 11, build: "7" });
+/** The half takes this reply for the partition, through the clients it watches. */
+const hears = async (half: GatherEvidence, partition: number, answer: ReturnType<typeof reply>) => {
+	const client = { searchKeys: async () => answer } as unknown as PartitionClient;
+	const [...clients] = half.watch(Array.from({ length: 12 }, () => client));
+	await (clients[partition] as PartitionClient).searchKeys({} as never, 0, {} as never);
+};
+
+describe("evidence of a gather's two halves", () => {
+	test("each reads both; once a half is ended its answers stand, and nothing it has out or hears counts", async () => {
+		const whole = new GatherEvidence(11);
 		const half = whole.half();
 		whole.keys.noteAnswer(5);
 		half.keys.noteAnswer(7);
-		half.noteBuild(reply("7"));
+		await hears(half, 1, reply("7"));
 		half.keys.noteUnhedged(1);
 		half.keys.track(new Promise(() => {}));
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect([...half.keys.answers].sort()).toEqual([5, 7]);
 		expect([whole.keys.unhedged, whole.keys.issued, half.keys.issued]).toEqual([1, 11, 11]);
 		expect(whole.keys.free(new SiblingLimiter())).toBe(5);
-		expect(whole.refuse(reply("7"), "7")).toBeNull();
+		expect(whole.refuse(4, reply("7"), "7")).toBeNull();
 
 		half.keys.end();
 		half.keys.noteAnswer(9);
-		half.noteBuild({ ...reply("7"), sortKeyVersion: 2 });
+		await hears(half, 2, { ...reply("7"), sortKeyVersion: 2 });
+		await hears(half, 3, reply("8"));
 		half.keysFromNeighbour.add(3);
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect(whole.keys.unhedged).toBe(0);
 		expect(whole.keys.free(new SiblingLimiter())).toBe(6);
-		expect(whole.refuse(reply("7"), "7")).toBeNull();
+		expect(whole.refuse(4, reply("7"), "7")).toBeNull();
 		expect(whole.keysFromNeighbour.size).toBe(0);
 		expect(whole.keys.over).toBe(false);
 	});
 });
 
-describe("which answers say what build a neighbour must match", () => {
-	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
-	const refusal = (evidence: GatherEvidence, own: string | undefined, builds: string[]) => {
-		for (const build of builds) evidence.noteBuild(reply(build));
-		return evidence.refuse(reply("10"), own);
+describe("which neighbours' replies a gather can use", () => {
+	/** A split gather whose partitions 0 and up have answered from these builds, half by half in turn. */
+	const split = async (...builds: string[]) => {
+		const whole = new GatherEvidence(11);
+		const half = whole.half();
+		for (const [p, build] of builds.entries()) await hears(p % 2 ? half : whole, p, reply(build));
+		return { whole, half };
 	};
 
-	test("split: only those from the build its coordinator began on", () => {
-		const split = () => new GatherEvidence({ siblings: 11, build: "10" });
-		expect(refusal(split(), "10", ["9", "10", "11"])).toBeNull();
-		expect(refusal(split(), "10", ["9", "11"])).toContain("0 builds");
-		// The object has swapped since: both halves still go by the build it began on.
-		expect(refusal(split(), "11", ["10"])).toBeNull();
-		expect(refusal(split().half(), "11", ["10", "11"])).toBeNull();
+	test("split, a first ask: any build answered from, whichever half heard it, and no other", async () => {
+		const { whole, half } = await split("9", "10");
+		for (const judge of [whole, half]) {
+			expect(judge.refuse(5, reply("9"), "12")).toBeNull();
+			expect(judge.refuse(5, reply("10"), undefined)).toBeNull();
+			expect(judge.refuse(5, reply("11"), "11")).toBe("build 11 where 10 is pinned");
+			expect(judge.refuse(5, reply("8"), "8")).toBe("build 8 where 10 is pinned");
+		}
+		expect(new GatherEvidence(11).refuse(5, reply("9"), "9")).toContain("nothing has answered");
 	});
 
-	test("unsplit: every answer, as ever", () => {
-		expect(refusal(new GatherEvidence(), "10", ["9", "10"])).toContain("2 builds");
+	test("split, a partition that has answered already: the newest build alone", async () => {
+		const { whole } = await split("9", "10");
+		expect(whole.refuse(0, reply("9"), "9")).toBe("build 9 where 10 is pinned");
+		expect(whole.refuse(0, reply("10"), "9")).toBeNull();
+	});
+
+	test("split: the sort-key version that build answered in", async () => {
+		const { whole } = await split("9", "10");
+		await hears(whole, 2, reply("11", 2));
+		expect(whole.refuse(5, reply("11", 2), "9")).toBeNull();
+		expect(whole.refuse(5, reply("11", 1), "9")).toBe("sort-key version 1 where 2 is pinned");
+		expect(whole.refuse(5, reply("9", 2), "9")).toBe("sort-key version 2 where 1 is pinned");
+		await hears(whole, 3, reply("11", 1));
+		expect(whole.refuse(5, reply("11", 2), "9")).toBe("sort-key version 2 where 2,1 is pinned");
+	});
+
+	test("unsplit: the one build every answer names, and this object holds, as ever", () => {
+		const judged = (own: string | undefined, ...builds: string[]) => {
+			const evidence = new GatherEvidence();
+			for (const build of builds) evidence.heard(reply(build));
+			return evidence.refuse(5, reply("10"), own);
+		};
+		expect(judged("10", "10")).toBeNull();
+		expect(judged("10", "9", "10")).toBe("this region's answers name 2 builds");
+		expect(judged("9", "10")).toBe("this object holds build 9 and its siblings 10");
 	});
 });
 
@@ -269,7 +305,7 @@ describe("the group call and its ticket", () => {
 	 * `connection`: settles when the caller's side of the call does, answered or lost. */
 	function call({ arrives = now, asked = now, connection = undefined as Promise<void> | undefined, arrivalMs = 20 }) {
 		const desk = new GroupDesk();
-		const whole = new GatherEvidence({ siblings: 11, build: "7" });
+		const whole = new GatherEvidence(11);
 		const half = whole.half();
 		const seen = { ran: 0, aborted: false, id: "" };
 		const group = new GroupCall(
@@ -339,7 +375,7 @@ describe("the group call and its ticket", () => {
 
 	test("the connection lost with some siblings still to answer: the replies in hand are kept", async () => {
 		const desk = new GroupDesk();
-		const half = new GatherEvidence({ siblings: 11, build: "7" }).half();
+		const half = new GatherEvidence(11).half();
 		const group = new GroupCall(desk, half, (id) => Promise.race([desk.serve(id), lost(3)]), 20);
 		let more = (_: GroupedKeys) => {};
 		const reply = await group.ask((publish) => {
@@ -356,12 +392,7 @@ describe("the group call and its ticket", () => {
 
 	test("a failure is heard at once, or on asking when it came first; an answer with the whole group", async () => {
 		const desk = new GroupDesk();
-		const group = new GroupCall(
-			desk,
-			new GatherEvidence({ siblings: 11, build: "7" }).half(),
-			(id) => desk.serve(id),
-			1000,
-		);
+		const group = new GroupCall(desk, new GatherEvidence(11).half(), (id) => desk.serve(id), 1000);
 		const broken = (partition: number): GroupedKeys => ({ partition, ok: false, error: "x", timing: null });
 		const entry = group.entries((publish) => {
 			publish(broken(6));
@@ -381,7 +412,7 @@ describe("the group call and its ticket", () => {
 
 	test("answers are handed over in the order they came, whatever order they were asked for in", async () => {
 		const desk = new GroupDesk();
-		const half = new GatherEvidence({ siblings: 11, build: "7" }).half();
+		const half = new GatherEvidence(11).half();
 		const group = new GroupCall(desk, half, (id) => desk.serve(id), 1000);
 		const answer = (partition: number) => ({ partition, ok: true, reply: {}, timing: null }) as unknown as GroupedKeys;
 		const entry = group.entries(async (publish) => {

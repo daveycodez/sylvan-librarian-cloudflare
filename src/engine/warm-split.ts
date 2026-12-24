@@ -12,7 +12,7 @@
  * answers, never reaches three, and waits the stall out: 241ms against 47 in the lab's synthetic
  * case, 3.2s against 0.5s with production's stall and floor. So here each invocation is judged by
  * BOTH halves' evidence (GatherEvidence): the answers so far, how many calls are open and late (three
- * late together go straight to the neighbour), and the build the answers name.
+ * late together go straight to the neighbour), and the builds they answered from (TakenReplies).
  *
  * HOW IT IS SHARED. The second invocation runs in the same object, so everything is handed over in
  * memory: the coordinator leaves a ticket on the object's GroupDesk and sends only its id. Each half
@@ -30,7 +30,7 @@
  * already out finish by themselves, so what is asked twice on this account had not answered.
  */
 
-import { builtAtOfStoreKey } from "./gather";
+import { builtAtOfStoreKey, type PartitionClient, type SearchKeysReply } from "./gather";
 import { HedgeEvidence, PhaseBuild } from "./sibling-hedge";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
 import type { GroupedEntry, GroupedKeys, SearchKeysGroupReply, SplitPlan } from "./sibling-split";
@@ -69,46 +69,94 @@ export function warmSplitPlan(width: number, own: number | undefined, limit = SI
 	return waves(plan.grouped.length) < waves(width - 1) ? plan : null;
 }
 
+/**
+ * The replies a split gather has taken, by either half and from its own partition too: what a
+ * neighbour's reply is judged by, in place of PhaseBuild's one build.
+ *
+ * WHY NOT ONE BUILD. While a build is being published this region's answers can name two, and
+ * PhaseBuild then refuses every neighbour. An unsplit gather has often not asked the odd sibling yet
+ * when its rescues are due; a split one asks everybody at once, so it nearly always has, and would
+ * wait out stalls the other rescues.
+ *
+ * WHAT IS SAFE INSTEAD. The page is pinned to the newest build answered from, and every older reply is
+ * asked for again (gather.ts pinGeneration). So on a partition's FIRST ask a neighbour on any build
+ * already answered from will do: it cannot move the pin, and if it is old it is provisional. Once the
+ * partition has answered, another ask is the one correcting that, and only the newest build will do:
+ * a neighbour still on the old one would otherwise win every correction, until the gather gave up.
+ */
+class TakenReplies {
+	/** The sort-key versions each build answered in. */
+	private readonly versions = new Map<string, Set<number>>();
+	private readonly partitions = new Set<number>();
+
+	note(partition: number, reply: BuiltReply): void {
+		this.partitions.add(partition);
+		const build = builtAtOfStoreKey(reply.storeKey);
+		this.versions.set(build, (this.versions.get(build) ?? new Set()).add(reply.sortKeyVersion));
+	}
+
+	refuse(partition: number, reply: BuiltReply): string | null {
+		if (this.versions.size === 0) return "nothing has answered to judge it by";
+		const build = builtAtOfStoreKey(reply.storeKey);
+		const newest = [...this.versions.keys()].reduce((a, b) => (Number(b) > Number(a) ? b : a));
+		const versions = this.versions.get(build);
+		if (versions === undefined || (this.partitions.has(partition) && build !== newest)) {
+			return `build ${build} where ${newest} is pinned`;
+		}
+		if (versions.size !== 1 || !versions.has(reply.sortKeyVersion)) {
+			return `sort-key version ${reply.sortKeyVersion} where ${[...versions].join(",")} is pinned`;
+		}
+		return null;
+	}
+}
+
+type BuiltReply = Pick<SearchKeysReply, "storeKey" | "sortKeyVersion">;
+
 /** What one gather, or one half of a split one, has learnt from the siblings it asked. */
 export class GatherEvidence {
 	readonly keys: HedgeEvidence;
 	/** Partitions whose keys the neighbour region supplied: their rows are asked of it too. */
 	readonly keysFromNeighbour = new Set<number>();
+	private readonly build = new PhaseBuild();
 
-	/** `split`: a split gather's: how many siblings it asks in all, and the build its coordinator held
-	 * when it began. */
+	/** `siblings`: how many a split gather asks in all; absent for any other gather. */
 	constructor(
-		private readonly split?: { siblings: number; build: string },
-		private readonly build = new PhaseBuild(),
+		private readonly siblings?: number,
+		private readonly taken = siblings === undefined ? null : new TakenReplies(),
 	) {
-		this.keys = new HedgeEvidence(split?.siblings);
+		this.keys = new HedgeEvidence(siblings);
 	}
 
-	/** The second half's: judged with this one's, pinned to the same build. Which keys came from the
+	/** The second half's: judged with this one's, by the same replies. Which keys came from the
 	 * neighbour is NOT shared: the coordinator notes it for the replies it accepts. */
 	half(): GatherEvidence {
-		const other = new GatherEvidence(this.split, this.build);
+		const other = new GatherEvidence(this.siblings, this.taken);
 		this.keys.link(other.keys);
 		return other;
 	}
 
-	/**
-	 * One of this region's own answers. Not from a call this half's gather no longer waits for, nor, in
-	 * a split gather, from any build but the coordinator's. A split gather asks everybody at once, so it
-	 * hears a sibling on another build in time for that to stop every rescue, where an unsplit one often
-	 * has not asked it yet. A rescue is provisional either way: the page is pinned to the newest build
-	 * answered from, and every reply from an older one is asked for again (gather.ts pinGeneration).
-	 */
-	noteBuild(reply: Parameters<PhaseBuild["note"]>[0]): void {
-		if (this.keys.over) return;
-		if (this.split && builtAtOfStoreKey(reply.storeKey) !== this.split.build) return;
-		this.build.note(reply);
+	/** One of a split gather's halves' clients, noting each reply it takes. Not one that comes when
+	 * nobody waits for this half any more. */
+	watch(clients: PartitionClient[]): PartitionClient[] {
+		return clients.map((client, partition) => ({
+			...client,
+			searchKeys: async (opts, inlineRows, shaping) => {
+				const reply = await client.searchKeys(opts, inlineRows, shaping);
+				if (!this.keys.over) this.taken?.note(partition, reply);
+				return reply;
+			},
+		}));
 	}
 
-	/** `ownBuild`: what this object holds now. A split gather goes by what it held when it began, so
-	 * that a swap halfway does not have its two halves judge by different builds. */
-	refuse(reply: Parameters<PhaseBuild["refuse"]>[0], ownBuild: string | undefined): string | null {
-		return this.build.refuse(reply, this.split?.build ?? ownBuild);
+	/** One of this region's own answers: what a gather that is not split judges by. */
+	heard(reply: BuiltReply): void {
+		if (this.taken === null) this.build.note(reply);
+	}
+
+	/** Why the neighbour's reply for `partition` cannot be used, or null when it can. `ownBuild`: what
+	 * this object holds now. (A split gather goes by what its own partition answered from.) */
+	refuse(partition: number, reply: BuiltReply, ownBuild: string | undefined): string | null {
+		return this.taken ? this.taken.refuse(partition, reply) : this.build.refuse(reply, ownBuild);
 	}
 }
 

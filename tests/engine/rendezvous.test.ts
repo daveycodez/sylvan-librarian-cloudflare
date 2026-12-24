@@ -2292,11 +2292,13 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			neighbourWaits: (_partition: number): Promise<void> | null => null,
 			/** How long a sibling takes to answer. */
 			takes: (_partition: number): number => 2,
-			/** Siblings that answer from build 8: always, and once asked again. */
-			ahead: new Set<number>(),
-			swapped: false,
-			/** Siblings whose first keys call fails after so many ms. */
-			fails: new Map<number, number>(),
+			/** The build a sibling answers from, by whether this is its first keys call; read as it answers. */
+			builds: (partition: number, first: boolean): string => (first && at.behind.has(partition) ? "6" : "7"),
+			/** What a sibling's first keys call waits for before it answers, or before it fails. */
+			waits: new Map<number, Promise<unknown>>(),
+			fails: new Map<number, Promise<unknown>>(),
+			/** Told of each keys reply, the neighbour's too, once the gather has had time to judge it. */
+			told: (_from: "here" | "neighbour", _partition: number) => {},
 			/** Siblings whose first keys call loses its connection after so many ms. */
 			breaks: new Map<number, number>(),
 			keys: [] as number[],
@@ -2360,7 +2362,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 					if (first && at.failing.has(p)) throw new Error("query failed");
 					const failsAt = first ? at.fails.get(p) : undefined;
 					if (failsAt !== undefined) {
-						await new Promise((resolve) => setTimeout(resolve, failsAt));
+						await failsAt;
 						throw new Error("query failed");
 					}
 					const breaksAt = first ? at.breaks.get(p) : undefined;
@@ -2369,15 +2371,14 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 						throw Object.assign(new Error("Network connection lost."), { retryable: true });
 					}
 					await (held ? released : new Promise((resolve) => setTimeout(resolve, at.takes(p))));
+					if (first && at.waits.has(p)) await at.waits.get(p);
 				} finally {
 					at.open--;
 				}
+				setTimeout(() => at.told("here", p), 1);
 				return {
 					packed: packet(p, inline),
-					storeKey: storeKey(
-						p,
-						at.ahead.has(p) || (at.swapped && !first) ? "8" : first && at.behind.has(p) ? "6" : "7",
-					),
+					storeKey: storeKey(p, at.builds(p, first)),
 					sortKeyVersion: at.reversioned.has(p) ? 2 : 1,
 					shape: shaping.shape,
 					acquireMs: 0,
@@ -2392,6 +2393,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			async searchKeys(_opts: unknown, inline: number, shaping: { shape: string }) {
 				at.neighbour.push(`keys:${p}`);
 				await at.neighbourWaits(p);
+				setTimeout(() => at.told("neighbour", p), 1);
 				return {
 					packed: packet(p, inline),
 					storeKey: storeKey(p, at.neighbourBuild),
@@ -2644,29 +2646,101 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		return Promise.reject(new Error("Network connection lost."));
 	};
 
-	test("a sibling already on the NEXT build, heard early by the split, stops no rescue either", async () => {
+	/**
+	 * A gather while build 8 is being published over 7: p1–p4 do not answer, the neighbour is asked for
+	 * them, and p11 is heard before its answers are judged by a split gather and after them by an unsplit
+	 * one, which had no slot to ask it sooner. In that order, whatever the clock does. The four calls
+	 * then end as `late` says, once the rescues have been judged. The neighbour alone is asked, so that
+	 * no second call to the same object answers instead.
+	 */
+	const publishing = (value: string | undefined, late: "fail" | "answer") => {
 		restoreHedge();
-		restoreHedge = setSiblingHedgeForTests({ floorMs: 200, wakingFloorMs: 200, crossAfterMs: 10 });
+		restoreHedge = setSiblingHedgeForTests({ enabled: false, floorMs: 30, wakingFloorMs: 30 });
+		const all = region(value);
+		const { at } = all;
+		const event = () => {
+			let happen = () => {};
+			const promise = new Promise<void>((resolve) => {
+				happen = resolve;
+			});
+			return { promise, happen };
+		};
+		const [outlier, judged] = [event(), event()];
+		const offered = new Set<number>();
+		at.told = (from, p) => {
+			if (from === "here" && p === 11) outlier.happen();
+			if (from === "neighbour" && offered.add(p).size === 4) judged.happen();
+		};
+		at.neighbourWaits = () => (value ? outlier.promise : null);
+		if (!value) at.waits.set(11, judged.promise);
+		for (const p of [1, 2, 3, 4]) (late === "fail" ? at.fails : at.waits).set(p, judged.promise);
+		/** This object is on build 8 from now on. */
+		const swap = () => {
+			const store = gatherStore as unknown as { manifest: { built_at: string }; ops: { storeKey: string } };
+			store.manifest = { ...store.manifest, built_at: "8" };
+			store.ops = { ...store.ops, storeKey: storeKey(0, "8") };
+		};
+		return { ...all, swap, judged: judged.promise };
+	};
+	const RESCUED = ["keys:1", "keys:2", "keys:3", "keys:4"];
+
+	test("one sibling already on the next build stops no rescue", async () => {
 		for (const value of [undefined, "100"]) {
-			const { at, gather } = region(value);
-			for (const p of [2, 3, 4]) at.fails.set(p, 460);
-			at.fails.set(1, 450);
-			at.takes = (p) => (p === 11 ? 140 : 40);
-			at.ahead.add(11);
-			// This object, and whoever is asked again, swap to it while the gather runs.
-			const swap = setTimeout(() => {
-				at.swapped = true;
-				const store = gatherStore as unknown as { manifest: { built_at: string }; ops: { storeKey: string } };
-				store.manifest = { ...store.manifest, built_at: "8" };
-				store.ops = { ...store.ops, storeKey: storeKey(0, "8") };
-			}, 300);
-			try {
-				expect(await gather()).toBe(wholePage(WIDTH));
-			} finally {
-				clearTimeout(swap);
-			}
-			expect([...at.neighbour].sort()).toEqual(["keys:1", "keys:2", "keys:3", "keys:4"]);
+			const { at, gather, swap, judged } = publishing(value, "fail");
+			at.builds = (p, first) => (p === 11 || !first ? "8" : "7");
+			judged.then(swap);
+			expect(await gather()).toBe(wholePage(WIDTH));
+			expect(sorted(at.keys)).toEqual(sorted([...SIBLINGS, ...SIBLINGS.slice(0, 10)]));
+			expect([...at.neighbour].sort()).toEqual(RESCUED);
 		}
+	});
+
+	test("one sibling still on the build before stops no rescue", async () => {
+		for (const value of [undefined, "100"]) {
+			const { at, gather } = publishing(value, "fail");
+			at.behind.add(11);
+			expect(await gather()).toBe(wholePage(WIDTH));
+			expect(sorted(at.keys)).toEqual([...SIBLINGS, 11]);
+			expect([...at.neighbour].sort()).toEqual(RESCUED);
+		}
+	});
+
+	test("the coordinator the last on the old build: its siblings are rescued from the new one", async () => {
+		for (const value of [undefined, "100"]) {
+			const { at, gather, swap } = publishing(value, "fail");
+			at.builds = () => "8";
+			at.neighbourBuild = "8";
+			// p1's rows are asked for on their own, of whoever its keys came from.
+			at.bare.add(1);
+			// Swapped after its own partition answered, and before a rescue is judged.
+			const waits = at.neighbourWaits;
+			at.neighbourWaits = async (p) => {
+				await waits(p);
+				swap();
+			};
+			expect(await gather()).toBe(wholePage(WIDTH));
+			expect(sorted(at.keys)).toEqual(SIBLINGS);
+			expect([...at.neighbour].sort()).toEqual([...RESCUED, "rows:1"]);
+			expect(at.rows).toEqual([]);
+		}
+	});
+
+	test("the neighbour the last on the old build: its rescues are corrected, and do not win that too", async () => {
+		const { at, gather, swap, judged } = publishing("100", "answer");
+		at.neighbourBuild = "7";
+		at.builds = (p, first) => (p === 11 || p <= 4 || !first ? "8" : "7");
+		at.bare.add(1);
+		judged.then(() => {
+			swap();
+			// Asked again, p1–p4 are late again: the neighbour is offered a second time.
+			at.takes = (p) => (p <= 4 ? 80 : 2);
+		});
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect([...at.neighbour].sort()).toEqual([...RESCUED, ...RESCUED].sort());
+		expect(logged.filter((l) => l.includes("build 7 where 8 is pinned"))).toHaveLength(4);
+		// The keys on the page are this region's after all, and so are p1's rows.
+		expect(sorted(at.keys)).toEqual(sorted([...SIBLINGS, ...SIBLINGS.slice(0, 10)]));
+		expect(at.rows).toEqual([1]);
 	});
 
 	test("measured, the grouped sibling that was slow is the one named, not the last one asked", async () => {
@@ -2692,30 +2766,18 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 				logged.length = 0;
 				for (const p of [1, 2, 6]) at.stuck.add(p);
 				at.behind.add(10);
+				const stale = new Promise<void>((resolve) => {
+					at.told = (_, p) => {
+						if (p === 10) resolve();
+					};
+				});
+				at.neighbourWaits = () => stale;
 				if (arm === "lost") at.self = connectionLost;
 				expect((await rescued()).page).toBe(wholePage(WIDTH));
 				const lines = logged.filter((l) => l.includes("] sibling hedge") && l.includes("won by hedge"));
 				won.push(new Set(lines.map((l) => /hedge p(\d+)/.exec(l)?.[1])).size);
 			}
 			expect(won).toEqual([0, 3, 3]);
-		}
-	});
-
-	test("a slow stale answer the split hears early stops no rescue an unsplit gather makes", async () => {
-		restoreHedge();
-		restoreHedge = setSiblingHedgeForTests({ floorMs: 200, wakingFloorMs: 200, crossAfterMs: 10 });
-		for (const value of [undefined, "100"]) {
-			const { at, rescued } = region(value);
-			logged.length = 0;
-			for (const p of [2, 3, 4]) at.stuck.add(p);
-			// Late, and then no answer at all: without its rescue the whole gather fails.
-			at.fails.set(1, 450);
-			at.takes = (p) => (p === 11 ? 140 : 40);
-			at.behind.add(11);
-			expect((await rescued()).page).toBe(wholePage(WIDTH));
-			expect([...at.neighbour].sort()).toEqual(["keys:1", "keys:2", "keys:3", "keys:4"]);
-			expect(logged.filter((l) => l.includes("] sibling hedge") && l.includes("won by hedge"))).toHaveLength(4);
-			expect(at.keys.filter((p) => p === 11)).toHaveLength(2);
 		}
 	});
 
