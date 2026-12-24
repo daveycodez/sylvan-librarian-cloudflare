@@ -1339,10 +1339,10 @@ pub(crate) fn self_names_of(name_lower: &str) -> Vec<String> {
 
 /// The names `~` may stand for, ONE LIST PER JOINED SEGMENT and in the same order.
 ///
-/// The segments come from splitting the stored text on the separator, and the join dropped every
-/// face whose text was empty — so the faces that line up with them are exactly the faces that
-/// contributed. When that count matches, each segment gets its own face's names and nothing else,
-/// which is the per-face binding Scryfall has.
+/// The segments come from splitting the stored text on the separator, one a face, blank or not
+/// (`searched_oracle_text`) — or, in a store built before 2026-12-24, one for each face that has a
+/// text. When either count matches, each segment gets its own face's names and nothing else, which
+/// is the per-face binding Scryfall has.
 ///
 /// When it does NOT match — a single-face card, a printing-level column like flavor text whose
 /// faces live on the printing rather than here, or any future join this reasoning has not seen —
@@ -1352,10 +1352,11 @@ pub(crate) fn self_names_of(name_lower: &str) -> Vec<String> {
 /// is 2 on api.scryfall.com.
 fn face_self_names(card: &AOracleCard, strings: &AStrings, segments: usize) -> Vec<Vec<String>> {
     if !card.faces.is_empty() {
+        let every = card.faces.len() == segments;
         let contributing: Vec<String> = card
             .faces
             .iter()
-            .filter(|f| str_at(strings, u32::from(f.oracle_text_id)).is_some_and(|t| !t.is_empty()))
+            .filter(|f| every || str_at(strings, u32::from(f.oracle_text_id)).is_some_and(|t| !t.is_empty()))
             .filter_map(|f| str_at(strings, u32::from(f.card_name_id)))
             .map(str::to_lowercase)
             .collect();

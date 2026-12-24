@@ -655,10 +655,14 @@ pub(crate) fn card_from_json(
     // Already lowercased + accent-folded upstream (fold_accents(), #649); read as-is.
     let card_name_folded = jv_opt_str(d, "card_name_folded").unwrap_or_default();
     let oracle_text = jv_opt_str(d, "oracle_text").unwrap_or_default();
-    // A card with more than two faces is searched as if it had no text — see `searched_oracle_text`.
-    let face_count = d.get("card_faces").and_then(Value::as_array).map_or(0, Vec::len);
-    let searched = searched_oracle_text(&oracle_text, face_count);
-    let oracle_text_lower_id = it.intern(searchable_oracle_text(searched));
+    // Its faces decide how much of the text is searched — see `searched_oracle_text`.
+    let face_texts: Vec<String> = d
+        .get("card_faces")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().map(|f| jv_opt_str(f, "oracle_text").unwrap_or_default()).collect())
+        .unwrap_or_default();
+    let searched = searched_oracle_text(&oracle_text, &face_texts);
+    let oracle_text_lower_id = it.intern(searchable_oracle_text(&searched));
     let oracle_full_lower_id = it.intern(searched.to_lowercase());
     let flavor_text = jv_opt_str(d, "flavor_text").unwrap_or_default();
     let flavor_text_lower_id = it.intern(flavor_text.to_lowercase());
@@ -5863,37 +5867,82 @@ mod tests {
         }
     }
 
-    /// A reversible printing's texts are SPLIT as a card's column is: a face without text is not an
-    /// empty one, and a printing whose faces hold none, or number more than two, has one empty text.
+    /// The same two faces read the same on an ordinary card, off its joined column, as on a
+    /// reversible printing, off its own faces: a face that is blank, or only a reminder, is an empty
+    /// text, a reminder that opens a face leaves its empty line, and a card of more than two faces
+    /// has one empty text.
     #[test]
-    fn a_reversible_printings_faces_are_counted_as_a_cards_are() {
-        for (texts, empty) in [
-            (vec!["Meld flies.", "Meld blocks."], false),
-            (vec!["Meld flies.", ""], false),
-            (vec!["", "Meld flies."], false),
-            (vec!["", ""], true),
-            (vec!["Meld flies.", "Meld flies.", "Meld flies."], true),
+    fn a_reversible_printings_faces_read_as_an_ordinary_cards_do() {
+        const REMINDER: &str = "({T}: Add {W}.)";
+        // (each face's text, whether `^$` answers, whether `^~ flies` does)
+        for (texts, empty, flies) in [
+            (vec!["Meld flies.", "Meld blocks."], false, true),
+            (vec!["Meld flies.", ""], true, true),
+            (vec!["", "Meld flies."], true, true),
+            (vec!["", ""], true, false),
+            (vec!["Meld flies.", "Meld flies.", "Meld flies."], true, false),
+            (vec!["Meld flies.", REMINDER], true, true),
+            (vec![REMINDER, "Meld flies."], true, true),
+            (vec![REMINDER, REMINDER], true, false),
+            (vec!["Meld blocks.", "(Transforms from Meld.)\nMeld flies."], true, true),
+            (vec!["Meld flies. (Often.)", "Meld blocks. (Rarely.)"], false, true),
         ] {
-            let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
-            plain["oracle_text"] = json!("Core attacks.");
-            let mut own = plain.clone();
             let faces: Vec<Value> =
                 texts.iter().map(|t| json!({ "name": "Meld", "type_line": "Creature", "oracle_text": t, "colors": ["R"] })).collect();
-            own["card_name"] = json!("Meld // Meld");
-            own["card_name_folded"] = json!("meld // meld");
-            own["scryfall_id"] = json!("own");
-            own["illustration_id"] = json!("own-art");
-            own["card_layout"] = json!("reversible_card");
+            let mut own = annex_row("Meld // Meld", "oracle-core", "own", "en", 10.0);
             own["card_faces"] = json!(faces);
-            own["prefer_score"] = json!(10.0);
-            let store = build_store(&[plain, own]).1;
-            for orig in ["o", "fo"] {
-                for (pattern, hit) in [("^$", empty), ("(?=^$)^$", empty), ("^~ flies", !empty), ("(?=.)^~ flies", !empty)] {
-                    let leaf = || term("oracle_text", orig, value("RegexValueNode", pattern));
-                    for (how, tree) in [("no language", leaf()), ("lang:en", and_of(vec![leaf(), lang_filter("en")]))] {
-                        let total = store.query_value(&tree, &opts_with("printing", false)).expect("answered").total;
-                        assert_eq!(total, usize::from(hit), "{orig}:/{pattern}/ over {texts:?}, {how}");
+            // An ordinary card's column is its faces' texts, joined as the builder joins them.
+            let mut ordinary = own.clone();
+            ordinary["card_layout"] = json!("transform");
+            let written: Vec<&str> = texts.iter().copied().filter(|t| !t.is_empty()).collect();
+            ordinary["oracle_text"] = json!(written.join(crate::filter::FACE_TEXT_SEPARATOR));
+            let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+            plain["oracle_text"] = json!("Core attacks.");
+            own["card_layout"] = json!("reversible_card");
+            own["oracle_text"] = plain["oracle_text"].clone();
+            for (shape, rows) in [("ordinary", vec![ordinary]), ("reversible", vec![plain, own])] {
+                let store = build_store(&rows).1;
+                // `fo:` keeps its reminders, so only a blank face is empty to it.
+                let fo_empty = empty && !texts.iter().any(|t| t.starts_with('('));
+                for (orig, empty) in [("o", empty), ("fo", fo_empty)] {
+                    for (pattern, hit) in
+                        [("^$", empty), ("(?=^$)^$", empty), ("^$|~zz", empty), ("^~ flies", flies), ("(?=.)^~ flies", flies), ("^..$", false)]
+                    {
+                        let leaf = || term("oracle_text", orig, value("RegexValueNode", pattern));
+                        for (how, tree) in [("no language", leaf()), ("lang:en", and_of(vec![leaf(), lang_filter("en")]))] {
+                            let total = store.query_value(&tree, &opts_with("printing", false)).expect("answered").total;
+                            assert_eq!(total, usize::from(hit), "{shape} {orig}:/{pattern}/ over {texts:?}, {how}");
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    /// A `~` is the name of the face it is asked of beside a BLANK face too: neither the ordinary
+    /// card nor the reversible printing takes the front's mention of its twin for its own name.
+    #[test]
+    fn a_blank_face_does_not_lend_its_name_to_the_other() {
+        let faces = json!([
+            { "name": "Front", "type_line": "Creature", "oracle_text": "Back flies.\nFront blocks.", "colors": ["R"] },
+            { "name": "Back", "type_line": "Creature", "oracle_text": "", "colors": ["R"] },
+        ]);
+        let mut own = annex_row("Front // Back", "oracle-core", "own", "en", 10.0);
+        own["card_faces"] = faces;
+        let mut ordinary = own.clone();
+        ordinary["card_layout"] = json!("transform");
+        ordinary["oracle_text"] = json!("Back flies.\nFront blocks.");
+        let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+        plain["oracle_text"] = json!("Core attacks.");
+        own["card_layout"] = json!("reversible_card");
+        own["oracle_text"] = plain["oracle_text"].clone();
+        for (shape, rows) in [("ordinary", vec![ordinary]), ("reversible", vec![plain, own])] {
+            let store = build_store(&rows).1;
+            for orig in ["o", "fo"] {
+                for (pattern, hits) in [("~ blocks", 1), ("~ flies", 0), ("^$", 1)] {
+                    let leaf = term("oracle_text", orig, value("RegexValueNode", pattern));
+                    let total = store.query_value(&leaf, &opts_with("printing", false)).expect("answered").total;
+                    assert_eq!(total, hits, "{shape} {orig}:/{pattern}/");
                 }
             }
         }

@@ -1970,7 +1970,20 @@ fn strip_delimited(text: &str, open: u8, close: char) -> std::borrow::Cow<'_, st
 /// Stored, not computed per query: every text predicate, the bound substring sets and the
 /// trigram postings read this one string, so they all agree and none of them pays. Thirteen
 /// cards, roughly 2.5 KB across the whole store.
+///
+/// EACH FACE OF A JOINED TEXT ON ITS OWN. A reminder takes the whitespace before it, so stripping
+/// the join took the line break out of the separator wherever the back face OPENS with a reminder:
+/// 46 transform cards ("(Transforms from Search for Azcanta.)\n{T}: Add {U}.") lost the empty line
+/// a leading reminder leaves, and a face that is nothing but a reminder would lose its separator,
+/// and be read as part of the front. On api.scryfall.com 2026-12-24 `!"Search for Azcanta" o:/^$/`
+/// is all 5 printings, and rex/21 to 25 (Plains // Plains and the rest, a reminder on each face)
+/// answer `o:/^$/` and not `o:/^..$/`.
 pub(crate) fn searchable_oracle_text(oracle_text: &str) -> String {
+    let faces: Vec<String> = oracle_text.split(filter::FACE_TEXT_SEPARATOR).map(searchable_face_text).collect();
+    faces.join(filter::FACE_TEXT_SEPARATOR)
+}
+
+fn searchable_face_text(oracle_text: &str) -> String {
     let printed = strip_reminder_text(oracle_text).to_lowercase();
     if !(printed.contains('[') && printed.contains("cleave {")) {
         return printed;
@@ -2001,9 +2014,22 @@ pub(crate) fn searchable_oracle_text(oracle_text: &str) -> String {
 /// There // They're // Their — and the first is not an extra, so it answered seven of mtg-seeker's
 /// 2026-10-04 reports here and none on Scryfall.
 ///
+/// A BLANK FACE IS A FACE. The builder's join drops one, separator and all, and Scryfall searches
+/// it as the empty text it is: `fo:/^$/ layout:transform date<2026-08-01` is 7 printings on
+/// api.scryfall.com 2026-12-24, exactly the four transform cards whose back is a vanilla creature
+/// (Ecstatic Awakener // Awoken Demon). So where one of two faces is blank its place is put back.
+/// `faces` is each face's own text, "" where it has none.
+///
 /// The text the card object PRINTS is untouched: each face keeps its `oracle_text`.
-pub(crate) fn searched_oracle_text(oracle_text: &str, face_count: usize) -> &str {
-    if face_count > 2 { "" } else { oracle_text }
+pub(crate) fn searched_oracle_text<'a>(oracle_text: &'a str, faces: &[String]) -> std::borrow::Cow<'a, str> {
+    match faces {
+        [_, _, _, ..] => "".into(),
+        // Only a text that IS the join of its faces: one of them, the other being blank.
+        [front, back] if front.is_empty() != back.is_empty() && (front == oracle_text || back == oracle_text) => {
+            format!("{front}{}{back}", filter::FACE_TEXT_SEPARATOR).into()
+        }
+        _ => oracle_text.into(),
+    }
 }
 
 /// Build-time hash-consing interner; `strings` becomes CardData.strings.
@@ -2684,15 +2710,18 @@ fn card_from_pydict(d: &Bound<PyDict>, it: &mut Interner, vocab: &mut VocabInter
     // Already lowercased + accent-folded in Python (fold_accents(), #649); read as-is.
     let card_name_folded = opt_str(d, "card_name_folded").unwrap_or_default();
     let oracle_text = opt_str(d, "oracle_text").unwrap_or_default();
-    // A card with more than two faces is searched as if it had no text — see `searched_oracle_text`.
-    let face_count = d
+    // Its faces decide how much of the text is searched — see `searched_oracle_text`.
+    let face_texts: Vec<String> = d
         .get_item("card_faces")
         .ok()
         .flatten()
-        .and_then(|v| v.cast::<PyList>().ok().map(|l| l.len()))
-        .unwrap_or(0);
-    let searched = searched_oracle_text(&oracle_text, face_count);
-    let oracle_text_lower_id = it.intern(searchable_oracle_text(searched));
+        .and_then(|v| {
+            let text = |f: Bound<PyAny>| f.cast::<PyDict>().ok().and_then(|f| opt_str(f, "oracle_text")).unwrap_or_default();
+            v.cast::<PyList>().ok().map(|l| l.iter().map(text).collect())
+        })
+        .unwrap_or_default();
+    let searched = searched_oracle_text(&oracle_text, &face_texts);
+    let oracle_text_lower_id = it.intern(searchable_oracle_text(&searched));
     let oracle_full_lower_id = it.intern(searched.to_lowercase());
     let flavor_text = opt_str(d, "flavor_text").unwrap_or_default();
     let flavor_text_lower_id = it.intern(flavor_text.to_lowercase());
@@ -7174,8 +7203,8 @@ pub(crate) struct DivergentReading {
     pub(crate) collated: String,
     pub(crate) lower: String,
     /// Each face's rules text as `o:` reads it (`searchable_oracle_text`) and as `fo:` does
-    /// (plain lowercase). As the card's own column is split: a face without text is no face, and
-    /// where that leaves none — or there are more than two — the text is there, and empty.
+    /// (plain lowercase), a blank face's as "". More than two faces are one empty text, as the
+    /// card's own column is — see `searched_oracle_text`.
     pub(crate) oracle: Vec<String>,
     pub(crate) full_oracle: Vec<String>,
     /// What a `~` stands for in each of those texts: the names of the face it is on.
@@ -7192,17 +7221,13 @@ impl DivergentReadings {
                 let Some(own) = data.cards[u32::from(*cid) as usize].divergent.first() else { return DivergentReading::default() };
                 let folded = str_at(&data.strings, u32::from(own.card_name_folded_id)).unwrap_or_default();
                 let lower = str_at(&data.strings, u32::from(own.card_name_id)).unwrap_or_default().to_lowercase();
-                // (name, rules text) of each face that is searched.
+                // (name, rules text) of each face as it is searched.
                 let text = |id: u32| str_at(&data.strings, id).unwrap_or_default();
-                let mut faces: Vec<(&str, &str)> = own
-                    .faces
-                    .iter()
-                    .map(|face| (text(u32::from(face.card_name_id)), searched_oracle_text(text(u32::from(face.oracle_text_id)), own.faces.len())))
-                    .filter(|(_, raw)| !raw.is_empty())
-                    .collect();
-                if faces.is_empty() {
-                    faces.push(("", ""));
-                }
+                let faces: Vec<(&str, &str)> = if own.faces.len() > 2 {
+                    vec![("", "")]
+                } else {
+                    own.faces.iter().map(|face| (text(u32::from(face.card_name_id)), text(u32::from(face.oracle_text_id)))).collect()
+                };
                 DivergentReading {
                     collated: collate_name(folded),
                     lower,
