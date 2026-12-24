@@ -2348,3 +2348,16 @@ export function gatherOps(label?: string): GatherOps | null {
 			decodeFuzzyCandidates(handle.fuzzy_candidates(name, setCode, FUZZY_SIMILARITY_FLOOR, FUZZY_CANDIDATE_CLASSES)),
 	};
 }
+
+/**
+ * The LZ4 codec for phase-1 replies (reply-lz4.ts), in `label`'s own wasm instance — the one that
+ * wrote the packet, or the one the coordinator's store lives in. Needs no loaded store: a gather that
+ * leaves the coordinator's own partition out may decode before anything is loaded here.
+ */
+export function replyLz4(label: string): {
+	encode(packet: Uint8Array): Uint8Array;
+	decode(frame: Uint8Array): Uint8Array;
+} {
+	const handle = wasm.engineFor(label);
+	return { encode: handle.reply_lz4_encode, decode: handle.reply_lz4_decode };
+}
