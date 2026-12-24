@@ -81,7 +81,14 @@ import { nameReplySettles } from "./name-settle";
 import { probePlacement } from "./placement";
 import { ENGINE_SHED_ERROR, SIBLING_CALL_DEADLINE_MS, siblingCall, withDeadline } from "./remote-engine";
 import { BURST_MEMORY_MS, foldWidthAnnouncement } from "./shard-controller";
-import { type CrossTarget, HedgePhase, hedgeNeighbourOf, siblingHedgeLine, siblingMemoryOf } from "./sibling-hedge";
+import {
+	CallNotWantedError,
+	type CrossTarget,
+	HedgePhase,
+	hedgeNeighbourOf,
+	siblingHedgeLine,
+	siblingMemoryOf,
+} from "./sibling-hedge";
 import { SiblingLimiter, type SiblingLoad } from "./sibling-limit";
 import { type GroupedKeys, planSplit, type SearchKeysGroupReply, splitClients } from "./sibling-split";
 import {
@@ -1096,7 +1103,7 @@ export class SearchEngine extends DurableObject<Env> {
 		// stuck one?), the build this region's phase-1 answers name, and which partitions' keys the
 		// neighbour supplied.
 		const memory = siblingMemoryOf(this.label);
-		const { build: pinned, keysFromNeighbour } = evidence;
+		const { keysFromNeighbour } = evidence;
 		const ownBuild = () => {
 			const built = String(currentManifest(this.label)?.built_at ?? "");
 			return built === "" ? undefined : built;
@@ -1184,10 +1191,13 @@ export class SearchEngine extends DurableObject<Env> {
 							},
 						},
 			);
+			// Never sent, so there is nothing to time or to log.
+			if (!call.ok && call.error instanceof CallNotWantedError) throw call.error;
 			const acquireMs = call.ok ? acquireMsOf(call.value) : 0;
 			const { hedge } = call;
 			// Neither is learnt from a call nobody was waiting for by then (HedgeEvidence.end): the one that
-			// replaced it teaches the same thing, and one late sibling must not count twice.
+			// replaced it teaches the same thing, and one late sibling must not count twice. (That a sibling
+			// ANSWERED is learnt whenever it does, above: it is as true of a call nobody waits for.)
 			if (!evidence.keys.over) {
 				// Cooling: the neighbour answered for this region's sibling, which was later still — two in
 				// a row and its calls go to the neighbour at the cooling floor (SiblingMemory.cooling).
@@ -1242,7 +1252,7 @@ export class SearchEngine extends DurableObject<Env> {
 					return timed(
 						p,
 						"searchKeys",
-						() => siblingCall(`partition-${p} searchKeys`, connect, keys, where),
+						() => siblingCall(`partition-${p} searchKeys`, connect, keys, where, () => !evidence.keys.over),
 						(reply) => reply.acquireMs ?? 0,
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
@@ -1250,9 +1260,9 @@ export class SearchEngine extends DurableObject<Env> {
 							cross: neighbourCall(p, `partition-${p} searchKeys`, keys, (reply) =>
 								reply.shape !== shaping.shape
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
-									: pinned.refuse(reply, ownBuild()),
+									: evidence.refuse(reply, ownBuild()),
 							),
-							heard: (reply) => pinned.note(reply),
+							heard: (reply) => evidence.noteBuild(reply),
 						},
 					);
 				},
@@ -1385,7 +1395,7 @@ export class SearchEngine extends DurableObject<Env> {
 							),
 						),
 					);
-					return group.ask(() => this.askGroup(opts, inlineRows, shaping, plan.grouped, width, half));
+					return group.ask((publish) => this.askGroup(opts, inlineRows, shaping, plan.grouped, width, half, publish));
 				},
 				(entry) => {
 					if (entry.timing) trace.push(entry.timing);
@@ -1397,7 +1407,7 @@ export class SearchEngine extends DurableObject<Env> {
 			clients,
 			end: (answered) => {
 				// A failed gather's grouped siblings are not to be asked directly once the group is closed.
-				if (!answered) evidence.supersede();
+				if (!answered) evidence.keys.end();
 				group?.close();
 				// The trial's own result, for split and control alike. Only enrolled gathers log it.
 				console.log(
@@ -1430,7 +1440,8 @@ export class SearchEngine extends DurableObject<Env> {
 		return { calls: await this.askGroup(opts, inlineRows, shaping, partitions, width) };
 	}
 
-	/** Both splits' second half: `evidence` is a warm one's, linked to its coordinator's. */
+	/** Both splits' second half. A warm one's `evidence` is linked to its coordinator's, and `publish`
+	 * hears each reply as it comes. */
 	private async askGroup(
 		opts: EngineSearchOptions,
 		inlineRows: number,
@@ -1438,6 +1449,7 @@ export class SearchEngine extends DurableObject<Env> {
 		partitions: number[],
 		width: number,
 		evidence?: GatherEvidence,
+		publish?: (entry: GroupedKeys) => void,
 	): Promise<GroupedKeys[]> {
 		const own = parseEngineName(this.label)?.partition;
 		const { width: here, manifest } = await this.gatherWidth();
@@ -1448,16 +1460,19 @@ export class SearchEngine extends DurableObject<Env> {
 		}
 		const trace: SiblingCallTiming[] = [];
 		const clients = this.partitionClients(width, trace, manifest, undefined, evidence);
-		const settled = await Promise.allSettled(
-			partitions.map((p) => (clients[p] as PartitionClient).searchKeys(opts, inlineRows, shaping)),
+		return Promise.all(
+			partitions.map(async (partition): Promise<GroupedKeys> => {
+				const timing = () => trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;
+				const entry: GroupedKeys = await (clients[partition] as PartitionClient)
+					.searchKeys(opts, inlineRows, shaping)
+					.then(
+						(reply) => ({ partition, ok: true as const, reply, timing: timing() }),
+						(error) => ({ partition, ok: false as const, error: String(error), timing: timing() }),
+					);
+				publish?.(entry);
+				return entry;
+			}),
 		);
-		return settled.map((outcome, i): GroupedKeys => {
-			const partition = partitions[i] as number;
-			const timing = trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;
-			return outcome.status === "fulfilled"
-				? { partition, ok: true, reply: outcome.value, timing }
-				: { partition, ok: false, error: String(outcome.reason), timing };
-		});
 	}
 
 	/**

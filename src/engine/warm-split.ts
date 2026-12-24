@@ -24,9 +24,10 @@
  * it asks nobody. The call is a fetch, not an RPC, because a fetch can be ABORTED: the coordinator's
  * other five calls may be stuck too, and a call merely ignored would hold the sixth slot, leaving
  * none for the siblings now to be asked directly. A group that started but lost its connection has
- * GROUP_ARRIVAL_MS more to publish its replies; then its siblings are asked again and it is cut off:
- * all it had noted stops counting, and it sends and hedges nothing more. Calls it already had out
- * finish by themselves, so only those can be asked twice.
+ * GROUP_ARRIVAL_MS more to finish. It hands over each reply as it comes, so what it has by then is
+ * kept, with all that was learnt from it, exactly as if this gather had asked; only the siblings that
+ * have not answered are asked again. The group sends and hedges nothing more from then on; its calls
+ * already out finish by themselves, so a sibling can be asked twice only if it had not answered.
  */
 
 import { HedgeEvidence, PhaseBuild } from "./sibling-hedge";
@@ -70,38 +71,43 @@ export function warmSplitPlan(width: number, own: number | undefined, limit = SI
 /** What one gather, or one half of a split one, has learnt from the siblings it asked. */
 export class GatherEvidence {
 	readonly keys: HedgeEvidence;
-	readonly build = new PhaseBuild();
 	/** Partitions whose keys the neighbour region supplied: their rows are asked of it too. */
 	readonly keysFromNeighbour = new Set<number>();
 
 	/** `siblings`: how many the whole gather asks, when no one invocation asks them all. */
-	constructor(private readonly siblings?: number) {
+	constructor(
+		private readonly siblings?: number,
+		private readonly build = new PhaseBuild(),
+	) {
 		this.keys = new HedgeEvidence(siblings);
 	}
 
-	/** The second half's, linked to this one's. Which keys came from the neighbour is NOT shared: the
-	 * coordinator notes it for the replies it accepts. */
+	/** The second half's: judged with this one's, pinned to the same build. Which keys came from the
+	 * neighbour is NOT shared: the coordinator notes it for the replies it accepts. */
 	half(): GatherEvidence {
-		const other = new GatherEvidence(this.siblings);
+		const other = new GatherEvidence(this.siblings, this.build);
 		this.keys.link(other.keys);
-		this.build.link(other.build);
 		return other;
 	}
 
-	/** Nobody is waiting for this half any more: it asks nothing more, and nothing it has noted, or
-	 * goes on to note, counts for the other. */
-	supersede(): void {
-		this.keys.end();
-		this.build.unlink();
+	/** One of this region's own answers. Not from a call this half's gather no longer waits for. */
+	noteBuild(reply: Parameters<PhaseBuild["note"]>[0]): void {
+		if (!this.keys.over) this.build.note(reply);
+	}
+
+	refuse(...args: Parameters<PhaseBuild["refuse"]>): string | null {
+		return this.build.refuse(...args);
 	}
 }
 
 interface GroupTicket {
-	/** Ask the group's siblings: run by the second invocation, so every call it makes is that one's. */
-	ask: () => Promise<GroupedKeys[]>;
+	/** Ask the group's siblings, giving each reply to `publish` as it comes: run by the second
+	 * invocation, so every call it makes is that one's. */
+	ask: (publish: (entry: GroupedKeys) => void) => Promise<unknown>;
 	started: boolean;
-	/** The replies, left in memory for the coordinator: nothing is serialized a second time. */
-	calls: GroupedKeys[] | null;
+	done: boolean;
+	/** The replies so far, left in memory for the coordinator: nothing is serialized a second time. */
+	calls: GroupedKeys[];
 }
 
 /** One object's group calls that have been sent and not yet started. */
@@ -115,7 +121,7 @@ export class GroupDesk {
 	/** The id is random, not a count: a call sent by an instance since replaced must match nothing here. */
 	offer(ask: GroupTicket["ask"]): { id: string; ticket: GroupTicket } {
 		const id = crypto.randomUUID();
-		const ticket: GroupTicket = { ask, started: false, calls: null };
+		const ticket: GroupTicket = { ask, started: false, done: false, calls: [] };
 		this.waiting.set(id, ticket);
 		return { id, ticket };
 	}
@@ -131,14 +137,15 @@ export class GroupDesk {
 		if (!ticket) return;
 		this.waiting.delete(id);
 		ticket.started = true;
-		ticket.calls = await ticket.ask().catch(() => []);
+		await ticket.ask((entry) => ticket.calls.push(entry)).catch(() => {});
+		ticket.done = true;
 	}
 }
 
 /**
  * How a group call ended: its replies came back; they were read from memory when the call's own
- * return was late or lost; it had not started in time; or it failed. The last two leave every
- * grouped sibling to be asked directly.
+ * return was late or lost; it had not started in time; or it failed. The last two leave the grouped
+ * siblings it has no reply from to be asked directly.
  */
 export type GroupOutcome = "answered" | "recovered" | "abandoned" | "failed";
 
@@ -157,7 +164,7 @@ export class GroupCall {
 		private readonly arrivalMs = GROUP_ARRIVAL_MS,
 	) {}
 
-	/** Never rejects: no calls means none of the group's siblings was answered for. */
+	/** Never rejects: a sibling with no entry in the reply was not answered for. */
 	ask(siblings: GroupTicket["ask"]): Promise<SearchKeysGroupReply> {
 		const { id, ticket } = this.desk.offer(siblings);
 		this.id = id;
@@ -167,14 +174,14 @@ export class GroupCall {
 			let lost = false;
 			// Looked at by this invocation's own timer; the other one only ever writes the ticket.
 			const look = () => {
-				if (ticket.calls !== null) this.finish("recovered", ticket.calls);
+				if (ticket.done) this.finish("recovered", ticket.calls);
 				else if (!ticket.started) this.finish("abandoned");
-				else if (lost) this.finish("failed");
+				else if (lost) this.finish("failed", ticket.calls);
 				else this.timer = setTimeout(look, this.arrivalMs);
 			};
 			const gone = () => {
 				if (this.outcome !== "pending") return;
-				if (ticket.calls !== null) this.finish("recovered", ticket.calls);
+				if (ticket.done) this.finish("recovered", ticket.calls);
 				else if (!ticket.started) this.finish("failed");
 				else {
 					lost = true;
@@ -183,23 +190,22 @@ export class GroupCall {
 				}
 			};
 			this.timer = setTimeout(look, this.arrivalMs);
-			this.send(id, this.abort.signal).then(
-				() => (ticket.calls === null ? gone() : this.finish("answered", ticket.calls)),
-				gone,
-			);
+			this.send(id, this.abort.signal).then(() => (ticket.done ? this.finish("answered", ticket.calls) : gone()), gone);
 		});
 	}
 
-	/** The gather is over. A group still pending ends with no calls, and is cut off. */
+	/** The gather is over. A group still pending ends here, and asks nothing more. */
 	close(): void {
 		this.finish("failed");
 	}
 
 	/** Once, and leaving nothing behind: no ticket, no timer, and no call still holding a slot. */
-	private finish(outcome: GroupOutcome, calls: GroupedKeys[] = []): void {
+	private finish(outcome: GroupOutcome, replies: readonly GroupedKeys[] = []): void {
 		if (this.outcome !== "pending") return;
+		const calls = [...replies];
 		this.outcome = calls.length === 0 && outcome !== "abandoned" ? "failed" : outcome;
-		if (calls.length === 0) this.evidence.supersede();
+		// Unless every call is in: whatever the group still has out is this gather's no longer.
+		if (this.outcome === "abandoned" || this.outcome === "failed") this.evidence.keys.end();
 		clearTimeout(this.timer);
 		this.desk.withdraw(this.id);
 		this.abort.abort();

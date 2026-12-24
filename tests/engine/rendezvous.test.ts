@@ -2120,7 +2120,9 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			behind: new Set<number>(),
 			reversioned: new Set<number>(),
 			neighbourBuild: "7",
-			neighbourMs: 0,
+			neighbourMs: (_partition: number): number => 0,
+			/** Siblings whose first keys call loses its connection after so many ms. */
+			breaks: new Map<number, number>(),
 			keys: [] as number[],
 			rows: [] as number[],
 			neighbour: [] as string[],
@@ -2180,6 +2182,11 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 				at.peak = Math.max(at.peak, ++at.open);
 				try {
 					if (first && at.failing.has(p)) throw new Error("query failed");
+					const breaksAt = first ? at.breaks.get(p) : undefined;
+					if (breaksAt !== undefined) {
+						await new Promise((resolve) => setTimeout(resolve, breaksAt));
+						throw Object.assign(new Error("Network connection lost."), { retryable: true });
+					}
 					await (held ? released : new Promise((resolve) => setTimeout(resolve, 2)));
 				} finally {
 					at.open--;
@@ -2200,7 +2207,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		const neighbour = (p: number) => ({
 			async searchKeys(_opts: unknown, inline: number, shaping: { shape: string }) {
 				at.neighbour.push(`keys:${p}`);
-				if (at.neighbourMs > 0) await new Promise((resolve) => setTimeout(resolve, at.neighbourMs));
+				if (at.neighbourMs(p) > 0) await new Promise((resolve) => setTimeout(resolve, at.neighbourMs(p)));
 				return {
 					packed: packet(p, inline),
 					storeKey: storeKey(p, at.neighbourBuild),
@@ -2453,15 +2460,67 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		return Promise.reject(new Error("Network connection lost."));
 	};
 
-	test("a cut-off group's stale answer does not stop the rescue: the build is judged without it", async () => {
+	test("a sibling still on the last build: split or not, no neighbour can be judged, and the page is right", async () => {
+		// The group's connection lost or not, before the first rescue is due or after it.
+		for (const floorMs of [30, 120]) {
+			restoreHedge();
+			restoreHedge = setSiblingHedgeForTests({ floorMs, wakingFloorMs: floorMs, crossAfterMs: 10 });
+			const seen = [region(undefined), region("100"), region("100")].map(({ at, gather }, arm) => async () => {
+				for (const p of [1, 2, 6]) at.stuck.add(p);
+				at.behind.add(10);
+				if (arm === 2) at.self = connectionLost;
+				let done = false;
+				const page = gather().finally(() => {
+					done = true;
+				});
+				await new Promise((resolve) => setTimeout(resolve, 250));
+				const before = done;
+				at.release();
+				return { page: await page, before };
+			});
+			expect(seen).toHaveLength(3);
+			for (const run of seen) expect(await run()).toEqual({ page: wholePage(WIDTH), before: false });
+		}
+	});
+
+	test("the group's connection lost: the replies it had are kept, and only the others asked again", async () => {
 		restoreHedge();
 		restoreHedge = setSiblingHedgeForTests({ floorMs: 120, wakingFloorMs: 120, crossAfterMs: 10 });
 		const { at, rescued } = region("100");
-		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
-		at.behind.add(10);
+		at.stuck.add(6);
+		at.failing.add(7);
 		at.self = connectionLost;
 		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
-		expect(logged.filter((l) => l.includes("2 builds"))).toEqual([]);
+		// 6: the group's, the one that replaced it, and that one's hedge. 7: its failure, asked again.
+		expect(sorted(at.keys)).toEqual(sorted([...SIBLINGS, 6, 6, 7]));
+		expect(logged.filter((l) => l.includes("group=failed"))).toHaveLength(1);
+	});
+
+	test("a sibling rescued by the group before it was lost is not rescued, or counted, again", async () => {
+		const { at, rescued } = region("100");
+		at.neighbourMs = (p) => (p === 7 ? 80 : 0);
+		at.stuck.add(6);
+		at.stuck.add(7);
+		at.self = connectionLost;
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(at.neighbour.filter((a) => a === "keys:6")).toHaveLength(1);
+		const memory = siblingMemoryOf("engine-oc-p0");
+		expect([6, 7].map((p) => memory.cooling(p, Date.now()))).toEqual([false, false]);
+	});
+
+	test("a call the lost group had out is not retried when it breaks; one still wanted is", async () => {
+		for (const lost of [true, false]) {
+			restoreHedge();
+			restoreHedge = setSiblingHedgeForTests({ floorMs: 400, wakingFloorMs: 400, crossAfterMs: 10 });
+			const { at, gather } = region("100");
+			at.breaks.set(6, 90);
+			if (lost) at.self = connectionLost;
+			expect(await gather()).toBe(wholePage(WIDTH));
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			expect(at.keys.filter((p) => p === 6)).toHaveLength(2);
+			expect(logged.filter((l) => l.includes("asking once more"))).toHaveLength(lost ? 0 : 1);
+			logged.length = 0;
+		}
 	});
 
 	test("a cut-off group hedges nothing: the late sibling is rescued once, by the calls that replaced it", async () => {
@@ -2479,7 +2538,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 
 	test("one late sibling counts once, though the cut-off group's hedge was already out and won too", async () => {
 		const { at, rescued } = region("100");
-		at.neighbourMs = 60;
+		at.neighbourMs = () => 60;
 		at.stuck.add(6);
 		at.self = connectionLost;
 		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });

@@ -316,12 +316,15 @@ export const SIBLING_CALL_DEADLINE_MS = 25_000;
  *
  * — the fields x44 needs to tell a call cancelled in the runtime's connection queue (gather_open
  * above six, which sibling-limit.ts now forbids) from a sibling that really went away.
+ *
+ * `wanted`: whether anybody still waits for the answer, asked before the retry (warm-split.ts).
  */
 export async function siblingCall<T, S>(
 	what: string,
 	connect: () => S,
 	call: (stub: S) => Promise<T>,
 	where?: () => string,
+	wanted: () => boolean = () => true,
 ): Promise<T> {
 	const describe = (attempt: number, since: number) => {
 		const context = where?.();
@@ -331,7 +334,7 @@ export async function siblingCall<T, S>(
 	try {
 		return await withDeadline(call(connect()), SIBLING_CALL_DEADLINE_MS, what);
 	} catch (err) {
-		if (!isTransientEngineFailure(err)) throw err;
+		if (!isTransientEngineFailure(err) || !wanted()) throw err;
 		console.warn(`${what} failed transiently (${err}) ${describe(1, first)}; asking once more on a fresh stub`);
 		// A FRESH stub: after "this Durable Object instance is no longer active. Reconnect or retry"
 		// the first stub's connection is dead, and a retry through it fails the same way.

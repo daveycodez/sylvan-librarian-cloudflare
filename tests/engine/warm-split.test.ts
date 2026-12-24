@@ -131,31 +131,30 @@ describe("a split gather hedges as an ordinary one does", () => {
 describe("evidence of a gather's two halves", () => {
 	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
 
-	test("each reads both; a half cut off neither reads nor is read, whatever it hears later", () => {
+	test("each reads both; once a half is ended its answers stand, and nothing it has out or hears counts", () => {
 		const whole = new GatherEvidence(11);
 		const half = whole.half();
 		whole.keys.noteAnswer(5);
 		half.keys.noteAnswer(7);
-		whole.build.note(reply("7"));
-		half.build.note(reply("6"));
+		half.noteBuild(reply("7"));
 		half.keys.noteUnhedged(1);
 		half.keys.track(new Promise(() => {}));
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect([...half.keys.answers].sort()).toEqual([5, 7]);
 		expect([whole.keys.unhedged, whole.keys.issued, half.keys.issued]).toEqual([1, 11, 11]);
 		expect(whole.keys.free(new SiblingLimiter())).toBe(5);
-		expect(whole.build.refuse(reply("7"), "7")).toContain("2 builds");
-		expect(half.build.refuse(reply("7"), "7")).toContain("2 builds");
+		expect(whole.refuse(reply("7"), "7")).toBeNull();
 
-		half.supersede();
+		half.keys.end();
 		half.keys.noteAnswer(9);
-		half.build.note(reply("8"));
+		half.noteBuild(reply("8"));
 		half.keysFromNeighbour.add(3);
-		expect(whole.keys.answers).toEqual([5]);
+		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect(whole.keys.unhedged).toBe(0);
 		expect(whole.keys.free(new SiblingLimiter())).toBe(6);
-		expect(whole.build.refuse(reply("7"), "7")).toBeNull();
+		expect(whole.refuse(reply("7"), "7")).toBeNull();
 		expect(whole.keysFromNeighbour.size).toBe(0);
+		expect(whole.keys.over).toBe(false);
 	});
 });
 
@@ -211,9 +210,11 @@ describe("a half nobody is waiting for any more", () => {
 		expect(await late("after the first hedge")).toEqual(["here", "here"]);
 	});
 
-	test("a call or a hedge still waiting for a slot is not sent", async () => {
+	test("a call or a hedge still waiting for a slot is not sent, and took no time", async () => {
 		const evidence = new HedgeEvidence();
-		const phase = new HedgePhase(Date.now, evidence);
+		// A clock that never reads the same twice.
+		let tick = 0;
+		const phase = new HedgePhase(() => Date.now() + tick++ / 1000, evidence);
 		const limiter = new SiblingLimiter(undefined, 1);
 		await Promise.all([phase.run(async () => 1), phase.run(async () => 1)]);
 		const sent: string[] = [];
@@ -264,10 +265,10 @@ describe("the group call and its ticket", () => {
 			arrivalMs,
 		);
 		const ask = () =>
-			group.ask(async () => {
+			group.ask(async (publish) => {
 				seen.ran += 1;
 				await asked;
-				return replies;
+				for (const reply of replies) publish(reply);
 			});
 		return { desk, group, seen, ask, whole, half };
 	}
@@ -307,13 +308,29 @@ describe("the group call and its ticket", () => {
 		const mid = call({ asked: never, connection: lost(3) });
 		expect(await mid.ask()).toEqual({ calls: [] });
 		expect(mid.group.outcome).toBe("failed");
-		// Its siblings are being asked again: what the group left running hears is no evidence now.
-		mid.half.keys.noteAnswer(9);
-		expect(mid.whole.keys.answers).toEqual([]);
+		expect(mid.half.keys.over).toBe(true);
+		expect(mid.whole.keys.over).toBe(false);
 		const before = call({ arrives: never, connection: lost(3), arrivalMs: 1000 });
 		expect(await before.ask()).toEqual({ calls: [] });
 		expect(before.group.outcome).toBe("failed");
 		expect(before.desk.size).toBe(0);
+	});
+
+	test("the connection lost with some siblings still to answer: the replies in hand are kept", async () => {
+		const desk = new GroupDesk();
+		const half = new GatherEvidence(11).half();
+		const group = new GroupCall(desk, half, (id) => Promise.race([desk.serve(id), lost(3)]), 20);
+		let more = (_: GroupedKeys) => {};
+		const reply = await group.ask((publish) => {
+			for (const entry of replies) publish(entry);
+			more = publish;
+			return never;
+		});
+		expect(reply).toEqual({ calls: replies });
+		expect(group.outcome).toBe("failed");
+		expect(half.keys.over).toBe(true);
+		more({ partition: 8, ok: false, error: "late", timing: null });
+		expect(reply.calls).toHaveLength(1);
 	});
 
 	test("the gather ending first ends the group: no calls, no ticket, the call aborted, its half cut off", async () => {
