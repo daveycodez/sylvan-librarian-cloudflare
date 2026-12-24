@@ -25,11 +25,15 @@
 // per build, like the chunks, so readers cache it hard.
 //
 // UNLIKE THE ROUTING FILTER IT IS AWAITED. A missing routing filter costs a fan-out; a missing
-// alias map costs a WRONG ANSWER (the alias spelling matches nothing), so the first request in a
-// fresh isolate pays one ~70KB KV read before it parses. Every request after it reads the
-// isolate's copy, and the value is colo-cached for a week.
+// alias map costs a WRONG ANSWER (the alias spelling matches nothing), so the first search in a
+// fresh isolate that HAS a tag term waits for the map — the colo's copy, or one KV read — before it
+// is sent. A search without one never asks (parser/index.ts DeferredTagParse), and tag
+// searches after the first read the isolate's copy, which is of one build: the last it read.
+//
+// THE WORKER READS ITS OWN BUILD'S. An engine object reads one only when it answers a tag search that
+// was spelled for another build (tag-check.ts).
 
-import { EMPTY_TAG_ALIASES, type TagAliasTables } from "../parser/card-query-nodes";
+import { EMPTY_TAG_ALIASES, type TagAliasMap, type TagAliasTables } from "../parser/card-query-nodes";
 import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";
 import { kvBytesMetadata } from "./kv-retention";
 import { settledWithin } from "./shared-load";
@@ -41,9 +45,12 @@ export function tagAliasesKey(formatVersion: number, builtAt: string): string {
 	return `store:card-aliases-v${formatVersion}-${builtAt}.store:0`;
 }
 
+/** The two stamps that name a build's alias map; every manifest carries them. */
+export type AliasBuild = Pick<StoreManifest, "format_version" | "built_at">;
+
 /** The alias-map key for a manifest's own generation, or null when the manifest
  * does not carry the stamps to name one. */
-export function tagAliasesKeyFor(manifest: StoreManifest): string | null {
+export function tagAliasesKeyFor(manifest: AliasBuild): string | null {
 	if (!manifest.format_version || !manifest.built_at) return null;
 	return tagAliasesKey(manifest.format_version, String(manifest.built_at));
 }
@@ -65,6 +72,23 @@ export interface TagAliasesJson {
 }
 
 /**
+ * An alias map over the parsed JSON object itself, which is a hash table already. Copies in two Maps
+ * would be more to do in a fresh isolate's first tag search, whose request has 10ms of CPU.
+ */
+function aliasMapOf(name: string, aliases: Record<string, unknown>): TagAliasMap {
+	const slugs = Object.values(aliases);
+	const bad = slugs.findIndex((slug) => typeof slug !== "string");
+	if (bad !== -1) throw new Error(`tag aliases: ${name}.${Object.keys(aliases)[bad]} is not a string`);
+	return {
+		size: slugs.length,
+		// Own keys only: `otag:constructor` is a tag nobody has.
+		get: (alias) => (Object.hasOwn(aliases, alias) ? (aliases[alias] as string) : undefined),
+		keys: () => Object.keys(aliases),
+		values: () => slugs as string[],
+	};
+}
+
+/**
  * Parse a published value into the parser's tables. Throws on anything that is not the shape
  * above: a value this cannot read must be REFUSED, not half-used, because the only symptom of a
  * half-read map is a tag spelling that quietly matches nothing.
@@ -72,16 +96,11 @@ export interface TagAliasesJson {
 export function parseTagAliasTables(json: string): TagAliasTables {
 	const parsed = JSON.parse(json) as unknown;
 	if (!parsed || typeof parsed !== "object") throw new Error("tag aliases: not a JSON object");
-	const table = (name: "oracle" | "art"): ReadonlyMap<string, string> => {
+	const table = (name: "oracle" | "art"): TagAliasMap => {
 		const map = (parsed as Record<string, unknown>)[name];
 		if (!map || typeof map !== "object" || Array.isArray(map))
 			throw new Error(`tag aliases: "${name}" is not an object`);
-		const out = new Map<string, string>();
-		for (const [alias, slug] of Object.entries(map as Record<string, unknown>)) {
-			if (typeof slug !== "string") throw new Error(`tag aliases: ${name}.${alias} is not a string`);
-			out.set(alias, slug);
-		}
-		return out;
+		return aliasMapOf(name, map as Record<string, unknown>);
 	};
 	// The fold groups (TagData::oracle_fold_groups) arrived after the maps did, so a map published
 	// before them parses with NONE, which keeps the punctuation-blind fallback off for that build
@@ -136,7 +155,7 @@ export function tagAliasesEdgeUrl(key: string): string {
 export const ALIAS_MISS_RETRY_MS = 300_000;
 
 /** Read a build's alias map, or null when none was published for it. Throws on a KV fault. */
-export async function readTagAliases(env: Env, manifest: StoreManifest): Promise<TagAliasTables | null> {
+export async function readTagAliases(env: Env, manifest: AliasBuild): Promise<TagAliasTables | null> {
 	const key = tagAliasesKeyFor(manifest);
 	if (!key) return null;
 	// Through the colo's Cache API first (edge-cache.ts), like the routing filter: a metered KV read
@@ -205,7 +224,7 @@ function cachedAliases(builtAt: string): TagAliasTables | null {
  * by then is treated as lost with the request that began it, and this request reads for itself —
  * taking over the slot, so whoever comes next joins a read that is alive.
  */
-export async function liveTagAliases(env: Env, manifest: StoreManifest): Promise<TagAliasTables> {
+export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<TagAliasTables> {
 	const builtAt = String(manifest.built_at ?? "");
 	if (!builtAt) return EMPTY_TAG_ALIASES;
 	const cached = cachedAliases(builtAt);
@@ -228,6 +247,8 @@ export async function liveTagAliases(env: Env, manifest: StoreManifest): Promise
 		try {
 			const tables = await readTagAliases(env, manifest);
 			if (tables === null) {
+				// A read given up on may settle after its successor found the map: a published map stays.
+				if (aliasCache?.builtAt === builtAt && aliasCache.missAt === null) return aliasCache.tables;
 				console.warn(
 					`tag aliases for build ${builtAt} are not published (${tagAliasesKeyFor(manifest)}); ` +
 						"alias spellings (otag:reanimate-copy for copy-from-graveyard) match nothing until a publisher writes them",
@@ -248,6 +269,17 @@ export async function liveTagAliases(env: Env, manifest: StoreManifest): Promise
 	})();
 	aliasLoad = load;
 	return load.done;
+}
+
+/** A build's alias tables with the build they are of. */
+export interface BuildTagAliases {
+	builtAt: string;
+	tables: TagAliasTables;
+}
+
+/** `liveTagAliases` for a route (RouteContext.tagAliases). */
+export async function tagAliasesOf(env: Env, manifest: AliasBuild): Promise<BuildTagAliases> {
+	return { builtAt: String(manifest.built_at ?? ""), tables: await liveTagAliases(env, manifest) };
 }
 
 /** Test hook: forget the isolate's cached alias map. */

@@ -12,7 +12,7 @@
  * ParseError carrying the same message Python's ValueError does.
  */
 
-import { type TagAliasTables, withTagAliases } from "./card-query-nodes";
+import { spellTags, type TagAliasTables, type TagSpellings, withTagAliases, withTagLookup } from "./card-query-nodes";
 import { ParseError } from "./errors";
 import type { DirectiveFound, ExpandedDerivedTerm, FilterTree, LoweredRegexTerm, Query } from "./nodes";
 import { parseQuery } from "./parser";
@@ -22,7 +22,13 @@ import { flattenAndDeduplicateCompounds, rewriteQuery } from "./rewrite";
 import { braceCloseIndex, findCloseIndex, opensRegex, QUOTE_CHARS } from "./spans";
 import { foldTypographicQuotes, isWordCont, type LexOptions } from "./tokenizer";
 
-export { EMPTY_TAG_ALIASES, type TagAliasTables, withTagAliases } from "./card-query-nodes";
+export {
+	EMPTY_TAG_ALIASES,
+	type TagAliasMap,
+	type TagAliasTables,
+	type TagSpellings,
+	withTagAliases,
+} from "./card-query-nodes";
 export { ParseError } from "./errors";
 export type {
 	DirectiveFound,
@@ -130,6 +136,73 @@ export function parseScryfallQueryWithDirectives(
 			expandedDerivedTerms: parsed.expandedDerivedTerms,
 		};
 	});
+}
+
+/** A parsed query whose tag spellings are still to be resolved, and everything else it carried. */
+export interface DeferredTagParse {
+	/**
+	 * The engine-wire tree, with what its tags were resolved to: null for a query without a tag term.
+	 * Each call asks `loadTagAliases` once for a query that has one and not at all for any other; what
+	 * it rejects with, this rejects with. There is deliberately no way to read the tree without
+	 * offering the tables: one written without them answers an alias spelling with nothing, silently.
+	 */
+	resolveTree(
+		loadTagAliases: () => Promise<TagAliasTables>,
+	): Promise<{ tree: FilterTree; spellings: TagSpellings | null }>;
+	/** The tree with its tags resolved to `spellings`, which name every one of them. */
+	respell(spellings: TagSpellings): FilterTree;
+	directives: readonly DirectiveFound[];
+	warnings: readonly string[];
+	loweredRegexTerms: readonly LoweredRegexTerm[];
+	expandedDerivedTerms: readonly ExpandedDerivedTerm[];
+}
+
+/**
+ * `parseScryfallQueryWithDirectives` for a caller whose alias tables cost something to get: a
+ * route, where they are a cache or KV read and ~1.5ms of parsing on a fresh isolate (measured
+ * locally, 2026-12-24) that every search paid and only a tag term uses.
+ *
+ * Everything a parse can throw is thrown HERE, synchronously and before any read: resolving a tag
+ * cannot fail, so the first serialization raises every serialization-time error there is. A query
+ * without a tag term keeps that serialization's tree. One with a tag term is serialized — not
+ * parsed — a second time under the tables; nothing the first pass did is visible to the second.
+ */
+export function parseScryfallQueryDeferringTags(
+	query: string | null | undefined,
+	options?: LexOptions,
+): DeferredTagParse {
+	const parsed = parseScryfallQueryAst(query, options);
+	// The lookup itself is asked which tags the query has, not its text and not a second walk over its
+	// nodes, because only the lookup knows: `is:fetchland` reaches a tag column with no `otag:` in
+	// sight, `o:"otag:ramp"` never does, `otag:/ramp/` is lowered to a tag and `otag:/^ramp/` is not.
+	const slugs = { oracle: new Set<string>(), art: new Set<string>() };
+	const unresolved = withTagLookup(
+		(kind, slug) => {
+			slugs[kind].add(slug);
+			return [slug];
+		},
+		() => parsed.toJson(),
+	);
+	const respell = (spellings: TagSpellings) =>
+		withTagLookup(
+			(kind, slug) => [...(spellings[kind].get(slug) ?? [slug])],
+			() => parsed.toJson(),
+		);
+	return {
+		resolveTree: async (loadTagAliases) => {
+			// No lookup, so any tables would have written this very tree.
+			if (slugs.oracle.size + slugs.art.size === 0) return { tree: unresolved, spellings: null };
+			const spellings = spellTags(slugs, await loadTagAliases());
+			// Most tags are typed as their own slug, and then the first tree is the right one already.
+			const asTyped = [...spellings.oracle, ...spellings.art].every(([slug, to]) => to.length === 1 && to[0] === slug);
+			return { tree: asTyped ? unresolved : respell(spellings), spellings };
+		},
+		respell,
+		directives: parsed.directives,
+		warnings: parsed.warnings,
+		loweredRegexTerms: parsed.loweredRegexTerms,
+		expandedDerivedTerms: parsed.expandedDerivedTerms,
+	};
 }
 
 /** The suffix that closes a span left open — escaping a dangling `\` first, or the closer would escape THAT. */

@@ -31,6 +31,7 @@ import {
 	ParseError,
 	parseScryfallQuery,
 	QueryBudgetExceeded,
+	type TagAliasMap,
 } from "../../src/parser";
 
 /**
@@ -41,7 +42,7 @@ import {
 const TAG_ALIASES = parseTagAliasTables(readFileSync(join(__dirname, "../fixtures/tag-aliases.json"), "utf8"));
 
 /** The two attributes this port resolves aliases for, and the dump each draws on. */
-const TAG_ALIAS_MAPS: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
+const TAG_ALIAS_MAPS: ReadonlyMap<string, TagAliasMap> = new Map([
 	["card_oracle_tags", TAG_ALIASES.oracle],
 	["card_art_tags", TAG_ALIASES.art],
 ]);

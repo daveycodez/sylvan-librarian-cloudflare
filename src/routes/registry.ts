@@ -6,8 +6,8 @@
 // ("index.html", "static/favicon.ico", "robots.txt", ...). Dispatch in
 // src/index.ts reproduces upstream _handle/_resolve_action semantics.
 
+import type { BuildTagAliases } from "../engine/tag-aliases";
 import type { Engine, Env } from "../engine/types";
-import type { TagAliasTables } from "../parser";
 
 export interface RouteContext {
 	env: Env;
@@ -17,8 +17,11 @@ export interface RouteContext {
 	 * The alias -> slug tables of the store build this request queries, for the parse
 	 * (src/engine/tag-aliases.ts). Never rejects on a KV fault: the parse then resolves no aliases
 	 * for this one request, which is a plain-slug query rather than an error.
+	 *
+	 * Read through `resolveTags` (tag-trees.ts) rather than awaited up front: a fresh isolate pays a
+	 * read and a ~1.5ms parse for it, and only a query with a tag term needs it.
 	 */
-	tagAliases(): Promise<TagAliasTables>;
+	tagAliases(): Promise<BuildTagAliases>;
 	request: Request;
 	/**
 	 * The public host absolute URLs address: an ALLOWLISTED `X-Proxy-Host`, else

@@ -471,13 +471,18 @@ export function installFakeParser(parse: (query: string) => unknown = fakeParse)
 		parseScryfallQuery: parse,
 		// The fake parser knows nothing of directives or rewrite warnings; route tests that care
 		// about either install a parser that does.
-		parseWithDirectives: (query: string) => ({
-			tree: parse(query),
-			directives: [],
-			warnings: [],
-			loweredRegexTerms: [],
-			expandedDerivedTerms: [],
-		}),
+		parseWithDirectives: (query: string) => {
+			// Parsed here and not in resolveTree: the real parser throws every error from this call.
+			const tree = parse(query);
+			return {
+				resolveTree: async () => ({ tree, spellings: null }),
+				respell: () => tree,
+				directives: [],
+				warnings: [],
+				loweredRegexTerms: [],
+				expandedDerivedTerms: [],
+			};
+		},
 		isParseError: (err) => err instanceof FakeParseError,
 		queryBudgetMessage: (err) => (err instanceof FakeBudgetError ? err.message : null),
 	});
@@ -540,7 +545,7 @@ export function makeCtx(options: CtxOptions = {}): RouteContext {
 			}
 			return engine;
 		},
-		tagAliases: async () => tagAliases,
+		tagAliases: async () => ({ builtAt: "0", tables: tagAliases }),
 		request,
 		requestHost,
 		requestScheme,

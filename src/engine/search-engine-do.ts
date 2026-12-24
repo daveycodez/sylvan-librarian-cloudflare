@@ -81,7 +81,13 @@ import { gatherHealthOf, type SiblingCallTiming, SLOW_GATHER_LOG_MS, slowGatherL
 import { CallTally, GATHER_REPORT_HEADER, GatherMeter } from "./gather-telemetry";
 import { nameReplySettles } from "./name-settle";
 import { probePlacement } from "./placement";
-import { ENGINE_SHED_ERROR, SIBLING_CALL_DEADLINE_MS, siblingCall, withDeadline } from "./remote-engine";
+import {
+	ENGINE_SHED_ERROR,
+	SIBLING_CALL_DEADLINE_MS,
+	siblingCall,
+	TAG_CHECK_HEADER,
+	withDeadline,
+} from "./remote-engine";
 import { encodeReply } from "./reply-lz4";
 import { BURST_MEMORY_MS, foldWidthAnnouncement } from "./shard-controller";
 import {
@@ -118,6 +124,7 @@ import {
 import { readLiveManifest, recordLiveManifest } from "./store-cache";
 import { isPartitionedManifest, manifestServableBy, readManifest } from "./store-kv";
 import { vouchedBuildOf } from "./store-vouch";
+import { checkTagSpellings, encodeTagCheck } from "./tag-check";
 import type {
 	CollectionBatch,
 	CollectionLocated,
@@ -139,6 +146,7 @@ import type {
 	ScryfallFuzzyResult,
 	SearchPageEnvelope,
 	StoreManifest,
+	WireTagSpellings,
 } from "./types";
 import {
 	ENGINE_STREAM_PATH,
@@ -179,6 +187,9 @@ interface SearchTelemetry {
 	wake?: EngineWake;
 	/** What a measured gather reports of itself (gather-telemetry.ts); absent from every other reply. */
 	gatherReport?: string;
+	/** What this build makes of the tags the search was sent with (tag-check.ts); absent from every
+	 * reply to a search that sent none. */
+	tagCheck?: WireTagSpellings;
 }
 
 /**
@@ -245,9 +256,10 @@ function rethrowForRpc(err: unknown): never {
  * A gather's options carrying the build its router vouched for (store-vouch.ts), so the siblings the
  * gather wakes need no KV read of their own. The router's word only — an `opts` that arrives already
  * carrying one is not trusted over the width's fraction, which is what the caller itself sent.
+ * Without the search's tag spellings, which this object checks for the whole page (tagChecked).
  */
 function vouchedOpts(opts: EngineSearchOptions, reportedShards: unknown): EngineSearchOptions {
-	const { vouchedBuild: _theirs, ...plain } = opts;
+	const { vouchedBuild: _theirs, tagSpellings: _checkedHere, ...plain } = opts;
 	const build = vouchedBuildOf(reportedShards);
 	return build === undefined ? plain : { ...plain, vouchedBuild: build };
 }
@@ -255,6 +267,16 @@ function vouchedOpts(opts: EngineSearchOptions, reportedShards: unknown): Engine
 /** A measured gather's report as a rider; nothing at all for the rest. */
 function reportOf({ gatherReport }: { gatherReport?: string }): { gatherReport?: string } {
 	return gatherReport === undefined ? {} : { gatherReport };
+}
+
+/** What every search reply carries inside this object: the build (`built_at`) its rows are of. */
+interface AnsweredBuild {
+	answeredBuild: string;
+}
+
+/** What every gathered page says of itself beside its rows: the build it is of, and its report. */
+function ridersOf(page: { builtAt: string; gatherReport?: string }): AnsweredBuild & { gatherReport?: string } {
+	return { answeredBuild: page.builtAt, ...reportOf(page) };
 }
 
 export class SearchEngine extends DurableObject<Env> {
@@ -372,10 +394,11 @@ export class SearchEngine extends DurableObject<Env> {
 		reportedShards?: number,
 		pinnedPartitionCount?: number | { layout?: unknown },
 	): Promise<EngineSearchResult & SearchTelemetry> {
-		return this.instrumented(reportedShards, (engine) => {
+		const answer = this.instrumentedSearch(reportedShards, (engine) => {
 			this.assertPinnedModulus(pinnedPartitionCount);
 			return engine.searchCardsAsObjects(opts);
-		}).catch(rethrowForRpc);
+		});
+		return this.tagChecked(opts.tagSpellings, answer).catch(rethrowForRpc);
 	}
 
 	/**
@@ -410,10 +433,11 @@ export class SearchEngine extends DurableObject<Env> {
 		reportedShards?: number,
 		pinnedPartitionCount?: number | { layout?: unknown },
 	): Promise<EngineSerializedResult & SearchTelemetry> {
-		return this.instrumented(reportedShards, (engine) => {
+		const answer = this.instrumentedSearch(reportedShards, (engine) => {
 			this.assertPinnedModulus(pinnedPartitionCount);
 			return engine.searchCardsAsJson(opts, shape);
-		}).catch(rethrowForRpc);
+		});
+		return this.tagChecked(opts.tagSpellings, answer).catch(rethrowForRpc);
 	}
 
 	/**
@@ -496,17 +520,21 @@ export class SearchEngine extends DurableObject<Env> {
 		}
 		let result: EngineSerializedResult & SearchTelemetry & { gathered?: number };
 		try {
-			result =
+			const answer =
 				body.call === "cards2"
-					? await this.instrumentedGather(body.shards, () =>
+					? this.instrumentedGather(body.shards, () =>
 							body.envelope?.csv === true
 								? this.gatherScryfallCsvLocal(vouchedOpts(body.opts, body.shards), body.baseUrl ?? "")
 								: this.gatherScryfallSearchLocal(vouchedOpts(body.opts, body.shards), body.baseUrl ?? ""),
 						)
-					: await this.instrumented(body.shards, (engine) => {
+					: this.instrumentedSearch(body.shards, (engine) => {
 							this.assertPinnedModulus(body.pinnedPartitionCount ?? body.pinned);
 							return engine.scryfallSearch(body.opts, body.baseUrl ?? "");
 						});
+			result = await this.tagChecked<EngineSerializedResult & AnsweredBuild & SearchTelemetry & { gathered?: number }>(
+				body.opts.tagSpellings,
+				answer,
+			);
 		} catch (err) {
 			// The RPC path has `rethrowForRpc` to keep error IDENTITY across the boundary; a fetch
 			// carries a status line instead, so the class is named explicitly and rebuilt client-side.
@@ -519,6 +547,7 @@ export class SearchEngine extends DurableObject<Env> {
 			"x-total-cards": String(result.totalCards),
 			"x-row-count": String(result.rowCount),
 			"x-acquire-ms": String(result.acquireMs),
+			...(result.tagCheck === undefined ? {} : { [TAG_CHECK_HEADER]: encodeTagCheck(result.tagCheck) }),
 			"x-load": String(result.load),
 			"x-rate": String(result.rate),
 			"x-shards": String(result.shards),
@@ -607,6 +636,33 @@ export class SearchEngine extends DurableObject<Env> {
 		}
 	}
 
+	/** `instrumented` for a search answered from this object's own store, naming the build it is of. */
+	private instrumentedSearch<T extends object>(
+		reportedShards: number | undefined,
+		run: (engine: Engine) => Promise<T>,
+	): Promise<T & AnsweredBuild & SearchTelemetry> {
+		return this.instrumented(reportedShards, async (engine) => {
+			// Read before the run: a publish may swap the store while it awaits.
+			const answeredBuild = String(currentManifest(this.label)?.built_at ?? "");
+			return { ...(await run(engine)), answeredBuild };
+		});
+	}
+
+	/**
+	 * A search's reply without the build it was answered from, and with what that build makes of the
+	 * tags the search was `asked` with. Every search reply leaves this object through here. After the
+	 * answer, since only it says which build that was; the wait is one alias map read, by an object's
+	 * first tag search spelled for another build.
+	 */
+	private async tagChecked<T extends AnsweredBuild>(
+		asked: WireTagSpellings | undefined,
+		reply: Promise<T>,
+	): Promise<Omit<T, "answeredBuild"> & Pick<SearchTelemetry, "tagCheck">> {
+		const { answeredBuild, ...answer } = await reply;
+		const tagCheck = asked && (await checkTagSpellings(this.env, asked, answeredBuild));
+		return tagCheck === undefined ? answer : { ...answer, tagCheck };
+	}
+
 	/**
 	 * `instrumented` for a GATHER: the same riders, but this object's own store is NOT acquired
 	 * before the run starts.
@@ -693,18 +749,20 @@ export class SearchEngine extends DurableObject<Env> {
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
-	): Promise<EngineSerializedResult> {
+		tagSpellings?: WireTagSpellings,
+	): Promise<EngineSerializedResult & Pick<SearchTelemetry, "tagCheck">> {
 		const warm = tryGetLoadedEngine(this.label) !== null;
 		const acquireStart = Date.now();
 		const engine = await this.engine();
 		const acquireMs = Date.now() - acquireStart;
+		const answeredBuild = String(currentManifest(this.label)?.built_at ?? "");
 		const result = await engine.randomCardsAsJson(numCards, fields, shape, filterTreeJson);
 		if (!warm) {
 			console.log(
 				`[${this.label}] randomCardsAsObjects acquired its engine in ${acquireMs}ms (cold) for n=${numCards}`,
 			);
 		}
-		return result;
+		return this.tagChecked(tagSpellings, Promise.resolve({ ...result, answeredBuild }));
 	}
 
 	// ── The Scryfall-compatible /cards/* surface ────────────────────────────────
@@ -733,10 +791,11 @@ export class SearchEngine extends DurableObject<Env> {
 		reportedShards?: number,
 		pinnedPartitionCount?: number | { layout?: unknown },
 	): Promise<EngineSerializedResult & SearchTelemetry> {
-		return this.instrumented(reportedShards, (engine) => {
+		const answer = this.instrumentedSearch(reportedShards, (engine) => {
 			this.assertPinnedModulus(pinnedPartitionCount);
 			return engine.scryfallSearch(opts, baseUrl);
-		}).catch(rethrowForRpc);
+		});
+		return this.tagChecked(opts.tagSpellings, answer).catch(rethrowForRpc);
 	}
 
 	async scryfallCardById(
@@ -1765,7 +1824,7 @@ export class SearchEngine extends DurableObject<Env> {
 	private async gatherScryfallSearchLocal(
 		opts: EngineSearchOptions,
 		baseUrl: string,
-	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number; gatherReport?: string }> {
+	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number; gatherReport?: string } & AnsweredBuild> {
 		const wide = { ...opts, fields: [...CARD_OBJECT_FIELDS] };
 		const page = await this.gatherRun(wide, {
 			shape: "cards",
@@ -1783,7 +1842,7 @@ export class SearchEngine extends DurableObject<Env> {
 			widened: page.widened,
 			acquireMs: page.acquireMs,
 			gathered: page.gathered,
-			...reportOf(page),
+			...ridersOf(page),
 		};
 	}
 
@@ -1793,15 +1852,16 @@ export class SearchEngine extends DurableObject<Env> {
 		reportedShards?: number,
 	): Promise<EngineSearchResult & SearchTelemetry> {
 		const vouched = vouchedOpts(opts, reportedShards);
-		return this.instrumentedGather(reportedShards, async () => {
+		const answer = this.instrumentedGather(reportedShards, async () => {
 			const page = await this.gatherRun(vouched, ROWS_GATHER);
 			return {
 				totalCards: page.total,
 				cards: parseSlots(page.slots),
 				acquireMs: page.acquireMs,
-				...reportOf(page),
+				...ridersOf(page),
 			};
 		});
+		return this.tagChecked(opts.tagSpellings, answer);
 	}
 
 	/**
@@ -1816,7 +1876,7 @@ export class SearchEngine extends DurableObject<Env> {
 		reportedShards?: number,
 	): Promise<EngineSerializedResult & SearchTelemetry> {
 		const vouched = vouchedOpts(opts, reportedShards);
-		return this.instrumentedGather(reportedShards, async () => {
+		const answer = this.instrumentedGather(reportedShards, async () => {
 			if (shape === "columnar") {
 				const keys = columnKeys(opts.fields);
 				const page = await this.gatherRun(vouched, columnsGather(keys));
@@ -1825,7 +1885,7 @@ export class SearchEngine extends DurableObject<Env> {
 					cardsBytes: assembleColumnar(keys, page.slots),
 					rowCount: page.slots.length,
 					acquireMs: page.acquireMs,
-					...reportOf(page),
+					...ridersOf(page),
 				};
 			}
 			const page = await this.gatherRun(vouched, ROWS_GATHER);
@@ -1834,9 +1894,10 @@ export class SearchEngine extends DurableObject<Env> {
 				cardsBytes: joinJsonArray(page.slots),
 				rowCount: page.slots.length,
 				acquireMs: page.acquireMs,
-				...reportOf(page),
+				...ridersOf(page),
 			};
 		});
+		return this.tagChecked(opts.tagSpellings, answer);
 	}
 
 	/** Scryfall card objects, gathered — the RPC-return twin of `cards2`. */
@@ -1845,9 +1906,10 @@ export class SearchEngine extends DurableObject<Env> {
 		baseUrl: string,
 		reportedShards?: number,
 	): Promise<EngineSerializedResult & SearchTelemetry> {
-		return this.instrumentedGather(reportedShards, () =>
+		const answer = this.instrumentedGather(reportedShards, () =>
 			this.gatherScryfallSearchLocal(vouchedOpts(opts, reportedShards), baseUrl),
 		);
+		return this.tagChecked(opts.tagSpellings, answer);
 	}
 
 	/**
@@ -1860,7 +1922,7 @@ export class SearchEngine extends DurableObject<Env> {
 	private async gatherScryfallCsvLocal(
 		opts: EngineSearchOptions,
 		baseUrl: string,
-	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number; gatherReport?: string }> {
+	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number; gatherReport?: string } & AnsweredBuild> {
 		const page = await this.gatherRun({ ...opts, fields: [...CSV_ROW_FIELDS] }, csvGather(baseUrl));
 		return {
 			totalCards: page.total,
@@ -1869,7 +1931,7 @@ export class SearchEngine extends DurableObject<Env> {
 			widened: page.widened,
 			acquireMs: page.acquireMs,
 			gathered: page.gathered,
-			...reportOf(page),
+			...ridersOf(page),
 		};
 	}
 

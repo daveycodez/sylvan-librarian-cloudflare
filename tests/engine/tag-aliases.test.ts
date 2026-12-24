@@ -92,7 +92,23 @@ describe("the value", () => {
 		const tables = parseTagAliasTables(VALUE);
 		expect(tables.oracle.get("reanimate-copy")).toBe("copy-from-graveyard");
 		expect(tables.art.get("flames")).toBe("fire");
-		expect(tables.oracle.has("flames")).toBe(false);
+		expect(tables.oracle.get("flames")).toBeUndefined();
+		expect([tables.oracle.size, [...tables.oracle.keys()], [...tables.oracle.values()]]).toEqual([
+			Object.keys(JSON.parse(VALUE).oracle).length,
+			Object.keys(JSON.parse(VALUE).oracle),
+			Object.values(JSON.parse(VALUE).oracle),
+		]);
+	});
+
+	test("a tag named like something every object has is nobody's alias, unless the map says so", () => {
+		const { oracle } = parseTagAliasTables('{"oracle":{"a":"b","__proto__":"c"},"art":{}}');
+		expect(["constructor", "tostring", "toString", "a", "__proto__"].map((tag) => oracle.get(tag))).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			"b",
+			"c",
+		]);
 	});
 
 	test("is refused whole when it is not the shipped shape", () => {
@@ -148,8 +164,8 @@ describe("the isolate loader", () => {
 		kv.put("store:card-aliases-v5-1000.store:0", VALUE);
 		kv.put("store:card-aliases-v5-2000.store:0", '{"oracle":{"new-alias":"new-slug"},"art":{}}');
 		const env = envOf(kv);
-		expect((await liveTagAliases(env, manifestOf("1000"))).oracle.has("new-alias")).toBe(false);
-		expect((await liveTagAliases(env, manifestOf("2000"))).oracle.has("new-alias")).toBe(true);
+		expect((await liveTagAliases(env, manifestOf("1000"))).oracle.get("new-alias")).toBeUndefined();
+		expect((await liveTagAliases(env, manifestOf("2000"))).oracle.get("new-alias")).toBe("new-slug");
 	});
 
 	test("a build without a map resolves nothing, and the isolate stops asking", async () => {
@@ -240,6 +256,20 @@ describe("the isolate loader", () => {
 		expect(await liveTagAliases(env, manifestOf("1000"))).toBe(await first);
 		expect(reads()).toBe(2);
 		void second;
+	});
+
+	test("a read given up on that finds no map late does not take away the one its successor found", async () => {
+		setAliasJoinForTests(20);
+		const { env, reads, release } = plannedKv(["late", "ok"]);
+		const first = liveTagAliases(env, manifestOf("1000"));
+		const second = await liveTagAliases(env, manifestOf("1000"));
+		expect(second.oracle.get("reanimate-copy")).toBe("copy-from-graveyard");
+		// The first read's answer is from before the map was published.
+		(env.STORE_KV as unknown as FakeKV).values.clear();
+		release();
+		expect(await first).toBe(second);
+		expect(await liveTagAliases(env, manifestOf("1000"))).toBe(second);
+		expect(reads()).toBe(2);
 	});
 
 	test("a manifest without a built_at gets the empty tables without touching KV", async () => {

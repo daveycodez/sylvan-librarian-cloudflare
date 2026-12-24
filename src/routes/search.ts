@@ -31,6 +31,7 @@ import { loadParser } from "./parser-bridge";
 import { arithmeticNotComparedMessage, usesValueAsPredicate } from "./query-validation";
 import type { RouteContext } from "./registry";
 import { queryShape } from "./scryfall-compat/query-shape";
+import { type ResolvedTags, resolveTags } from "./tag-trees";
 import { Timer } from "./timer";
 
 // Public field name -> magic.cards column vocabulary for `fields=` (upstream
@@ -381,17 +382,19 @@ async function prepareSearch(ctx: RouteContext, opts: RunSearchOptions): Promise
 	const timer = new Timer();
 	const query = opts.query || "";
 	const parser = await loadParser();
-	// The build's alias -> slug map, so `otag:reanimate-copy` reaches the slug the store carries.
-	const tagAliases = await ctx.tagAliases();
 	let filterTree: unknown;
+	let tags: ResolvedTags;
 	let directives: readonly DirectiveFound[] = [];
 	// Out of band from the tree, for the extras gate: the rewrite erases both the `field:/regex/`
 	// spelling and the `is:split` -> `layout:split` expansion, and Scryfall's auto-enable reads
 	// what was WRITTEN. See extras-gate.ts.
 	let spellings: ExtrasGateSpellings = { loweredRegexTerms: [], expandedDerivedTerms: [] };
 	try {
-		const parsed = timer.time("parse", () => parser.parseWithDirectives(query, tagAliases));
-		filterTree = parsed.tree;
+		const parsed = timer.time("parse", () => parser.parseWithDirectives(query));
+		// `otag:reanimate-copy` reaches the slug the store carries through the build's alias map, which
+		// is read only for a query with a tag term.
+		tags = await resolveTags(ctx, parsed);
+		filterTree = tags.tree;
 		directives = parsed.directives;
 		spellings = {
 			loweredRegexTerms: parsed.loweredRegexTerms,
@@ -452,7 +455,7 @@ async function prepareSearch(ctx: RouteContext, opts: RunSearchOptions): Promise
 		direction: opts.direction,
 	});
 
-	return {
+	const prep: PreparedSearch = {
 		engine,
 		queryExplanation,
 		warnings: folded.warnings,
@@ -470,12 +473,18 @@ async function prepareSearch(ctx: RouteContext, opts: RunSearchOptions): Promise
 			limit: limit !== null ? limit : 1_000_000,
 			offset,
 			fields: resolvedFields,
+			...tags.forEngine(async (tree) => {
+				// The explanation names the slugs that were searched, so it follows the tree.
+				if (query) prep.queryExplanation = explainWireTree(tree);
+				return canonicalStringify((await applyExtrasGate(engine, tree, spellings)).tree as FilterValue);
+			}),
 		},
 		timer,
 		query,
 		userShape,
 		via: opts.via ?? "api",
 	};
+	return prep;
 }
 
 /**

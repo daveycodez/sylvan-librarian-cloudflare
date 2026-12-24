@@ -163,6 +163,15 @@ export function slugifyTag(val: string): string {
 		.replace(/^-+|-+$/g, "");
 }
 
+/** Alias -> slug. What a resolution needs of a Map, so that a published map need not be copied into one. */
+export interface TagAliasMap {
+	readonly size: number;
+	get(alias: string): string | undefined;
+	/** In the same order as `values`. */
+	keys(): Iterable<string>;
+	values(): Iterable<string>;
+}
+
 /**
  * The alias -> slug maps of the store being queried, one per tag dump (the two are separate
  * namespaces: nothing guarantees an art alias means anything in oracle space).
@@ -178,11 +187,13 @@ export function slugifyTag(val: string): string {
  * The tables are NOT a module constant. They belong to a store build — Scryfall renames tags, and
  * the map has to name the slugs the store actually carries — so the route reads them for the
  * build it is about to query and hands them to the parse (`withTagAliases`). A parse without
- * tables resolves nothing, which is exactly a plain-slug query.
+ * tables resolves nothing, which is exactly a plain-slug query — and most queries name no tag at
+ * all, so the route asks which kind it has first (parseScryfallQueryDeferringTags) and reads nothing
+ * for those.
  */
 export interface TagAliasTables {
-	readonly oracle: ReadonlyMap<string, string>;
-	readonly art: ReadonlyMap<string, string>;
+	readonly oracle: TagAliasMap;
+	readonly art: TagAliasMap;
 	/**
 	 * Punctuation-blind spellings two or more tags share -> every one of them, per dump
 	 * (TagData::oracle_fold_groups). ABSENT for a map published before the builder emitted them,
@@ -198,24 +209,51 @@ export interface TagAliasTables {
 /** No aliases: every tag spelling is taken as the slug it is typed as. */
 export const EMPTY_TAG_ALIASES: TagAliasTables = { oracle: new Map(), art: new Map() };
 
-/** The tables the current parse resolves through. A parse is synchronous end to end, so the
- * scope set by `withTagAliases` cannot interleave with another request's. */
-let activeTagAliases: TagAliasTables = EMPTY_TAG_ALIASES;
+/** What a slugified tag of either dump selects: usually one slug (see resolveTagSlugs). */
+export type TagLookup = (kind: "oracle" | "art", slug: string) => string[];
+
+const lookupIn =
+	(tables: TagAliasTables): TagLookup =>
+	(kind, slug) =>
+		resolveTagSlugs(slug, tables[kind], tables.foldGroups?.[kind]);
+
+/** What the current parse resolves its tags with; as typed, by default. A parse is synchronous end to
+ * end, so the scope set by `withTagLookup` cannot interleave with another request's. */
+let activeTagLookup: TagLookup = (_kind, slug) => [slug];
 
 /**
  * Run `fn` — a whole synchronous parse, `toJson()` included, since the comparison keys are
- * computed there — with `tables` as the alias maps its tag terms resolve through. `undefined`
- * keeps whatever is active (the empty tables unless a caller up the stack set some).
+ * computed there — with its tag terms resolved by `lookup`.
  */
-export function withTagAliases<T>(tables: TagAliasTables | undefined, fn: () => T): T {
-	if (tables === undefined) return fn();
-	const previous = activeTagAliases;
-	activeTagAliases = tables;
+export function withTagLookup<T>(lookup: TagLookup, fn: () => T): T {
+	const previous = activeTagLookup;
+	activeTagLookup = lookup;
 	try {
 		return fn();
 	} finally {
-		activeTagAliases = previous;
+		activeTagLookup = previous;
 	}
+}
+
+/** `withTagLookup` through a build's alias maps. `undefined` keeps whatever is active. */
+export function withTagAliases<T>(tables: TagAliasTables | undefined, fn: () => T): T {
+	return tables === undefined ? fn() : withTagLookup(lookupIn(tables), fn);
+}
+
+/** The tags of one query, each slugified spelling with the slugs it was resolved to. */
+export interface TagSpellings {
+	readonly oracle: ReadonlyMap<string, readonly string[]>;
+	readonly art: ReadonlyMap<string, readonly string[]>;
+}
+
+/** Resolve slugified tags through a build's alias maps. */
+export function spellTags(
+	slugs: { oracle: Iterable<string>; art: Iterable<string> },
+	tables: TagAliasTables,
+): TagSpellings {
+	const lookup = lookupIn(tables);
+	const spell = (kind: "oracle" | "art") => new Map([...slugs[kind]].map((slug) => [slug, lookup(kind, slug)]));
+	return { oracle: spell("oracle"), art: spell("art") };
 }
 
 /**
@@ -237,14 +275,14 @@ export function withTagAliases<T>(tables: TagAliasTables | undefined, fn: () => 
  * alias or alias target answers its tag; anything else is the slug as typed, which keeps a plain
  * slug, and a typo, behaving as before.
  *
- * The folded alias index is derived from the alias map on first use, so it ships nothing. Folding
+ * The folded spellings are derived from the alias map on first use, so they ship nothing. Folding
  * every slug would mean shipping every slug (~460KB on every cold isolate's first search), so a slug
  * with no alias and no collision still needs its real spelling: `otag:mana-rock` always works,
  * `otag:manarock` only because Scryfall lists it.
  */
 function resolveTagSlugs(
 	slug: string,
-	aliases: ReadonlyMap<string, string>,
+	aliases: TagAliasMap,
 	groups: ReadonlyMap<string, readonly string[]> | undefined,
 ): string[] {
 	if (groups) {
@@ -259,42 +297,59 @@ function foldTag(slug: string): string {
 	return slug.replaceAll("-", "");
 }
 
-/** Folded spelling -> canonical slug, per alias map. */
-const foldedIndexes = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+/** An alias map's spellings with their hyphens removed: every alias, then every target, in entry order. */
+interface FoldedAliases {
+	/** `targets.length` folded aliases, then as many folded targets. */
+	readonly spellings: readonly string[];
+	/** The tag of `spellings[i]` is `targets[i % targets.length]`. */
+	readonly targets: readonly string[];
+}
+
+const foldedAliases = new WeakMap<TagAliasMap, FoldedAliases>();
 
 /**
- * The punctuation-blind alias lookup, for a value that missed the alias map exactly: an index of
- * every alias key AND every alias target, folded. A folded spelling two tags share is a fold group
- * and was answered before this runs; it is left out here rather than guessed at.
+ * Folded as ONE string and searched in place. An isolate does this for its first tag search, inside a
+ * request that has 10ms of CPU: a Map filled entry by entry took ~1.1ms of it, this ~0.2ms, and a
+ * lookup costs ~1.5us (Node, local, 2026-12-24).
  */
-function foldTagAlias(slug: string, aliases: ReadonlyMap<string, string>): string | undefined {
-	let index = foldedIndexes.get(aliases);
-	if (index === undefined) {
-		const built = new Map<string, string | null>();
-		const add = (key: string, target: string) => {
-			const prior = built.get(key);
-			built.set(key, prior === undefined || prior === target ? target : null);
-		};
-		for (const [alias, target] of aliases) {
-			add(foldTag(alias), target);
-			add(foldTag(target), target);
-		}
-		const targets = new Map<string, string>();
-		for (const [k, v] of built) if (v !== null) targets.set(k, v);
-		index = targets;
-		foldedIndexes.set(aliases, index);
+function foldAliases(aliases: TagAliasMap): FoldedAliases {
+	const targets = [...aliases.values()];
+	const raw = [...aliases.keys(), ...targets];
+	const folded = raw.join("\n").replace(/-/g, "").split("\n");
+	// A spelling with a line break in it would shift every one after it.
+	return { spellings: folded.length === raw.length ? folded : raw.map(foldTag), targets };
+}
+
+/**
+ * The punctuation-blind alias lookup, for a value that missed the alias map exactly: over every alias
+ * key AND every alias target, folded. A folded spelling two tags share is a fold group and was
+ * answered before this runs; it is left out here rather than guessed at.
+ */
+function foldTagAlias(slug: string, aliases: TagAliasMap): string | undefined {
+	let folded = foldedAliases.get(aliases);
+	if (folded === undefined) {
+		folded = foldAliases(aliases);
+		foldedAliases.set(aliases, folded);
 	}
-	return index.get(foldTag(slug));
+	const { spellings, targets } = folded;
+	const wanted = foldTag(slug);
+	let found: string | undefined;
+	for (let i = spellings.indexOf(wanted); i !== -1; i = spellings.indexOf(wanted, i + 1)) {
+		const target = targets[i % targets.length];
+		if (found !== undefined && found !== target) return undefined;
+		found = target;
+	}
+	return found;
 }
 
 /** get_oracle_tags_comparison_object(...).keys() — several slugs mean ANY of them (see toJson). */
-export function getOracleTagsComparisonKeys(val: string, tables: TagAliasTables = activeTagAliases): string[] {
-	return resolveTagSlugs(slugifyTag(val), tables.oracle, tables.foldGroups?.oracle);
+export function getOracleTagsComparisonKeys(val: string, tables?: TagAliasTables): string[] {
+	return (tables ? lookupIn(tables) : activeTagLookup)("oracle", slugifyTag(val));
 }
 
 /** get_art_tags_comparison_object(...).keys() — several slugs mean ANY of them (see toJson). */
-export function getArtTagsComparisonKeys(val: string, tables: TagAliasTables = activeTagAliases): string[] {
-	return resolveTagSlugs(slugifyTag(val), tables.art, tables.foldGroups?.art);
+export function getArtTagsComparisonKeys(val: string, tables?: TagAliasTables): string[] {
+	return (tables ? lookupIn(tables) : activeTagLookup)("art", slugifyTag(val));
 }
 
 /** get_is_tags_comparison_object(...).keys() */

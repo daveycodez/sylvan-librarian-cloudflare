@@ -115,7 +115,7 @@ import { NAMED_CONTAINMENT_LIMIT, resolveNamedFuzzyStaged, weakWinnerOrContained
 import type { OracleTagPartitions } from "./oracle-tag-partitions";
 import { gatherPartitionOf, partitionOfOracleId } from "./partition";
 import { pinnedExactName, pinnedOracleId, pinnedScryfallId } from "./pinned-oracle";
-import { EngineCallTimeoutError, isTransientEngineFailure, type RemoteEngine } from "./remote-engine";
+import { EngineCallTimeoutError, isTransientEngineFailure, type RemoteEngine, tagCheckOf } from "./remote-engine";
 import {
 	externalIdKey,
 	illustrationIdKey,
@@ -134,6 +134,7 @@ import {
 	readRoutingFilter,
 	readRoutingFilterFromColo,
 } from "./store-kv";
+import { namesNoTag } from "./tag-check";
 import {
 	type CollectionBatch,
 	type CollectionBatchAnswer,
@@ -157,6 +158,8 @@ import {
 	type SearchPageEnvelope,
 	StaleModulusError,
 	type StoreManifest,
+	type TagQuery,
+	type WireTagSpellings,
 } from "./types";
 
 /**
@@ -206,6 +209,11 @@ const utf8 = new TextDecoder();
 /** Clears the isolate memo so a test can drive the cache and KV tiers deliberately. */
 export function resetManifestMemoForTests(): void {
 	manifestCache = null;
+}
+
+/** An answer nobody will read: a page left open would hold its object's stream. */
+function discard(answer: object): void {
+	if (answer instanceof Response) answer.body?.cancel().catch(() => {});
 }
 
 /** A partitioned manifest with partitions, or null: the only thing the edge tier may hand back. */
@@ -994,7 +1002,61 @@ export class PartitionedEngine implements Engine {
 		return restriction !== null && restriction.partitions.length < this.n ? restriction : null;
 	}
 
-	private async pinnedOrGathered<T>(
+	/** One search; for one with a tag term, held to the build that answers it (askAsSpelled). */
+	private pinnedOrGathered<T extends object>(
+		search: EngineSearchOptions,
+		pinned: (owner: RemoteEngine, partitionCount: number, opts: EngineSearchOptions) => Promise<T>,
+		gathered: (coordinator: RemoteEngine, gatherOpts: EngineSearchOptions) => Promise<T>,
+		empty: (answer: T) => boolean,
+	): Promise<T> {
+		const ask = (opts: EngineSearchOptions) =>
+			this.pinnedOrGatheredOnce(opts, (owner, n) => pinned(owner, n, opts), gathered, empty);
+		// Without a tag term there is nothing to check: the search goes straight through.
+		if (search.tagQuery === undefined) return ask(search);
+		const { tagQuery, ...opts } = search;
+		return this.askAsSpelled(tagQuery, opts.filterTreeJson, (filterTreeJson, tagSpellings) => {
+			this.pinnedAnswer = false;
+			this.listPartitions = null;
+			this.gatheredPartitions = null;
+			return ask({ ...opts, filterTreeJson, tagSpellings });
+		});
+	}
+
+	/**
+	 * Ask with `sent`, and hold the answer to the build it came from: when that build resolves a tag of
+	 * the search to something else, ask once more with its spelling. It costs one more search, for a
+	 * tag whose spelling moved in a publish the router and the objects have not both heard of. An
+	 * answer that says nothing of its tags (an object of an older deploy, or one that cannot read its
+	 * build's alias map) stands as it came: nothing says it is wrong.
+	 *
+	 * Until a tag IS known to be spelled two ways. From then on an answer has to be shown right, the
+	 * second one here and those of the request's further searches, because the objects may change
+	 * builds between any two of them. One that is not is a 503: an empty page would be cached for
+	 * hours, and the caller's next try is likely to find the publish settled.
+	 */
+	private async askAsSpelled<T extends object>(
+		tags: TagQuery,
+		sent: string,
+		ask: (tree: string, spellings: WireTagSpellings) => Promise<T>,
+	): Promise<T> {
+		let tree = sent;
+		for (let retried = false; ; retried = true) {
+			const answer = await ask(tree, tags.spellings);
+			const check = tagCheckOf(answer);
+			if (check === undefined ? !tags.renamed : namesNoTag(check)) return answer;
+			discard(answer);
+			const again = check !== undefined && !retried;
+			console.warn(
+				`tag search spelled for build ${tags.spellings.build} was answered from ` +
+					`${check === undefined ? "one that did not check its tags" : `build ${check.build}, which spells them differently`}; ` +
+					(again ? "asking once more" : "giving up"),
+			);
+			if (!again) throw new EngineUnavailableError("The card store is being refreshed, please try again.");
+			tree = await tags.respell(check);
+		}
+	}
+
+	private async pinnedOrGatheredOnce<T extends object>(
 		opts: EngineSearchOptions,
 		pinned: (owner: RemoteEngine, partitionCount: number) => Promise<T>,
 		gathered: (coordinator: RemoteEngine, gatherOpts: EngineSearchOptions) => Promise<T>,
@@ -1019,10 +1081,14 @@ export class PartitionedEngine implements Engine {
 			if (named !== null) {
 				try {
 					const answer = await pinned(this.at(named), this.n);
-					if (!empty(answer)) {
+					// An empty answer that corrects a tag was spelled wrong for its build: askAsSpelled has to
+					// see the correction, so it is no answer to gather over.
+					const check = tagCheckOf(answer);
+					if (!empty(answer) || (check !== undefined && !namesNoTag(check))) {
 						this.pinnedAnswer = true;
 						return answer;
 					}
+					discard(answer);
 				} catch (err) {
 					if (!(err instanceof StaleModulusError) && !isStuckEngine(err)) throw err;
 					console.warn(`name-pinned search not answered by partition ${named} (${err}); gathering instead`);
@@ -1116,7 +1182,7 @@ export class PartitionedEngine implements Engine {
 	searchCardsAsObjects(opts: EngineSearchOptions): Promise<EngineSearchResult> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.searchCardsAsObjects(opts, n),
+			(owner, n, o) => owner.searchCardsAsObjects(o, n),
 			(c, o) => c.gatherSearchAsObjects(o),
 			(r) => r.totalCards === 0,
 		);
@@ -1125,7 +1191,7 @@ export class PartitionedEngine implements Engine {
 	searchCardsAsJson(opts: EngineSearchOptions, shape: ResultShape): Promise<EngineSerializedResult> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.searchCardsAsJson(opts, shape, n),
+			(owner, n, o) => owner.searchCardsAsJson(o, shape, n),
 			(c, o) => c.gatherSearchAsJson(o, shape),
 			(r) => r.totalCards === 0,
 		);
@@ -1139,7 +1205,7 @@ export class PartitionedEngine implements Engine {
 	 * answering, is null: the caller runs the whole search, which is what it cost before.
 	 */
 	async searchCardsAtAddress(
-		opts: EngineSearchOptions,
+		{ tagQuery: _, ...opts }: EngineSearchOptions,
 		shape: ResultShape,
 		addressKey: string,
 	): Promise<EngineSerializedResult | null> {
@@ -1158,7 +1224,7 @@ export class PartitionedEngine implements Engine {
 	scryfallSearch(opts: EngineSearchOptions, baseUrl: string): Promise<EngineSerializedResult> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.scryfallSearch(opts, baseUrl, n),
+			(owner, n, o) => owner.scryfallSearch(o, baseUrl, n),
 			(c, o) => c.gatherScryfallSearch(o, baseUrl),
 			(r) => r.totalCards === 0,
 		);
@@ -1172,7 +1238,7 @@ export class PartitionedEngine implements Engine {
 	): Promise<Response> {
 		return this.pinnedOrGathered(
 			opts,
-			(owner, n) => owner.scryfallSearchPage(opts, baseUrl, envelope, cache, "cards", n),
+			(owner, n, o) => owner.scryfallSearchPage(o, baseUrl, envelope, cache, "cards", n),
 			async (c, o) => {
 				const page = await c.scryfallSearchPage(o, baseUrl, envelope, cache, "cards2");
 				this.gatheredPartitions = c.gatheredPartitions;
@@ -1299,13 +1365,18 @@ export class PartitionedEngine implements Engine {
 		return this.at(this.weightedPartition()).randomCardsAsObjects(numCards, fields, filterTreeJson);
 	}
 
-	randomCardsAsJson(
+	async randomCardsAsJson(
 		numCards: number,
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
+		tagQuery?: TagQuery,
 	): Promise<EngineSerializedResult> {
-		return this.at(this.weightedPartition()).randomCardsAsJson(numCards, fields, shape, filterTreeJson);
+		const partition = this.weightedPartition();
+		const draw = (tree?: string, spellings?: WireTagSpellings) =>
+			this.at(partition).randomCardsAsJson(numCards, fields, shape, tree, spellings && { spellings });
+		if (tagQuery === undefined || filterTreeJson === undefined) return draw(filterTreeJson);
+		return this.askAsSpelled(tagQuery, filterTreeJson, draw);
 	}
 
 	// ── bare-UUID and external ids: ONE RPC when the filter knows the id ────────

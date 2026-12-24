@@ -3,6 +3,32 @@ import type { NameHint } from "./routing-filter";
 // Seam between the HTTP routes (src/routes/) and the wasm engine (src/engine/).
 // Routes depend only on this interface; tests may inject a fake.
 
+/**
+ * The tags of a search as they cross to the engine objects: each slugified tag with the slugs it was
+ * resolved to, and the build whose alias map resolved them (tag-check.ts).
+ */
+export interface WireTagSpellings {
+	build: string;
+	oracle: WireTagSpelling[];
+	art: WireTagSpelling[];
+}
+
+export interface WireTagSpelling {
+	slug: string;
+	to: string[];
+}
+
+/** A search with a tag term, as its route keeps it for the length of the request (tag-trees.ts). */
+export interface TagQuery {
+	/** What its tags are resolved to now. */
+	spellings: WireTagSpellings;
+	/** Whether an answer has shown a tag of it to be spelled two ways: from then on an answer that
+	 * cannot be checked is not believed, in this search or the request's next. */
+	renamed: boolean;
+	/** Take an answer's corrections, and give the filter tree to ask with again, as canonical JSON. */
+	respell(corrections: WireTagSpellings): Promise<string>;
+}
+
 /** Options accepted by the engine search, mirroring upstream's pyo3 query() surface. */
 export interface EngineSearchOptions {
 	/**
@@ -60,6 +86,18 @@ export interface EngineSearchOptions {
 	 * what its caller reported — never from its own record. Carried opaquely like `namesBuild`.
 	 */
 	vouchedBuild?: string;
+	/**
+	 * Set by the route on a search with a TAG term, whose tree was written through ONE build's alias
+	 * map (tag-check.ts). PartitionedEngine holds each answer to the build it came from
+	 * (askAsSpelled). NEVER SENT: PartitionedEngine sends `tagSpellings` in its place.
+	 */
+	tagQuery?: TagQuery;
+	/**
+	 * What the search's tags were resolved to, for the object that answers to check against its own
+	 * build. Set by PartitionedEngine from `tagQuery`, and by nothing a client sends. An object that
+	 * predates it ignores it.
+	 */
+	tagSpellings?: WireTagSpellings;
 	/**
 	 * Measure this gather and report back (gather-telemetry.ts). Set by the ROUTER on the gathered
 	 * searches it samples, and by nothing a client sends. Absent, or on an object that predates it,
@@ -264,6 +302,8 @@ export interface Engine {
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
+		/** For a filter with a tag term: see EngineSearchOptions.tagQuery. */
+		tagQuery?: TagQuery,
 	): Promise<EngineSerializedResult>;
 	/** Number of cards in the store; 0 means "not loaded" upstream — here a loaded engine is never empty. */
 	cardCount(): Promise<number>;

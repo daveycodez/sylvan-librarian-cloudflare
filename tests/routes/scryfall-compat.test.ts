@@ -1154,6 +1154,44 @@ describe("GET /cards/random", () => {
 		);
 	});
 
+	describe("the store changes between the count and the draw", () => {
+		/** A sampler that finds nothing, then searches over as many matches as `matches` says, in turn. */
+		const drawOver = async (...matches: number[]) => {
+			const engine = new FakeEngine();
+			const [card] = engine.cards;
+			engine.randomCardsAsObjects = async () => [];
+			const offsets: number[] = [];
+			const search = engine.scryfallSearch.bind(engine);
+			engine.scryfallSearch = (opts, baseUrl) => {
+				const now = matches[offsets.length] as number;
+				offsets.push(opts.offset);
+				engine.totalCards = now;
+				engine.cards = Array(now).fill(card);
+				return search(opts, baseUrl);
+			};
+			const random = spyOn(Math, "random").mockReturnValue(0.99);
+			try {
+				const res = await testDispatch(makeCtx({ engine }), "/cards/random?q=elf");
+				return { status: res.status, cache: res.headers.get("Cache-Control"), offsets };
+			} finally {
+				random.mockRestore();
+			}
+		};
+
+		test("fewer cards match than were counted: drawn once more among those, not a 404", async () => {
+			expect(await drawOver(9, 9)).toEqual({ status: 200, cache: "no-cache", offsets: [0, 8] });
+			expect(await drawOver(9, 3, 3)).toEqual({ status: 200, cache: "no-cache", offsets: [0, 8, 2] });
+		});
+
+		test("none match any more: the 404 it then is", async () => {
+			expect(await drawOver(9, 0)).toEqual({ status: 404, cache: "no-cache", offsets: [0, 8] });
+		});
+
+		test("fewer again: a 503 no cache reuses, and no third draw", async () => {
+			expect(await drawOver(9, 5, 2)).toEqual({ status: 503, cache: "no-cache", offsets: [0, 8, 4] });
+		});
+	});
+
 	test("stays on the default-English lane — no include_multilingual in its engine options", async () => {
 		// The route takes no include_multilingual parameter (Scryfall's doesn't either); a `lang:`
 		// term in q widens inside the engine, so the option is simply never set here.

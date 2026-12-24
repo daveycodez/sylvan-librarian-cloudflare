@@ -12,6 +12,7 @@ import {
 	reportEngineRate,
 } from "./shard-controller";
 import { vouchingWidth } from "./store-vouch";
+import { decodeTagCheck } from "./tag-check";
 import type {
 	CollectionBatch,
 	CollectionBatchAnswer,
@@ -32,6 +33,8 @@ import type {
 	ResultShape,
 	ScryfallFuzzyResult,
 	SearchPageEnvelope,
+	TagQuery,
+	WireTagSpellings,
 } from "./types";
 import {
 	BUILD_FILTER_ERROR_PREFIX,
@@ -56,6 +59,8 @@ type Telemetry = {
 	wake?: EngineWake;
 	/** A measured gather's report (gather-telemetry.ts): for the log, never for the autoscaler. */
 	gatherReport?: string;
+	/** What the answering build makes of the search's tags (tag-check.ts). */
+	tagCheck?: WireTagSpellings;
 };
 
 /** Structural stub type: the SearchEngine DO's RPC surface. The riders are
@@ -102,7 +107,8 @@ interface SearchEngineStub {
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
-	): Promise<EngineSerializedResult>;
+		tagSpellings?: WireTagSpellings,
+	): Promise<EngineSerializedResult & Pick<Telemetry, "tagCheck">>;
 	cardCount(): Promise<number>;
 	// Every `/cards/*` reply carries the same shard-controller riders search does, and wraps its
 	// payload so a null card has something to carry them on.
@@ -862,6 +868,22 @@ async function pageAttempt(stub: SearchEngineStub, body: string, ms: number): Pr
 	throw new Error(message);
 }
 
+/** `Telemetry.tagCheck` of a streamed page, sent only for a search that carried `tagSpellings`. */
+export const TAG_CHECK_HEADER = "x-tag-check";
+
+/** Each answer's tag check, beside the answer: one engine object may have several in flight. */
+const tagChecks = new WeakMap<object, WireTagSpellings>();
+
+function noteTagCheck(answer: object, check: WireTagSpellings | undefined): void {
+	if (check !== undefined) tagChecks.set(answer, check);
+}
+
+/** What the build that answered a search or random draw, in whichever region, makes of its tags:
+ * undefined when it did not say. For PartitionedEngine.askAsSpelled. */
+export function tagCheckOf(answer: object): WireTagSpellings | undefined {
+	return tagChecks.get(answer);
+}
+
 /** The streaming transport's riders (search-engine-do.ts), stripped before a response leaves the isolate. */
 export const ENGINE_TELEMETRY_HEADERS = [
 	"x-total-cards",
@@ -872,6 +894,7 @@ export const ENGINE_TELEMETRY_HEADERS = [
 	"x-shards",
 	"x-wide-ago-ms",
 	"x-gathered",
+	TAG_CHECK_HEADER,
 	GATHER_REPORT_HEADER,
 ] as const;
 
@@ -978,7 +1001,8 @@ export class RemoteEngine implements Engine {
 					throw err;
 				})
 			: this.read(method, call));
-		const { acquireMs, load, rate, shards, wideAgoMs, wake, gatherReport, ...result } = value;
+		const { acquireMs, load, rate, shards, wideAgoMs, wake, gatherReport, tagCheck, ...result } = value;
+		noteTagCheck(result, tagCheck);
 		ask?.answered(value, result, from === "hedge", gatherReport);
 		if (from === "primary") this.feedAutoscaler(rpcStart, { acquireMs, load, rate, shards, wideAgoMs, wake });
 		return result as Omit<T, keyof Telemetry>;
@@ -1152,6 +1176,7 @@ export class RemoteEngine implements Engine {
 		// at the edge. Body, status and every other header pass through untouched.
 		const out = new Response(res.body, res);
 		for (const name of ENGINE_TELEMETRY_HEADERS) out.headers.delete(name);
+		noteTagCheck(out, decodeTagCheck(res.headers.get(TAG_CHECK_HEADER)));
 		ask?.answered(res, out, from === "hedge", res.headers.get(GATHER_REPORT_HEADER));
 		return out;
 	}
@@ -1236,10 +1261,18 @@ export class RemoteEngine implements Engine {
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
+		tags?: Pick<TagQuery, "spellings">,
 	): Promise<EngineSerializedResult> {
-		return (
-			await this.read("randomCardsAsJson", (stub) => stub.randomCardsAsJson(numCards, fields, shape, filterTreeJson))
+		const { tagCheck, ...result } = (
+			await this.read("randomCardsAsJson", (stub) =>
+				// Without a tag term, the call it always was.
+				tags === undefined
+					? stub.randomCardsAsJson(numCards, fields, shape, filterTreeJson)
+					: stub.randomCardsAsJson(numCards, fields, shape, filterTreeJson, tags.spellings),
+			)
 		).value;
+		noteTagCheck(result, tagCheck);
+		return result;
 	}
 
 	/** NEVER hedged: its one caller is the warm ping for a newly opened shard (index.ts), whose whole

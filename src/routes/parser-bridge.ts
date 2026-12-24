@@ -3,16 +3,15 @@
 // simulate ParseError) without touching module resolution.
 
 import {
-	type DirectiveFound,
-	type ExpandedDerivedTerm,
+	type DeferredTagParse,
 	InvalidRegexPatternError,
 	type LexOptions,
-	type LoweredRegexTerm,
 	ParseError,
 	parseScryfallQuery,
-	parseScryfallQueryWithDirectives,
+	parseScryfallQueryDeferringTags,
 	QueryBudgetExceeded,
 	type TagAliasTables,
+	type TagSpellings,
 } from "../parser";
 
 export interface WireParser {
@@ -28,33 +27,37 @@ export interface WireParser {
 	 * Same, plus the in-query directives the string carried (upstream #893) and the warnings the
 	 * rewrite passes raised — today, `is:` values this server has no data for, which the search
 	 * route surfaces so a no-match says WHY rather than looking like an empty corpus.
+	 *
+	 * Throws every parse error itself. The tree comes from `resolveTree`, which reads the
+	 * build's alias map only for a query that has a tag term (DeferredTagParse); a route asks for it
+	 * through `resolveTags` (tag-trees.ts).
 	 */
 	parseWithDirectives(
 		query: string,
-		tagAliases?: TagAliasTables,
 		/**
 		 * How the lexer reads characters upstream's grammar refuses — the Scryfall-compatible surface
 		 * passes SCRYFALL_LEX (query-terms.ts); `/search` passes nothing and keeps upstream's lexer.
 		 */
 		options?: LexOptions,
-	): {
-		tree: unknown;
-		directives: readonly DirectiveFound[];
-		warnings: readonly string[];
+	): Pick<DeferredTagParse, "directives" | "warnings"> & {
+		resolveTree(
+			loadTagAliases: () => Promise<TagAliasTables>,
+		): Promise<{ tree: unknown; spellings: TagSpellings | null }>;
+		respell(spellings: TagSpellings): unknown;
 		/**
 		 * The `field:/regex/` leaves the rewrite lowered to plain substrings — the one parse fact
 		 * the wire tree cannot carry, and the compat route's `include_extras` auto-enable needs in
 		 * both directions (`name:/zzzqq/` forces extras on where `name:"zzzqq"` does not;
 		 * `t:/token/` does NOT where `t:token` does).
 		 */
-		loweredRegexTerms: readonly LoweredRegexTerm[];
+		loweredRegexTerms: DeferredTagParse["loweredRegexTerms"];
 		/**
 		 * The derived `is:`/`has:` terms the rewrite replaced with subtrees, and the leaves each
 		 * one left behind — the other parse fact the wire tree cannot carry. `is:split` becomes
 		 * `layout:split`, which is byte-identical to a `layout:split` the caller typed, and only
 		 * one of those two forces the extras gate on Scryfall.
 		 */
-		expandedDerivedTerms: readonly ExpandedDerivedTerm[];
+		expandedDerivedTerms: DeferredTagParse["expandedDerivedTerms"];
 	};
 	/** True when err is the parser's ParseError (upstream: ValueError subclass → 400). */
 	isParseError(err: unknown): boolean;
@@ -74,8 +77,7 @@ export interface WireParser {
 const realParser: WireParser = {
 	parseScryfallQuery: (query: string, tagAliases?: TagAliasTables, options?: LexOptions) =>
 		parseScryfallQuery(query, tagAliases, options),
-	parseWithDirectives: (query: string, tagAliases?: TagAliasTables, options?: LexOptions) =>
-		parseScryfallQueryWithDirectives(query, tagAliases, options),
+	parseWithDirectives: (query: string, options?: LexOptions) => parseScryfallQueryDeferringTags(query, options),
 	isParseError: (err: unknown) => err instanceof ParseError,
 	queryBudgetMessage: (err: unknown) => {
 		if (err instanceof QueryBudgetExceeded) return err.userMessage;

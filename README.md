@@ -1031,14 +1031,24 @@ The complete list of intentional differences:
   canonical slugs and the parser folds the search term through the build's own
   alias map — one ~70KB KV value per store build, `store:card-aliases-v<fmt>-
   <built_at>.store:0`, published beside the archives by whichever publisher
-  built them and read once per isolate (`src/engine/tag-aliases.ts`). Results
+  built them and held by an isolate from its first search that has a tag term, for
+  the one build it read last (`src/engine/tag-aliases.ts`); a search without
+  one never reads it. Results
   are identical, because the alias key was never more than a duplicate: the
   builder attached alias `a` under exactly the condition it attached slug `s`.
   The map ships *with the store* rather than as committed code because the
   store is rebuilt nightly from fresh dumps and Scryfall renames tags: a
   committed map froze on 2026-08-11 while the slugs moved, and when
   `copy-from-graveyard` and `reanimate-copy` swapped roles both spellings
-  returned zero for five weeks. Upstream keeps its design — 10MB of JSONB does
+  returned zero for five weeks. Around a publish the router and the engine
+  objects are on different builds for a few minutes, in either order, so a tag
+  search carries what its tags were resolved to and the object that answers
+  checks them against its own build's map (`src/engine/tag-check.ts`). When it
+  resolves one of them otherwise, the search is asked once more with that
+  spelling, and from then on an answer that cannot be shown right is a 503. An
+  object that cannot read its build's map, or predates the check, says nothing,
+  and its answer is served as it came unless a tag is already known to have
+  changed, so a renamed tag can still match nothing then. Upstream keeps its design — 10MB of JSONB does
   not bite on Postgres, and its parser has no seam to resolve through; the
   corrected cost is recorded in that PR.
 - HTML minification is off (upstream's own default).

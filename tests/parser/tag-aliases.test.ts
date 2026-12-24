@@ -27,6 +27,7 @@ import {
 	getArtTagsComparisonKeys,
 	getOracleTagsComparisonKeys,
 	slugifyTag,
+	type TagAliasMap,
 	withTagAliases,
 } from "../../src/parser/card-query-nodes";
 
@@ -56,12 +57,12 @@ describe("a published alias map is well formed", () => {
 			// resolveTagAlias does ONE hop. The builder guarantees this by dropping any alias that
 			// collides with a declared slug, so a value is never also a key; if that ever changes,
 			// a chain would silently resolve only its first link.
-			const chained = [...map.values()].filter((slug) => map.has(slug));
+			const chained = [...map.values()].filter((slug) => map.get(slug) !== undefined);
 			expect(chained).toEqual([]);
 		});
 
 		test(`${name}: no alias maps to itself`, () => {
-			const identity = [...map.entries()].filter(([alias, slug]) => alias === slug);
+			const identity = [...map.keys()].filter((alias) => map.get(alias) === alias);
 			expect(identity).toEqual([]);
 		});
 	}
@@ -94,8 +95,8 @@ describe("tag values resolve through the map", () => {
 	test("the two dumps keep separate namespaces", () => {
 		// An art spelling must not answer in oracle space. `flames` is an art alias; asking for it
 		// as an oracle tag has to stay unresolved rather than borrowing the art dump's mapping.
-		expect(FIXTURE.art.has("flames")).toBe(true);
-		expect(FIXTURE.oracle.has("flames")).toBe(false);
+		expect(FIXTURE.art.get("flames")).toBe("fire");
+		expect(FIXTURE.oracle.get("flames")).toBeUndefined();
 		expect(getOracleTagsComparisonKeys("flames", FIXTURE)).toEqual(["flames"]);
 	});
 
@@ -205,6 +206,35 @@ describe("punctuation-blind fallback (Scryfall ignores punctuation in a tag valu
 		expect(art("black-beard", legacy)).toEqual(["black-beard"]);
 	});
 
+	test("the folded lookup answers as an index of every spelling, entry by entry, would", () => {
+		// The rule written out: every alias and every target, folded; one that two tags share is neither's.
+		const fold = (s: string) => s.replaceAll("-", "");
+		const spelled = (map: TagAliasMap) => new Map([...map.keys()].map((alias) => [alias, map.get(alias) as string]));
+		const crafted = new Map([
+			["a-b", "x-y"],
+			["ab", "z"], // folds onto `a-b`, for another tag
+			["c-d", "xy"], // and its target onto `x-y`
+			["e-f", "gh"],
+			["g-h", "gh"], // two spellings of one tag
+			["line\nbreak", "after-it"], // must not shift the entries behind it
+			["last-one", "the-end"],
+		]);
+		const foldGroups = { oracle: new Map(), art: new Map() };
+		for (const aliases of [crafted, spelled(FIXTURE.oracle), spelled(FIXTURE.art), new Map<string, string>()]) {
+			const index = new Map<string, Set<string>>();
+			for (const [alias, target] of aliases)
+				for (const s of [alias, target]) index.set(fold(s), (index.get(fold(s)) ?? new Set()).add(target));
+			const slugs = [...aliases, ["no-such-tag", ""]].flat();
+			for (const slug of slugs
+				.flatMap((s) => [s, fold(s), fold(s).split("").join("-")])
+				.filter((s) => slugifyTag(s) === s)) {
+				const shared = [...(index.get(fold(slug)) ?? [])];
+				const want = aliases.get(slug) ?? (shared.length === 1 ? shared[0] : undefined) ?? slug;
+				expect({ slug, to: oracle(slug, { oracle: aliases, art: aliases, foldGroups }) }).toEqual({ slug, to: [want] });
+			}
+		}
+	});
+
 	test("half the fold groups is a malformed map", () => {
 		expect(() => parseTagAliasTables('{"oracle":{},"art":{},"oracle_fold_groups":{}}')).toThrow();
 		expect(() =>
@@ -221,7 +251,8 @@ describe("punctuation-blind fallback (Scryfall ignores punctuation in a tag valu
 			// spelling is shared, and then the answer is the whole group (Scryfall's union).
 			const fold = (s: string) => s.replaceAll("-", "");
 			const expected = (slug: string, own: string) => groups?.get(fold(own)) ?? [slug];
-			for (const [alias, slug] of map) {
+			for (const alias of map.keys()) {
+				const slug = map.get(alias) as string;
 				expect(keys(alias)).toEqual([...expected(slug, alias)]);
 				expect(keys(slug)).toEqual([...expected(slug, slug)]);
 			}

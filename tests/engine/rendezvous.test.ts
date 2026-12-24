@@ -216,7 +216,12 @@ const { CSV_ROW_FIELDS } = await import("../../src/engine/csv-page");
 const { CSV_COLUMNS, cardsToCsv } = await import("../../src/routes/scryfall-compat/csv");
 const { CARD_OBJECT_FIELDS } = await import("../../src/routes/scryfall-compat/objects");
 const { CSV_TEST_ROWS, projectRow } = await import("./csv-rows");
+const { columnsFrameOf } = await import("../../src/engine/columnar");
 const { encodeKeyPacket, encodeRowPacket } = await import("../../src/engine/gather");
+const { TAG_CHECK_HEADER } = await import("../../src/engine/remote-engine");
+const { decodeTagCheck } = await import("../../src/engine/tag-check");
+const { forgetLiveTagAliases, tagAliasesKey } = await import("../../src/engine/tag-aliases");
+const { FakeKV } = await import("../routes/harness");
 const { resetGatherHealthForTests } = await import("../../src/engine/gather-health");
 
 type Do = {
@@ -1039,18 +1044,24 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		})),
 	};
 	const row = (p: number) => new TextEncoder().encode(`{"name":"p${p}"}`);
-	const packet = (p: number, inline: number) =>
+	/** One card as the shape asked for: its row, or its columns' values alone. */
+	const frame = (p: number, shape = "rows") =>
+		shape === "columns" ? columnsFrameOf({ name: `p${p}` }, ["name"]) : row(p);
+	const packet = (p: number, inline: number, shape?: string) =>
 		encodeKeyPacket({
 			total: 1,
 			entries: [{ key: new Uint8Array([p + 1]), vpid: 0 }],
-			inlineRows: inline > 0 ? [row(p)] : [],
+			inlineRows: inline > 0 ? [frame(p, shape)] : [],
 		});
+	type Shaping = { shape: string };
 	type GatherDo = {
 		gatherSearchAsJson(opts: unknown, shape: string): Promise<{ totalCards: number; cardsBytes: Uint8Array }>;
 	};
 
 	function gather(siblingBuild = "7") {
 		const asked: number[] = [];
+		/** The options each sibling was asked with. */
+		const sent: unknown[] = [];
 		gatherStore = {
 			ownLoad: Promise.resolve(),
 			loaded: true,
@@ -1064,21 +1075,22 @@ describe("a name-only gather asks only the partitions its names index names (n15
 					asked.push(0);
 					return packet(0, 0);
 				},
-				fetchRows: () => encodeRowPacket([row(0)]),
+				fetchRows: (_v: unknown, _f: unknown, { shape }: Shaping) => encodeRowPacket([frame(0, shape)]),
 			},
 		};
 		const sibling = (p: number) => ({
-			async searchKeys(_opts: unknown, inline: number) {
+			async searchKeys(opts: unknown, inline: number, { shape }: Shaping) {
 				asked.push(p);
+				sent.push(opts);
 				return {
-					packed: packet(p, inline),
+					packed: packet(p, inline, shape),
 					storeKey: `card-store-v1-${siblingBuild}-p${p}.store`,
 					sortKeyVersion: 1,
-					shape: "rows",
+					shape,
 				};
 			},
-			async fetchRows() {
-				return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows" };
+			async fetchRows(_v: unknown, _f: unknown, _key: string, { shape }: Shaping) {
+				return { rowsBytes: encodeRowPacket([frame(p, shape)]), shape };
 			},
 			async notifyPublish() {
 				return { swapped: false, shards: 1 };
@@ -1095,7 +1107,7 @@ describe("a name-only gather asks only the partitions its names index names (n15
 			{ waitUntil: () => {}, storage, id: { name: "engine-wnam-p0" } } as never,
 			env as never,
 		) as unknown as GatherDo;
-		return { engine, asked };
+		return { engine, asked, sent };
 	}
 	const NAME_TREE = JSON.stringify({
 		node_type: "CardBinaryOperatorNode",
@@ -1122,6 +1134,75 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		expect(namesIndexAsked).toEqual(["7"]);
 		expect(page.totalCards).toBe(1);
 		expect(text(page.cardsBytes)).toBe('[{"name":"p2"}]');
+	});
+
+	/** A search whose one tag was resolved by build 6, sent to objects that serve build 7. */
+	const TAGGED = { ...OPTS, tagSpellings: { build: "6", oracle: [{ slug: "x", to: ["old"] }], art: [] } };
+	const RENAMED = { build: "7", oracle: [{ slug: "x", to: ["new"] }], art: [] };
+	type Checked = Promise<{ tagCheck?: unknown; answeredBuild?: string; totalCards: number }>;
+	type Calls = Record<string, (...args: unknown[]) => Checked>;
+	/** The objects' KV, with their build's alias map. */
+	const withMap = (engine: unknown) => {
+		forgetLiveTagAliases();
+		const kv = new FakeKV();
+		kv.put(tagAliasesKey(ARCHIVE_FORMAT_VERSION, "7"), '{"oracle":{"x":"new"},"art":{}}');
+		(engine as { env: Record<string, unknown> }).env.STORE_KV = kv;
+		return kv;
+	};
+
+	test("every gathered search checks the tags it was sent with against the build its rows are of", async () => {
+		const { engine } = gather();
+		const kv = withMap(engine);
+		for (const [call, ...rest] of [
+			["gatherSearchAsObjects"],
+			["gatherSearchAsJson", "rows"],
+			["gatherSearchAsJson", "columnar"],
+		] as const) {
+			const run = (opts: unknown) => (engine as unknown as Calls)[call]?.(opts, ...rest) as Checked;
+			expect((await run(TAGGED)).tagCheck).toEqual(RENAMED);
+			const same = { ...TAGGED.tagSpellings, build: "7" };
+			expect((await run({ ...OPTS, tagSpellings: same })).tagCheck).toEqual({ build: "7", oracle: [], art: [] });
+			// A search that sent none gets the reply it always got.
+			const plain = await run(OPTS);
+			expect([plain.tagCheck, plain.answeredBuild]).toEqual([undefined, undefined]);
+		}
+		expect(kv.reads.length).toBe(1);
+	});
+
+	test("the partitions of a gather are not sent the tags: the coordinator checks for them all", async () => {
+		const { engine, sent } = gather();
+		withMap(engine);
+		await (engine as unknown as Calls).gatherSearchAsJson?.(TAGGED, "rows");
+		expect(sent.length).toBeGreaterThan(0);
+		for (const opts of sent) expect(opts).not.toHaveProperty("tagSpellings");
+	});
+
+	test("so does every search answered from this object's own store, and a random draw", async () => {
+		const { engine } = gather();
+		withMap(engine);
+		const own = engine as unknown as Calls;
+		const store = fakeEngine as typeof fakeEngine & Record<string, unknown>;
+		const cards = async () => ({ totalCards: 1, cardsBytes: new Uint8Array(), rowCount: 0 });
+		Object.assign(store, { scryfallSearch: cards, randomCardsAsJson: cards });
+		try {
+			for (const [call, args] of [
+				["searchCardsAsObjects", [TAGGED]],
+				["searchCardsAsJson", [TAGGED, "rows"]],
+				["scryfallSearch", [TAGGED, "https://x"]],
+				["randomCardsAsJson", [1, [], "rows", "{}", TAGGED.tagSpellings]],
+			] as const) {
+				const { tagCheck, answeredBuild, totalCards } = await (own[call] as Calls[string])(...args);
+				expect({ call, tagCheck, answeredBuild, totalCards }).toEqual({
+					call,
+					tagCheck: RENAMED,
+					answeredBuild: undefined,
+					totalCards: 1,
+				});
+			}
+		} finally {
+			delete store.scryfallSearch;
+			delete store.randomCardsAsJson;
+		}
 	});
 
 	test("no partition holds a match: the empty page, with no partition asked", async () => {
@@ -1263,10 +1344,11 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 	const write = (rowJson: string, baseUrl: string) => wasm.use((g) => g.scryfall_card_from_row(rowJson, baseUrl));
 
 	/** A coordinator `engine-oc-p0` over CSV_TEST_ROWS, dealt round-robin; `loaded` is its own store. */
-	function region({ loaded = true, fail = null as string | null } = {}) {
+	function region({ loaded = true, fail = null as string | null, empty = false } = {}) {
 		const asked: Ask[] = [];
 		const events: string[] = [];
-		const held = (p: number) => CSV_TEST_ROWS.map((row, at) => ({ row, at })).filter(({ at }) => at % N === p);
+		const matched = empty ? [] : CSV_TEST_ROWS;
+		const held = (p: number) => matched.map((row, at) => ({ row, at })).filter(({ at }) => at % N === p);
 		const frame = (p: number, vpid: number, fields: readonly string[], shaping: { shape: string; baseUrl: string }) => {
 			const json = projectRow((held(p)[vpid] as { row: Record<string, unknown> }).row, fields);
 			return new TextEncoder().encode(shaping.shape === "cards" ? write(json, shaping.baseUrl) : json);
@@ -1406,6 +1488,31 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 			expect(csv.headers.get("x-row-count")).toBe(String(json.data.length));
 		});
 	}
+
+	test("every page checks the tags it was sent with, an empty one above all", async () => {
+		// A tag asked in another build's spelling matches nothing: the 404 is the reply that must say so.
+		for (const [envelope, empty, status] of [
+			[{}, false, 200],
+			[{ csv: true }, false, 200],
+			[{ pageOffset: 90 }, false, 422],
+			[{ csv: true, pageOffset: 90 }, false, 422],
+			[{}, true, 404],
+			[{ csv: true }, true, 404],
+		] as const) {
+			// Only when sent some: a router that predates the header would pass it on to the client.
+			expect((await region({ empty }).page(envelope)).headers.get(TAG_CHECK_HEADER)).toBeNull();
+			const tagSpellings = { build: "7", oracle: [{ slug: "x", to: ["x"] }], art: [] };
+			const res = await region({ empty }).page(envelope, { tagSpellings });
+			expect({ envelope, empty, status: res.status, check: decodeTagCheck(res.headers.get(TAG_CHECK_HEADER)) }).toEqual(
+				{
+					envelope,
+					empty,
+					status,
+					check: { build: "7", oracle: [], art: [] },
+				},
+			);
+		}
+	});
 
 	test("a pinned page is still the object's own whole card objects, asking no partition", async () => {
 		const cards = CSV_TEST_ROWS.map((row) => write(projectRow(row, CARD_OBJECT_FIELDS), BASE));
