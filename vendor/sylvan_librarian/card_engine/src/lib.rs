@@ -1970,7 +1970,20 @@ fn strip_delimited(text: &str, open: u8, close: char) -> std::borrow::Cow<'_, st
 /// Stored, not computed per query: every text predicate, the bound substring sets and the
 /// trigram postings read this one string, so they all agree and none of them pays. Thirteen
 /// cards, roughly 2.5 KB across the whole store.
+///
+/// EACH FACE OF A JOINED TEXT ON ITS OWN. A reminder takes the whitespace before it, so stripping
+/// the join took the line break out of the separator wherever the back face OPENS with a reminder:
+/// 46 transform cards ("(Transforms from Search for Azcanta.)\n{T}: Add {U}.") lost the empty line
+/// a leading reminder leaves, and a face that is nothing but a reminder would lose its separator,
+/// and be read as part of the front. On api.scryfall.com 2026-12-24 `!"Search for Azcanta" o:/^$/`
+/// is all 5 printings, and rex/21 to 25 (Plains // Plains and the rest, a reminder on each face)
+/// answer `o:/^$/` and not `o:/^..$/`.
 pub(crate) fn searchable_oracle_text(oracle_text: &str) -> String {
+    let faces: Vec<String> = oracle_text.split(filter::FACE_TEXT_SEPARATOR).map(searchable_face_text).collect();
+    faces.join(filter::FACE_TEXT_SEPARATOR)
+}
+
+fn searchable_face_text(oracle_text: &str) -> String {
     let printed = strip_reminder_text(oracle_text).to_lowercase();
     if !(printed.contains('[') && printed.contains("cleave {")) {
         return printed;
@@ -2001,9 +2014,22 @@ pub(crate) fn searchable_oracle_text(oracle_text: &str) -> String {
 /// There // They're // Their — and the first is not an extra, so it answered seven of mtg-seeker's
 /// 2026-10-04 reports here and none on Scryfall.
 ///
+/// A BLANK FACE IS A FACE. The builder's join drops one, separator and all, and Scryfall searches
+/// it as the empty text it is: `fo:/^$/ layout:transform date<2026-08-01` is 7 printings on
+/// api.scryfall.com 2026-12-24, exactly the four transform cards whose back is a vanilla creature
+/// (Ecstatic Awakener // Awoken Demon). So where one of two faces is blank its place is put back.
+/// `faces` is each face's own text, "" where it has none.
+///
 /// The text the card object PRINTS is untouched: each face keeps its `oracle_text`.
-pub(crate) fn searched_oracle_text(oracle_text: &str, face_count: usize) -> &str {
-    if face_count > 2 { "" } else { oracle_text }
+pub(crate) fn searched_oracle_text<'a>(oracle_text: &'a str, faces: &[String]) -> std::borrow::Cow<'a, str> {
+    match faces {
+        [_, _, _, ..] => "".into(),
+        // Only a text that IS the join of its faces: one of them, the other being blank.
+        [front, back] if front.is_empty() != back.is_empty() && (front == oracle_text || back == oracle_text) => {
+            format!("{front}{}{back}", filter::FACE_TEXT_SEPARATOR).into()
+        }
+        _ => oracle_text.into(),
+    }
 }
 
 /// Build-time hash-consing interner; `strings` becomes CardData.strings.
@@ -2684,15 +2710,18 @@ fn card_from_pydict(d: &Bound<PyDict>, it: &mut Interner, vocab: &mut VocabInter
     // Already lowercased + accent-folded in Python (fold_accents(), #649); read as-is.
     let card_name_folded = opt_str(d, "card_name_folded").unwrap_or_default();
     let oracle_text = opt_str(d, "oracle_text").unwrap_or_default();
-    // A card with more than two faces is searched as if it had no text — see `searched_oracle_text`.
-    let face_count = d
+    // Its faces decide how much of the text is searched — see `searched_oracle_text`.
+    let face_texts: Vec<String> = d
         .get_item("card_faces")
         .ok()
         .flatten()
-        .and_then(|v| v.cast::<PyList>().ok().map(|l| l.len()))
-        .unwrap_or(0);
-    let searched = searched_oracle_text(&oracle_text, face_count);
-    let oracle_text_lower_id = it.intern(searchable_oracle_text(searched));
+        .and_then(|v| {
+            let text = |f: Bound<PyAny>| f.cast::<PyDict>().ok().and_then(|f| opt_str(f, "oracle_text")).unwrap_or_default();
+            v.cast::<PyList>().ok().map(|l| l.iter().map(text).collect())
+        })
+        .unwrap_or_default();
+    let searched = searched_oracle_text(&oracle_text, &face_texts);
+    let oracle_text_lower_id = it.intern(searchable_oracle_text(&searched));
     let oracle_full_lower_id = it.intern(searched.to_lowercase());
     let flavor_text = opt_str(d, "flavor_text").unwrap_or_default();
     let flavor_text_lower_id = it.intern(flavor_text.to_lowercase());
@@ -7174,9 +7203,12 @@ pub(crate) struct DivergentReading {
     pub(crate) collated: String,
     pub(crate) lower: String,
     /// Each face's rules text as `o:` reads it (`searchable_oracle_text`) and as `fo:` does
-    /// (plain lowercase); empty for a card of more than two faces, which is searched as empty.
+    /// (plain lowercase), a blank face's as "". More than two faces are one empty text, as the
+    /// card's own column is — see `searched_oracle_text`.
     pub(crate) oracle: Vec<String>,
     pub(crate) full_oracle: Vec<String>,
+    /// What a `~` stands for in each of those texts: the names of the face it is on.
+    pub(crate) self_names: Vec<Vec<String>>,
 }
 
 impl DivergentReadings {
@@ -7189,17 +7221,19 @@ impl DivergentReadings {
                 let Some(own) = data.cards[u32::from(*cid) as usize].divergent.first() else { return DivergentReading::default() };
                 let folded = str_at(&data.strings, u32::from(own.card_name_folded_id)).unwrap_or_default();
                 let lower = str_at(&data.strings, u32::from(own.card_name_id)).unwrap_or_default().to_lowercase();
-                let texts = |f: &dyn Fn(&str) -> String| -> Vec<String> {
-                    if own.faces.len() > 2 {
-                        return Vec::new();
-                    }
-                    own.faces.iter().filter_map(|face| str_at(&data.strings, u32::from(face.oracle_text_id)).map(f)).collect()
+                // (name, rules text) of each face as it is searched.
+                let text = |id: u32| str_at(&data.strings, id).unwrap_or_default();
+                let faces: Vec<(&str, &str)> = if own.faces.len() > 2 {
+                    vec![("", "")]
+                } else {
+                    own.faces.iter().map(|face| (text(u32::from(face.card_name_id)), text(u32::from(face.oracle_text_id)))).collect()
                 };
                 DivergentReading {
                     collated: collate_name(folded),
                     lower,
-                    oracle: texts(&|raw| searchable_oracle_text(raw)),
-                    full_oracle: texts(&|raw| raw.to_lowercase()),
+                    oracle: faces.iter().map(|(_, raw)| searchable_oracle_text(raw)).collect(),
+                    full_oracle: faces.iter().map(|(_, raw)| raw.to_lowercase()).collect(),
+                    self_names: faces.iter().map(|(name, _)| filter::self_names_of(&name.to_lowercase())).collect(),
                 }
             })
             .collect();
@@ -13417,8 +13451,8 @@ impl ArtlessIndex {
 }
 
 /// The annex's art-less printings as virtual pids — a scan of the annex, so the store keeps the
-/// answer (`BufferStore::foreign_artless`). Only the widened driver, which verifies every row of
-/// both spaces anyway, ever asks.
+/// answer (`BufferStore::foreign_artless`). Only the widened driver asks, for `unique=art`; a pinned
+/// language walks its own rows alone, and pays for this scan once per load of the store.
 pub(crate) fn foreign_artless(data: &Archived<CardData>) -> Vec<u32> {
     let n = data.printings.len() as u32;
     data.foreign.iter().enumerate().filter(|(_, p)| printing_is_artless(p)).map(|(i, _)| n + i as u32).collect()
@@ -13572,9 +13606,17 @@ fn apart_matches(
         None => (0..index.rows.len() as u32).collect(),
     };
 
+    // A language the filter pins is asked before the rest and outside their rotation, so a row in
+    // another one never reaches a regex, as it never does in `run_query_widened`. One integer
+    // compare; without it, `ft:/…/ lang:ko` spends its backtrack budget on Japanese rows here.
+    let lang = full.required_lang();
+
     let mut consider = |at: Option<usize>, vpid: u32, cid: u32, conjuncts: &mut Vec<&FilterExpr>| {
         let p = printing_at(data, vpid);
         let card = &data.cards[cid as usize];
+        if lang.is_some_and(|l| !l.matches(card, p, &data.strings)) {
+            return;
+        }
         let rejected = conjuncts
             .iter()
             .position(|c| !FilterExpr::residual_matches(card, p, &data.strings, std::slice::from_ref(c), false));
@@ -20297,11 +20339,16 @@ fn widened_rows(data: &Archived<CardData>, cid: usize) -> impl Iterator<Item = (
 /// the gathered plan uses. `set_rank`/`artist_rank` are assigned over the canonical+annex union
 /// at build time, so every sort key is comparable across the two spaces.
 ///
-/// Candidate cards: a language pinned as a top-level conjunct (`lang:ja …`) narrows to the cards
-/// owning a printing in that language — both lang indexes projected to card space, ~62k rows'
-/// cards for `lang:ja` at corpus scale instead of the corpus. Anything else (bare
-/// `include_multilingual`, `lang:` under Or/Not, `lang:any`) verifies every card, which is the
-/// full-scan cost class the routed path's GatheredScan already accepts as its floor.
+/// Candidate ROWS: a language pinned as a top-level conjunct (`lang:ja …`) visits that language's
+/// printings and nothing else — its two posting lists, merged card by card. Until 2026-12-23 the
+/// postings chose only the CARDS and every language of each was then verified, so `o:draw lang:ko`
+/// ran its text scan over 291,003 rows to reach the 15,382 Korean ones (2026-09-24 corpus). The
+/// full filter still decides every row; what a row in another language would have been asked, it
+/// can only have answered no. Which also means a regex never spends its backtrack budget on one:
+/// `ft:/…/ lang:ko` could be refused over a Japanese text where `lang:ko ft:/…/` answered.
+/// Anything else (bare `include_multilingual`, `lang:` under Or/Not, `lang:any`) verifies every
+/// row of every card, which is the full-scan cost class the routed path's GatheredScan already
+/// accepts as its floor.
 ///
 /// Mode semantics (verified against the live Scryfall API):
 /// - `unique=cards`: one row per card — the best MATCHING row by the request's prefer across
@@ -20316,33 +20363,77 @@ fn run_query_widened<'a>(
     params: &QueryParams,
     filter: &FilterExpr,
 ) -> (usize, Vec<(&'a AOracleCard, &'a APrinting)>) {
-    let candidates: Vec<u32> = match filter.required_lang_value() {
-        Some(value) => {
-            let mut cards: Vec<u32> = Vec::new();
-            if let Some(pids) = data.indexes.langs.ids_of(value) {
-                cards.extend(pids.iter().map(|&p| u32::from(data.indexes.printing_to_card[p as usize])));
+    let mut walk = WidenedWalk {
+        data,
+        params,
+        filter,
+        sel: GatherSelect::new(params.page_offset, params.limit),
+        group_best: vec![None; ARTWORK_GROUP_WORDS * 64],
+        touched: Vec::new(),
+    };
+    match filter.required_lang_value() {
+        // Both posting lists ascend and both spaces are grouped by card in card order, so the two
+        // merge by card with nothing collected and nothing sorted: a card's canonical rows, then
+        // its annex rows, each in store order — `widened_rows`' order with the other languages
+        // left out.
+        Some(lang) => {
+            let n = data.printings.len() as u32;
+            let mut canonical = data.indexes.langs.iter_ids(lang).peekable();
+            let mut foreign = data.indexes.foreign_langs.iter_ids(lang).peekable();
+            loop {
+                let of_canonical = canonical.peek().map(|&p| u32::from(data.indexes.printing_to_card[p as usize]));
+                let of_foreign = foreign.peek().map(|&f| u32::from(data.indexes.foreign_to_card[f as usize]));
+                let Some(cid) = of_canonical.into_iter().chain(of_foreign).min() else { break };
+                let canonical_end = u32::from(data.offsets[cid as usize + 1]);
+                let foreign_end = u32::from(data.foreign_offsets[cid as usize + 1]);
+                walk.card(
+                    cid,
+                    std::iter::from_fn(|| {
+                        if let Some(p) = canonical.next_if(|&p| p < canonical_end) {
+                            return Some((p, &data.printings[p as usize]));
+                        }
+                        foreign.next_if(|&f| f < foreign_end).map(|f| (n + f, &data.foreign[f as usize]))
+                    }),
+                );
             }
-            if let Some(fids) = data.indexes.foreign_langs.ids_of(value) {
-                cards.extend(fids.iter().map(|&f| u32::from(data.indexes.foreign_to_card[f as usize])));
-            }
-            cards.sort_unstable();
-            cards.dedup();
-            cards
         }
-        None => (0..data.cards.len() as u32).collect(),
-    };
+        None => {
+            for cid in 0..data.cards.len() as u32 {
+                walk.card(cid, widened_rows(data, cid as usize));
+            }
+        }
+    }
+    let (total, page) = walk.sel.finish(params.page_offset, params.limit);
+    (
+        total,
+        page.into_iter().map(|(cid, vpid)| (&data.cards[cid as usize], printing_at(data, vpid))).collect(),
+    )
+}
 
-    let residual: [&FilterExpr; 1] = [filter];
-    let matches = |card: &AOracleCard, p: &APrinting| {
-        FilterExpr::residual_matches(card, p, &data.strings, &residual, false)
-    };
-    let mut sel = GatherSelect::new(params.page_offset, params.limit);
+/// `run_query_widened`'s selection, one card at a time.
+struct WidenedWalk<'a, 'q> {
+    data: &'a Archived<CardData>,
+    params: &'q QueryParams,
+    filter: &'q FilterExpr,
+    sel: GatherSelect,
     // Artwork scratch, reused across cards: group ids are bounded by the same
     // ARTWORK_GROUP_WORDS invariant the canonical walk relies on — asserted over the
     // canonical+annex UNION at build time (assign_foreign_artwork_groups).
-    let mut group_best: Vec<Option<(u32, f64)>> = vec![None; ARTWORK_GROUP_WORDS * 64];
-    let mut touched: Vec<usize> = Vec::new();
-    for &cid in &candidates {
+    group_best: Vec<Option<(u32, f64)>>,
+    touched: Vec<usize>,
+}
+
+impl<'a> WidenedWalk<'a, '_> {
+    /// Verify `rows` — card `cid`'s, as `widened_rows` orders them, less any the caller knows
+    /// cannot match — and select what the mode keeps of them. Reads `rows` to its end, which the
+    /// pinned caller's cursors rely on. Generic so the unpinned walk compiles to the plain loop
+    /// over both ranges it always was.
+    fn card(&mut self, cid: u32, rows: impl Iterator<Item = (u32, &'a APrinting)>) {
+        let WidenedWalk { data, params, filter, sel, group_best, touched } = self;
+        let data: &'a Archived<CardData> = data;
+        let matches = |card: &AOracleCard, p: &APrinting| {
+            FilterExpr::residual_matches(card, p, &data.strings, &[*filter], false)
+        };
         let card = &data.cards[cid as usize];
         let before = sel.buf().len();
         match params.mode {
@@ -20351,7 +20442,7 @@ fn run_query_widened<'a>(
                 // exactly what the stored order encodes: the best canonical row, then the best
                 // annex row only when no canonical row matched (or genuinely outscores).
                 let mut best: Option<(u32, f64)> = None;
-                for (vpid, p) in widened_rows(data, cid as usize) {
+                for (vpid, p) in rows {
                     if !matches(card, p) {
                         continue;
                     }
@@ -20377,7 +20468,7 @@ fn run_query_widened<'a>(
                 }
             }
             Mode::Printing => {
-                for (vpid, p) in widened_rows(data, cid as usize) {
+                for (vpid, p) in rows {
                     if matches(card, p) {
                         sel.buf().push((sort_key_bits(card, p, params.sort_col, params.descending), cid, vpid));
                     }
@@ -20385,7 +20476,7 @@ fn run_query_widened<'a>(
             }
             Mode::Artwork => {
                 touched.clear();
-                for (vpid, p) in widened_rows(data, cid as usize) {
+                for (vpid, p) in rows {
                     if !matches(card, p) {
                         continue;
                     }
@@ -20400,7 +20491,7 @@ fn run_query_widened<'a>(
                         Some(_) => {}
                     }
                 }
-                for &gid in &touched {
+                for &gid in touched.iter() {
                     if let Some((vpid, _)) = group_best[gid].take() {
                         let p = printing_at(data, vpid);
                         sel.buf().push((sort_key_bits(card, p, params.sort_col, params.descending), cid, vpid));
@@ -20410,11 +20501,6 @@ fn run_query_widened<'a>(
         }
         sel.absorb(before);
     }
-    let (total, page) = sel.finish(params.page_offset, params.limit);
-    (
-        total,
-        page.into_iter().map(|(cid, vpid)| (&data.cards[cid as usize], printing_at(data, vpid))).collect(),
-    )
 }
 
 fn run_query_routed<'a>(
@@ -22684,7 +22770,15 @@ const ARCHIVE_MAGIC: [u8; 8] = *b"ATCARDS\0";
 //                cards (`shared_representatives`); this code reading a 2026101003 store would
 //                read an index that is not there. Paired with STORE_CONTENT_GENERATION 96 and
 //                the key packet's shared-artwork flag (no SORT_KEY_VERSION: no key changes).
-const ARCHIVE_FORMAT_VERSION: u32 = 2026101004;
+//   2026122401 — EVERY FACE'S RULES TEXT IS ITS OWN (LOCAL PATCH). `oracle_text_lower` strips each
+//                face's reminder text apart, and both it and `oracle_full_lower` keep the place of
+//                a blank face of two (`searched_oracle_text`). No layout moves, so the header
+//                cannot see it: an older reader counts a text's segments against the faces that
+//                HAVE a text (`face_self_names`), so on a card with a blank face it would let `~`
+//                in one face stand for the other's name — `o:/~ is 4/` answered Start Your
+//                Engines! // Max Speed. The new number publishes this store beside the one the
+//                running Worker reads. Paired with STORE_CONTENT_GENERATION 99.
+const ARCHIVE_FORMAT_VERSION: u32 = 2026122401;
 const ARCHIVE_HEADER_LEN: usize = 16;
 
 fn archive_header() -> [u8; ARCHIVE_HEADER_LEN] {
@@ -22950,6 +23044,62 @@ fn map_build_filter_err_engine(err: String) -> EngineError {
     }
 }
 
+/// What the printings of one language carry of the texts a regex is run over WHILE BINDING (LOCAL
+/// PATCH, Cloudflare port): the artists, the cards (whose type lines are resolved once a line), and
+/// the cards of which it holds a reversible printing (whose own text `bind_divergent_text` reads).
+///
+/// THE BINDERS SCAN A STORE'S WHOLE VOCABULARY, and under a pinned language most of it is on no
+/// printing the query can answer with. For a linear regex that is only wasted time. A backtracking
+/// one can exhaust its budget there and refuse the query: `lang:de artist:/…/` over the artist of
+/// an English printing, `t:/…/` and `o:/…/` over a card with no German one. So a leaf bound with a
+/// reach answers for the pinned language's rows ONLY, which are the only rows the widened driver
+/// and `apart_matches` ever ask it about. Built for a pinned language beside a backtracking regex
+/// and nothing else: every other query binds exactly as it did.
+pub(crate) struct LangReach {
+    cards: Vec<u64>,
+    artists: Vec<u64>,
+    own_text: Vec<u64>,
+}
+
+impl LangReach {
+    fn build(data: &Archived<CardData>, lang: &str) -> Self {
+        let n = data.printings.len() as u32;
+        let words = |len: usize| vec![0u64; len.div_ceil(64)];
+        let set = |bits: &mut Vec<u64>, i: usize| bits[i / 64] |= 1 << (i % 64);
+        let mut reach =
+            LangReach { cards: words(data.cards.len()), artists: words(data.artist_vocab.len()), own_text: words(data.cards.len()) };
+        for vpid in data.indexes.langs.iter_ids(lang).chain(data.indexes.foreign_langs.iter_ids(lang).map(|f| n + f)) {
+            let (cid, p) = (card_of_vpid(data, vpid) as usize, printing_at(data, vpid));
+            set(&mut reach.cards, cid);
+            let artist = u16::from(p.card_artist_vid);
+            if artist != ARTIST_NONE {
+                set(&mut reach.artists, artist as usize);
+            }
+            if divergent_of(&data.cards[cid], p).is_some() {
+                set(&mut reach.own_text, cid);
+            }
+        }
+        reach
+    }
+
+    fn holds(bits: &[u64], i: usize) -> bool {
+        bits[i / 64] >> (i % 64) & 1 != 0
+    }
+
+    pub(crate) fn has_card(&self, cid: u32) -> bool {
+        Self::holds(&self.cards, cid as usize)
+    }
+
+    pub(crate) fn has_artist(&self, vid: usize) -> bool {
+        Self::holds(&self.artists, vid)
+    }
+
+    /// Whether the language has a printing that prints the card's OTHER name and faces.
+    pub(crate) fn has_own_text(&self, cid: u32) -> bool {
+        Self::holds(&self.own_text, cid as usize)
+    }
+}
+
 fn bind_and_split_filter_value(
     json_val: &Value,
     unique: &str,
@@ -23003,20 +23153,25 @@ fn bind_and_split_filter_value(
             filter_expr.graft_canonical_printed_exact(&|needle| printed.iter().any(|f| filter::exact_name_matches(f, needle)));
         }
     }
-    filter_expr.bind_with(&data.coll_vocab, &data.coll_vocab_sorted, &data.artist_vocab, &data.artist_vocab_collated, &data.artist_entities, &data.mana_vocab, flavor_index, &data.strings);
+    // A pinned language's regexes are asked of what its own printings carry, here as in the walk.
+    let reach = match filter_expr.required_lang_value() {
+        Some(lang) if filter_expr.has_backtracking_regex() => Some(LangReach::build(data, lang)),
+        _ => None,
+    };
+    filter_expr.bind_with(&data.coll_vocab, &data.coll_vocab_sorted, &data.artist_vocab, &data.artist_vocab_collated, &data.artist_entities, &data.mana_vocab, flavor_index, &data.strings, reach.as_ref());
     // The second half of binding, split out because `bind` predates the type-line index and is
     // called from a dozen benches and tests that never build one. THE TWO BELONG TOGETHER: every
     // production filter reaches the engine through here.
-    filter_expr.bind_type_lines(&data.indexes.type_lines, &data.strings);
+    filter_expr.bind_type_lines(&data.indexes.type_lines, &data.strings, reach.as_ref());
     // The face-level flavor keys are derived from the archive on first use (`FaceFlavorCache`),
     // and only a `name:` or `!` predicate ever asks for them.
     filter_expr.bind_flavor_names(&data.indexes.flavor_names, &data.indexes.flavor_names_collated, &|| {
         face_flavors.get(data)
     });
-    // A reversible printing's own name and rules text, grafted on only where the needle reads
-    // differently there than on its card — see `bind_divergent_text`. After the flavor arms, so a
-    // flavor-name `Or` around a name leaf stays whole.
-    filter_expr.bind_divergent_text(&data.cards, &data.indexes.name_divergent, &data.strings, &|| face_flavors.divergent(data));
+    // A reversible printing's own name and rules text, grafted on where the needle reads differently
+    // there than on its card, and for a regex under a `LangReach` on every card it reaches — see
+    // `bind_divergent_text`. After the flavor arms, so a flavor-name `Or` around a name leaf stays whole.
+    filter_expr.bind_divergent_text(&data.cards, &data.indexes.name_divergent, &data.strings, &|| face_flavors.divergent(data), reach.as_ref());
     if let Some(msg) = take_regex_match_failed() {
         return Err(EngineError::unsupported_regex(msg.strip_prefix(REGEX_MATCH_ERR_PREFIX).unwrap_or(&msg)));
     }

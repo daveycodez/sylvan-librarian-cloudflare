@@ -348,7 +348,7 @@ import {
 } from "./import-watchdog";
 
 interface RunRecord {
-	/** `superseded`: the watchdog designated a newer coordinator while this run was in flight (import-watchdog.ts). */
+	/** `superseded`: another run, a deploy or other code took over while this one was in flight (Superseder). */
 	state: "idle" | "starting" | "running" | "done" | "failed" | "superseded";
 	reason?: string;
 	startedAt?: string;
@@ -488,13 +488,14 @@ class FatalImportError extends Error {}
 
 /**
  * Who replaced this run (backlog x3): the watchdog's newer coordinator (the pointer's epoch), a
- * deploy that fenced every run started before it (DEPLOY_FENCE_KEY), or an upload-lease holder that
- * outranks it. Any of them means this run publishes nothing more and retires.
+ * deploy that fenced every run started before it (DEPLOY_FENCE_KEY), an upload-lease holder that
+ * outranks it, or code that builds a different store than the code it started under (RUN_CODE).
+ * Any of them means this run publishes nothing more and retires.
  */
 interface Superseder {
 	name: string;
 	epoch: number;
-	by: "watchdog" | "deploy" | "lease";
+	by: "watchdog" | "deploy" | "lease" | "code";
 }
 
 /** Thrown by a write-time fence check; the alarm body turns it into a retire, never a failed run. */
@@ -503,6 +504,13 @@ class SupersededError extends Error {
 		super(`superseded by ${superseder.name} (${superseder.by}, epoch ${superseder.epoch})`);
 	}
 }
+
+/**
+ * Which store this code builds — archive format, content generation — as a run records it when it
+ * starts (`run_code`). A run that meets another value was started by other code, and retires
+ * (supersededBy); one with no value was started before 2026-12-24, by code of an older generation.
+ */
+const RUN_CODE = `${ARCHIVE_FORMAT_VERSION}/${STORE_CONTENT_GENERATION}`;
 
 /** How long a run waits before asking again when a deploy holds the upload lease. */
 const DEPLOY_LEASE_WAIT_MS = 5 * 60_000;
@@ -1109,13 +1117,18 @@ export class ImportCoordinator extends DurableObject<Env> {
 	/**
 	 * Who replaced this run, or null while it is still the one allowed to publish.
 	 *
-	 * Three fences, read fresh every time:
+	 * Four fences, read fresh every time:
 	 *   - the watchdog's pointer: a NEWER epoch than this coordinator's means it was failed over.
 	 *     Compared by EPOCH, never by name: KV is eventually consistent, so a freshly designated
 	 *     coordinator's first reads may still see the pointer that named its predecessor — an older
 	 *     epoch, which must not make it retire itself.
 	 *   - the deploy fence (DEPLOY_FENCE_KEY): a deploy that began AFTER this run started owns the
 	 *     upload now, and deletes this run's family before its own first key (x3: the deploy wins).
+	 *   - the code itself: this run was started by code of another archive format or content
+	 *     generation (RUN_CODE). Not every deploy that changes them fences — a retry of a deploy
+	 *     that published its store and then failed finds that store current and skips the import, and
+	 *     a code-only rollback imports nothing — and a run carried across one would name its family
+	 *     and manifest by the format it recorded over archives the new wasm wrote in its own.
 	 *   - with `lease`, the upload lease: a holder this run would have to yield to has taken it.
 	 *     Only once this run holds the lease (from its family's first key on), so a run still short
 	 *     of that point is not retired by a deploy it will simply wait for.
@@ -1139,6 +1152,10 @@ export class ImportCoordinator extends DurableObject<Env> {
 			if (fence && fence.at > started) return { name: "the deploy", epoch: fence.at, by: "deploy" };
 		} catch (err) {
 			console.warn(`Import fence: could not read ${DEPLOY_FENCE_KEY} (${err}); carrying on`);
+		}
+		const startedBy = this.metaGet("run_code");
+		if (startedBy !== RUN_CODE) {
+			return { name: `code ${RUN_CODE} over a run of code ${startedBy || "(not recorded)"}`, epoch: mine, by: "code" };
 		}
 		if (opts.lease) {
 			const me = this.myLease();
@@ -1182,13 +1199,21 @@ export class ImportCoordinator extends DurableObject<Env> {
 					? `the watchdog designated ${superseder.name} (epoch ${superseder.epoch})`
 					: superseder.by === "deploy"
 						? `a deploy fenced every run started before ${new Date(superseder.epoch).toISOString()}`
-						: `${superseder.name} (epoch ${superseder.epoch}) holds the upload lease`
+						: superseder.by === "code"
+							? `${superseder.name} (archive format/content generation)`
+							: `${superseder.name} (epoch ${superseder.epoch}) holds the upload lease`
 			} after this coordinator (${this.metaGet("coordinator_name") ?? LEGACY_COORDINATOR_NAME}, epoch ` +
-				`${this.metaGet("coordinator_epoch") ?? 0}); retiring its staging and publishing nothing`,
+				`${this.metaGet("coordinator_epoch") ?? 0}); retiring its staging and publishing nothing more`,
 		);
 		this.ctx.storage.transactionSync(() => {
 			this.metaSet("superseded_by", superseder.name);
 			this.metaSet("superseded_kind", superseder.by);
+			if (superseder.by === "code") {
+				// Nobody else is publishing what this run was started for, so its dumps are not "tried":
+				// the next tick may start them again under this code (triedDumps).
+				this.metaSet("bulk_attempted_ms", "");
+				this.metaSet("source_updated_at", "");
+			}
 			this.beginPurge("retire");
 		});
 	}
@@ -1289,6 +1314,8 @@ export class ImportCoordinator extends DurableObject<Env> {
 			this.metaSet("coordinator_epoch", String(self.epoch));
 			// When this run began, for the deploy fence: a deploy that began later retires it.
 			this.metaSet("run_started_ms", String(Date.now()));
+			// Which store this run's code builds: other code meeting it retires it (supersededBy).
+			this.metaSet("run_code", RUN_CODE);
 			// Which dumps this run was started for — triedDumps' memory once it has ended.
 			if (bulkMs !== null) this.metaSet("bulk_attempted_ms", String(bulkMs));
 			this.beginPurge("reset");
@@ -1637,13 +1664,19 @@ export class ImportCoordinator extends DurableObject<Env> {
 	 * behind. Best-effort on the KV side — a failed run's marker also expires on
 	 * its own (PUBLISHING_TTL_SECONDS), so a KV hiccup here costs a week of one
 	 * generation's storage, not the run record.
+	 *
+	 * THE RECORD FIRST, THEN THE IDLE PHASE — here and wherever else a run ends (stepPurge, the
+	 * retire in stepPurgeStaging). They are two writes with an await between them, and the object can
+	 * be reset at any await. An ended record over a live phase is a finished run: every alarm, kick
+	 * and release reads the record. An idle phase under a `running` record is a run nothing can end:
+	 * its alarms return at once, and a start answers `alreadyRunning`.
 	 */
 	private async failRun(run: RunRecord, detail: string): Promise<void> {
 		run.state = "failed";
 		run.finishedAt = new Date().toISOString();
 		run.detail = detail;
-		this.metaSet("phase", "idle");
 		await this.storePut("run", run);
+		this.metaSet("phase", "idle");
 		await this.disarmAlarm();
 		await this.releasePublishing();
 		this.logRunSummary("failed");
@@ -5630,11 +5663,6 @@ export class ImportCoordinator extends DurableObject<Env> {
 			);
 		}
 
-		this.ctx.storage.transactionSync(() => {
-			this.metaSet("purges_done", String(pass));
-			this.metaSet("phase", "idle");
-			this.metaSet("finished_at", String(Date.now()));
-		});
 		// The RUN RECORD has to be retired too, not just the phase. It used to be
 		// left saying "running" forever: the phase went idle, so the alarm chain
 		// stopped, but `startImport` kept reading state === "running" and taking
@@ -5645,12 +5673,19 @@ export class ImportCoordinator extends DurableObject<Env> {
 		// The daily cron never noticed, because 24h is well past that window. What
 		// it broke is any attempt to RUN the import twice in an hour and a half,
 		// which is exactly what testing this pipeline requires.
+		//
+		// And it goes BEFORE the idle phase (see failRun).
 		await this.storePut("run", {
 			...(await this.getRun()),
 			state: "done",
 			finishedAt: new Date().toISOString(),
 			detail: this.metaGet("run_summary") ?? undefined,
 		} satisfies RunRecord);
+		this.ctx.storage.transactionSync(() => {
+			this.metaSet("purges_done", String(pass));
+			this.metaSet("phase", "idle");
+			this.metaSet("finished_at", String(Date.now()));
+		});
 		this.logRunSummary("done");
 	}
 
@@ -5788,6 +5823,18 @@ export class ImportCoordinator extends DurableObject<Env> {
 		const slices = Number(this.metaGet("purge_slices") ?? 0);
 		const ms = Date.now() - Number(this.metaGet("purge_started_ms") ?? t0);
 		let next = "";
+		if (scope === "retire") {
+			// Terminal, like failRun — but NOT failRun: the upload lease it gives back is not this run's to
+			// touch. Whoever replaced it may hold the lease, or take it between the read and the delete;
+			// one this run left (it met other code) falls to its next run or a deploy (decideUploadLease),
+			// or expires. The record goes before the idle phase (see failRun).
+			await this.storePut("run", {
+				...(await this.getRun()),
+				state: "superseded",
+				finishedAt: new Date().toISOString(),
+				detail: `superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}`,
+			} satisfies RunRecord);
+		}
 		this.ctx.storage.transactionSync(() => {
 			if (scope === "reset") {
 				this.metaSet("phase", "listing");
@@ -5806,7 +5853,7 @@ export class ImportCoordinator extends DurableObject<Env> {
 				next = `re-aggregating partition ${pp?.partition}`;
 			} else if (scope === "retire") {
 				this.metaSet("phase", "idle");
-				next = `retired: superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}, published nothing`;
+				next = `retired: superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}, publishing nothing more`;
 			} else if (pp) {
 				const isLast = pp.partition === pp.partitions.length - 1;
 				if (isLast) {
@@ -5824,15 +5871,7 @@ export class ImportCoordinator extends DurableObject<Env> {
 		});
 		console.log(`Staging purged (${scope}) in ${slices} slice(s), ${ms}ms; ${next}`);
 		if (scope === "retire") {
-			// Terminal, like failRun — but NOT failRun: the publishing marker it releases now belongs
-			// to the run that replaced this one.
-			const run = await this.getRun();
-			await this.storePut("run", {
-				...run,
-				state: "superseded",
-				finishedAt: new Date().toISOString(),
-				detail: `superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}`,
-			} satisfies RunRecord);
+			const kind = this.metaGet("superseded_kind");
 			await this.disarmAlarm();
 			this.logRunSummary("superseded");
 			// Deleting the rows did not give their space back: 09-24's three retired runs purged ~1 GB
@@ -5844,7 +5883,8 @@ export class ImportCoordinator extends DurableObject<Env> {
 			// NOT when a deploy fenced it (x3): the watchdog's pointer still names this coordinator, so
 			// it runs tomorrow's nightly in the same space, and its `superseded` record is what tells the
 			// watchdog this run ended rather than never started (LOST_START_WINDOW_MS would restart it).
-			if (this.metaGet("superseded_kind") !== "deploy") this.releaseAfterAlarm = true;
+			// The same when it met other code: the pointer names it, and the next run is its own.
+			if (kind !== "deploy" && kind !== "code") this.releaseAfterAlarm = true;
 		}
 	}
 

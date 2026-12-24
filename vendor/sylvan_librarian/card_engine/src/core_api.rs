@@ -655,10 +655,14 @@ pub(crate) fn card_from_json(
     // Already lowercased + accent-folded upstream (fold_accents(), #649); read as-is.
     let card_name_folded = jv_opt_str(d, "card_name_folded").unwrap_or_default();
     let oracle_text = jv_opt_str(d, "oracle_text").unwrap_or_default();
-    // A card with more than two faces is searched as if it had no text — see `searched_oracle_text`.
-    let face_count = d.get("card_faces").and_then(Value::as_array).map_or(0, Vec::len);
-    let searched = searched_oracle_text(&oracle_text, face_count);
-    let oracle_text_lower_id = it.intern(searchable_oracle_text(searched));
+    // Its faces decide how much of the text is searched — see `searched_oracle_text`.
+    let face_texts: Vec<String> = d
+        .get("card_faces")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().map(|f| jv_opt_str(f, "oracle_text").unwrap_or_default()).collect())
+        .unwrap_or_default();
+    let searched = searched_oracle_text(&oracle_text, &face_texts);
+    let oracle_text_lower_id = it.intern(searchable_oracle_text(&searched));
     let oracle_full_lower_id = it.intern(searched.to_lowercase());
     let flavor_text = jv_opt_str(d, "flavor_text").unwrap_or_default();
     let flavor_text_lower_id = it.intern(flavor_text.to_lowercase());
@@ -5524,6 +5528,502 @@ mod tests {
         assert_eq!(printed_rows(&store, &de(o("3 schadenspunkte zu")), false).0, 1);
         assert_eq!(printed_rows(&store, &de(not_of(o("schadenspunkte"))), false).0, 0);
         assert_eq!(printed_rows(&store, &o("schadenspunkte"), true).0, 1, "include_multilingual");
+    }
+
+    // ─── A pinned language visits its own printings (LOCAL PATCH, Cloudflare port) ───────────
+
+    fn or_of(operands: Vec<Value>) -> Value {
+        json!({ "node_type": "OrNode", "kwargs": { "operands": operands } })
+    }
+
+    /// 180 cards in up to five languages, and how many rows each language has. What the pinned walk
+    /// has to get right is in it: languages of both posting shapes (`ko` is under 1/32 of either
+    /// space, a list; `en` and `ja` are bitmaps), cards whose CANONICAL row is not English and whose
+    /// annex holds more of the same language at the same prefer score, tied sort keys throughout,
+    /// four artists and none in both spaces, artworks shared inside a card and across two, and
+    /// printings with no artwork at all.
+    fn many_language_store() -> (BufferStore, HashMap<&'static str, usize>) {
+        let mut rows = Vec::new();
+        let mut counts: HashMap<&'static str, usize> = HashMap::new();
+        for i in 0..180usize {
+            let mut push = |lang: &'static str, k: usize, canonical: bool| {
+                let id = format!("{i:03}-{lang}-{k}");
+                // Copies three apart tie, which is a canonical row and an annex one.
+                let mut row = annex_row(&format!("Card {i:03}"), &format!("oracle-{i:03}"), &id, lang, ((i + k) % 3) as f64 * 10.0);
+                row["is_canonical"] = json!(canonical);
+                row["oracle_text"] = json!(if i % 3 == 0 { "Draw a card." } else { "Do a thing." });
+                row["type_line"] = json!(if i % 4 == 0 { "Creature" } else { "Instant" });
+                row["card_types"] = json!([if i % 4 == 0 { "Creature" } else { "Instant" }]);
+                row["card_set_code"] = json!(["aaa", "bbb", "ccc"][(i + k) % 3]);
+                row["edhrec_rank"] = json!(i / 6);
+                row["price_usd"] = if (i + k).is_multiple_of(4) { Value::Null } else { json!(((i + k) % 6) as f64) };
+                row["released_at"] = json!(format!("20{:02}-01-01", 10 + (i + k) % 5));
+                row["flavor_text"] = json!(if k.is_multiple_of(2) { "Dawn." } else { "Dusk." });
+                // Not in name order, and not in step with any other key.
+                row["card_artist"] = [json!("Mori"), Value::Null, json!("Abe"), json!("Zhao"), json!("Kerr")][(i * 7 + k) % 5].clone();
+                row["illustration_id"] = match (i, k) {
+                    (_, 1) if i % 9 == 0 => Value::Null,
+                    // One artwork on two cards, which the builder's tag says.
+                    (_, 0) if i % 30 < 2 => {
+                        row["card_is_tags"] = json!({"art_shared": true});
+                        json!(format!("shared-{}", i / 30))
+                    }
+                    _ => json!(format!("art-{i}-{}", k % 2)),
+                };
+                if lang != "en" && k.is_multiple_of(2) {
+                    row["printed_text"] = json!(format!("Ziehe {lang}."));
+                }
+                *counts.entry(lang).or_default() += 1;
+                rows.push(row);
+            };
+            let own = if i == 50 { "ko" } else if i % 10 == 0 { "ja" } else { "en" };
+            for k in 0..1 + i % 3 {
+                push(own, k, true);
+            }
+            let ja = usize::from(own == "ja" || i % 2 == 1) * 2;
+            let ko = usize::from(own == "ko" || i % 60 == 7) * 2;
+            for (lang, copies) in [("ja", ja), ("de", i % 3), ("fr", i % 5 / 3), ("ko", ko)] {
+                for k in 0..copies {
+                    push(lang, k + 3, false);
+                }
+            }
+        }
+        (build_store(&rows).1, counts)
+    }
+
+    /// The pinned walk against THE FULL WALK OF THE SAME QUERY, in every mode, over five prefers, six
+    /// orders and three pages: `lang:x` beside `(lang:x or lang:zz)`, which matches the same rows — no
+    /// printing is `zz` — and pins nothing, so it verifies every row of every card.
+    #[test]
+    fn a_pinned_language_answers_as_the_full_walk_does() {
+        let (store, counts) = many_language_store();
+        let d = store.data();
+        assert!(d.indexes.foreign_langs.is_dense("ja") && d.indexes.langs.is_dense("ja"), "ja: bitmaps in both spaces");
+        assert!(!d.indexes.foreign_langs.is_dense("ko") && !d.indexes.langs.is_dense("ko"), "ko: lists");
+        assert!(d.indexes.foreign_langs.ids_of("ko").is_some() && d.indexes.langs.ids_of("ko").is_some(), "ko: in both spaces");
+
+        let text = |attr: &str, orig: &str, v: &str| term(attr, orig, value("StringValueNode", v));
+        let filters: Vec<(&str, bool, Option<Value>)> = vec![
+            ("(bare)", false, None),
+            ("o:draw", true, Some(text("oracle_text", "o", "draw"))),
+            ("o:ziehe", true, Some(text("oracle_text", "o", "ziehe"))),
+            ("-o:ziehe", true, Some(not_of(text("oracle_text", "o", "ziehe")))),
+            ("o:draw or o:ziehe", true, Some(or_of(vec![text("oracle_text", "o", "draw"), text("oracle_text", "o", "ziehe")]))),
+            ("ft:dusk", false, Some(text("flavor_text", "ft", "dusk"))),
+            ("-lang:ja", false, Some(not_of(lang_filter("ja")))),
+            ("lang:ja or ft:dawn", false, Some(or_of(vec![lang_filter("ja"), text("flavor_text", "ft", "dawn")]))),
+        ];
+        let (mut compared, mut nonempty) = (0, 0);
+        for lang in ["en", "ja", "de", "fr", "ko", "xx"] {
+            for (name, reads_text, leaf) in &filters {
+                // `lang:en` keeps a text term off the printed text and an Or does not say `lang:en`
+                // (`graft_printed_text`), so for `en` those two are different queries.
+                if lang == "en" && *reads_text {
+                    continue;
+                }
+                let with = |language: Value, first: bool| match leaf {
+                    None => and_of(vec![and_of(vec![language])]),
+                    Some(l) if first => and_of(vec![and_of(vec![language, l.clone()])]),
+                    Some(l) => and_of(vec![and_of(vec![l.clone(), language])]),
+                };
+                let full = with(or_of(vec![lang_filter(lang), lang_filter("zz")]), false);
+                for unique in ["card", "printing", "artwork"] {
+                    for prefer in ["default", "oldest", "newest", "usd_low", "atypical"] {
+                        for (orderby, direction) in
+                            [("edhrec", "asc"), ("name", "desc"), ("usd", "asc"), ("released", "desc"), ("set", "asc"), ("artist", "asc")]
+                        {
+                            for (limit, offset) in [(1000, 0), (7, 0), (7, 11)] {
+                                let opts = QueryOptions {
+                                    prefer: prefer.to_owned(),
+                                    orderby: orderby.to_owned(),
+                                    direction: direction.to_owned(),
+                                    limit,
+                                    offset,
+                                    ..opts_with(unique, false)
+                                };
+                                let want = store.query_keys(&full, &opts, 0).expect("full walk");
+                                nonempty += usize::from(!want.keys.is_empty());
+                                for first in [false, true] {
+                                    let got = store.query_keys(&with(lang_filter(lang), first), &opts, 0).expect("pinned");
+                                    let at = format!("{name} lang:{lang} first={first} {unique} {prefer} {orderby} {direction} {limit}+{offset}");
+                                    assert_eq!(got.total, want.total, "{at}: total");
+                                    assert_eq!(got.keys, want.keys, "{at}: rows and order");
+                                    assert_eq!(got.artless, want.artless, "{at}: the art-less row");
+                                    assert_eq!(got.shared, want.shared, "{at}: the shared artworks");
+                                    assert!(got.widened);
+                                    compared += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000 && nonempty > compared / 4, "{nonempty} of {compared} had rows");
+
+        // `order:artist` had artists to order, whichever space a row is stored in.
+        for lang in ["en", "ja", "de"] {
+            let opts = QueryOptions {
+                orderby: "artist".to_owned(),
+                direction: "asc".to_owned(),
+                limit: 1000,
+                fields: Some(vec!["artist".to_owned()]),
+                ..opts_with("printing", false)
+            };
+            let rows = store.query_value(&lang_filter(lang), &opts).expect("by artist").rows;
+            let mut artists: Vec<_> = rows.iter().map(|r| r["artist"].as_str()).collect();
+            artists.dedup(); // sorted, so one run each; the printings with no artist lead an ascending page
+            assert_eq!(artists, [None, Some("Abe"), Some("Kerr"), Some("Mori"), Some("Zhao")], "lang:{lang}");
+        }
+
+        // And both against the rows as they were written, so the two walks cannot be wrong together.
+        let total = |tree: Value| store.query_value(&tree, &opts_with("printing", false)).expect("count").total;
+        let all: usize = counts.values().sum();
+        for lang in ["en", "ja", "de", "fr", "ko"] {
+            assert_eq!(total(lang_filter(lang)), counts[lang], "lang:{lang}");
+            assert_eq!(total(not_of(lang_filter(lang))), all - counts[lang], "-lang:{lang}");
+        }
+        assert_eq!(total(lang_filter("any")), all, "lang:any pins nothing");
+        assert_eq!(total(or_of(vec![lang_filter("fr"), lang_filter("de")])), counts["fr"] + counts["de"]);
+        assert_eq!(total(and_of(vec![lang_filter("fr"), lang_filter("de")])), 0, "two languages at once");
+        assert_eq!(total(and_of(vec![lang_filter("any"), lang_filter("ko")])), counts["ko"]);
+    }
+
+    /// A regex under a pinned language spends its backtrack budget on that language's rows only.
+    ///
+    /// The Japanese flavor text exhausts it, so a walk that asks a Japanese row the regex is
+    /// refused: `ft:/…/ lang:de` was, where `lang:de ft:/…/` — the same query — answered, its
+    /// language rejecting the row first. In every mode, and for the printings `unique=art` keeps
+    /// apart from its run (no artwork; an artwork two cards share), which are asked separately.
+    #[test]
+    fn a_pinned_language_spends_no_regex_budget_on_the_others() {
+        let ft = || term("flavor_text", "ft", value("RegexValueNode", "((?=a)a+)+(?!b)b|blume"));
+        let routed = |children: Vec<Value>| and_of(vec![and_of(children), not_of(term("card_set_code", "set", value("StringValueNode", "zzz")))]);
+        for kind in ["plain", "artless", "shared"] {
+            let mut rows = Vec::new();
+            for card in ["one", "two"] {
+                let mut push = |lang: &str, k: usize, flavor: &str| {
+                    let mut row = annex_row(&format!("Card {card}"), &format!("oracle-{card}"), &format!("{card}-{lang}-{k}"), lang, 100.0 - k as f64);
+                    row["is_canonical"] = json!(lang == "en");
+                    row["flavor_text"] = json!(flavor);
+                    match kind {
+                        "artless" => row["illustration_id"] = Value::Null,
+                        "shared" => {
+                            row["illustration_id"] = json!("one-artwork");
+                            row["card_is_tags"] = json!({"art_shared": true});
+                        }
+                        _ => {}
+                    }
+                    rows.push(row);
+                };
+                push("en", 0, "A flower.");
+                for k in 1..4 {
+                    push("ja", k, &format!("{}b", "a".repeat(60)));
+                    push("de", k, "Eine Blume.");
+                }
+            }
+            let store = build_store(&rows).1;
+            for (unique, want) in [("card", 2), ("printing", 6), ("artwork", if kind == "plain" { 6 } else { 1 })] {
+                let run = |tree: Value| store.query_value(&tree, &opts_with(unique, false));
+                for tree in [routed(vec![ft(), lang_filter("de")]), routed(vec![lang_filter("de"), ft()])] {
+                    let out = run(tree).unwrap_or_else(|e| panic!("{kind} {unique}: refused over another language: {}", e.msg));
+                    assert_eq!(out.total, want, "{kind} {unique}");
+                    assert!(out.rows.iter().all(|r| r["lang"] == json!("de")), "{kind} {unique}: {:?}", out.rows);
+                }
+                // The budget is still held where the Japanese rows ARE the query's.
+                for tree in [
+                    routed(vec![ft(), lang_filter("ja")]),
+                    routed(vec![ft(), lang_filter("any")]),
+                    routed(vec![ft(), or_of(vec![lang_filter("de"), lang_filter("zz")])]),
+                    routed(vec![ft(), not_of(lang_filter("en"))]),
+                ] {
+                    let err = run(tree).expect_err("a Japanese row exhausts the budget");
+                    assert_eq!(err.kind, EngineErrorKind::UnsupportedRegex, "{kind} {unique}: {}", err.msg);
+                }
+            }
+        }
+    }
+
+    /// ...and spends none while BINDING, where `artist:`, `t:`, `name:` and `o:` regexes run over a
+    /// store's whole vocabulary before any row is walked (`LangReach`). Each text below exhausts
+    /// the budget and is on no German printing: the artist of an English one, the type line of a
+    /// card with no German at all, the name and rules text a reversible English printing prints
+    /// instead of its card's — and the card's, where German has only the reversible printing.
+    #[test]
+    fn a_pinned_language_binds_its_regexes_to_its_own_printings() {
+        let evil = format!("{}b", "a".repeat(60));
+        let evil_text = format!("{evil}c"); // not the name, which a `~` would stand for
+        let mut one_en = annex_row("Blume", "oracle-one", "one-en", "en", 200.0);
+        one_en["card_artist"] = json!(evil);
+        one_en["type_line"] = json!("Blume");
+        one_en["oracle_text"] = json!("Blume.");
+        let mut one_de = one_en.clone();
+        one_de["scryfall_id"] = json!("one-de");
+        one_de["illustration_id"] = json!("one-de-art");
+        one_de["is_canonical"] = json!(false);
+        one_de["card_compat_blob"] = json!({"lang": "de"});
+        one_de["card_artist"] = json!("Blume");
+        let mut two_en = annex_row("Zwei", "oracle-two", "two-en", "en", 200.0);
+        two_en["card_artist"] = json!("Blume");
+        two_en["type_line"] = json!(evil);
+        // Card one again, reversible: its own name and faces, on an English row only.
+        let mut own_en = one_en.clone();
+        let face = json!({ "name": evil, "type_line": "Blume", "oracle_text": evil_text, "colors": ["R"] });
+        own_en["card_name"] = json!(format!("{evil} // {evil}"));
+        own_en["card_name_folded"] = own_en["card_name"].clone();
+        own_en["scryfall_id"] = json!("one-own");
+        own_en["illustration_id"] = json!("one-own-art");
+        own_en["card_layout"] = json!("reversible_card");
+        own_en["card_faces"] = json!([face, face]);
+        own_en["card_artist"] = json!("Blume");
+        own_en["prefer_score"] = json!(10.0);
+        let mut rows = vec![one_en.clone(), one_de, two_en, own_en];
+        // The other way round: the CARD's name and text are the English printing's, and the one
+        // German printing is reversible. In each printing space, one whose own text matches and one
+        // whose does not. All four cards share a name, so nothing but the card itself tells them apart.
+        for (i, (own, canonical)) in [("Blume", true), ("Blume", false), ("Zwei", true), ("Zwei", false)].into_iter().enumerate() {
+            let mut en = one_en.clone();
+            en["card_name"] = json!(evil);
+            en["card_name_folded"] = en["card_name"].clone();
+            en["oracle_id"] = json!(format!("oracle-own-{i}"));
+            en["scryfall_id"] = json!(format!("own-{i}-en"));
+            en["illustration_id"] = json!(format!("own-{i}-en-art"));
+            en["oracle_text"] = json!(evil_text);
+            let en_face = json!({ "name": evil, "type_line": "Blume", "oracle_text": evil_text, "colors": ["R"] });
+            en["card_faces"] = json!([en_face, en_face]);
+            let mut de = en.clone();
+            let face = json!({ "name": own, "type_line": "Blume", "oracle_text": own, "colors": ["R"] });
+            // Only the back prints a German name, so the front reads its own English one.
+            let mut back = face.clone();
+            back["printed_name"] = json!(own);
+            de["card_name"] = json!(format!("{own} // {own}"));
+            de["card_name_folded"] = de["card_name"].clone();
+            de["scryfall_id"] = json!(format!("own-{i}-de"));
+            de["illustration_id"] = json!(format!("own-{i}-de-art"));
+            de["card_layout"] = json!("reversible_card");
+            de["card_faces"] = json!([face, back]);
+            de["card_artist"] = json!("Blume");
+            de["prefer_score"] = json!(10.0);
+            de["is_canonical"] = json!(canonical);
+            de["card_compat_blob"] = json!({"lang": "de"});
+            rows.extend([en, de]);
+        }
+        let store = build_store(&rows).1;
+        assert_eq!(store.data().indexes.name_divergent.len(), 5, "the reversible printings print their own text");
+
+        // Of the five German printings, the two reversible ones that say "Zwei" miss by name and text.
+        const COSTLY: &str = "((?=a)a+)+(?!b)b|blume";
+        const COSTLY_SELF: &str = "((?=a)a+)+(?!b)b|^~";
+        for (attr, orig, pattern, hits) in [
+            ("card_artist", "artist", COSTLY, 5),
+            ("card_types", "t", COSTLY, 5),
+            ("card_name", "name", COSTLY, 3),
+            ("oracle_text", "o", COSTLY, 3),
+            ("oracle_text", "fo", COSTLY, 3),
+            // Every German text opens with its own face's name.
+            ("oracle_text", "o", COSTLY_SELF, 5),
+            ("oracle_text", "fo", COSTLY_SELF, 5),
+        ] {
+            let leaf = || term(attr, orig, value("RegexValueNode", pattern));
+            for unique in ["card", "printing", "artwork"] {
+                let run = |tree: Value| store.query_value(&tree, &opts_with(unique, false));
+                for tree in [and_of(vec![leaf(), lang_filter("de")]), and_of(vec![and_of(vec![lang_filter("de"), leaf()])])] {
+                    let out = run(tree).unwrap_or_else(|e| panic!("{orig} {unique}: refused over another language: {}", e.msg));
+                    assert_eq!(out.total, hits, "{orig} {unique}");
+                    assert!(out.rows.iter().all(|r| r["lang"] == json!("de")), "{orig} {unique}");
+                }
+                assert_eq!(run(and_of(vec![not_of(leaf()), lang_filter("de")])).expect("negated").total, 5 - hits, "-{orig} {unique}");
+                // Where the English printings ARE the query's, or nothing is pinned, it is refused as before.
+                for language in [lang_filter("en"), lang_filter("any"), or_of(vec![lang_filter("de"), lang_filter("zz")])] {
+                    let err = run(and_of(vec![leaf(), language])).expect_err("an English text exhausts the budget");
+                    assert_eq!(err.kind, EngineErrorKind::UnsupportedRegex, "{orig} {unique}: {}", err.msg);
+                }
+            }
+        }
+    }
+
+    /// A reversible printing's own faces answer `fo:/…/` and a `~` too, as they do `fo:word` and
+    /// `o:/…/`: with no language, with one pinned (where a backtracking pattern is asked of nothing
+    /// else, see `LangReach`), and over the annex. A `~` is the name of the face it is asked of.
+    #[test]
+    fn a_reversible_printing_answers_every_rules_regex_by_its_own_faces() {
+        let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+        plain["oracle_text"] = json!("Core attacks. (Often.)");
+        let mut own = plain.clone();
+        let face = json!({ "name": "Meld", "type_line": "Creature", "oracle_text": "Meld blocks. (Rarely.)", "colors": ["R"] });
+        own["card_name"] = json!("Meld // Meld");
+        own["card_name_folded"] = json!("meld // meld");
+        own["scryfall_id"] = json!("own");
+        own["illustration_id"] = json!("own-art");
+        own["card_layout"] = json!("reversible_card");
+        own["card_faces"] = json!([face, face]);
+        own["prefer_score"] = json!(10.0);
+        let store = build_store(&[plain, own]).1;
+        for (orig, pattern, names) in [
+            ("o", "^~ attacks", vec!["Core"]),
+            ("o", "^~ blocks", vec!["Meld // Meld"]),
+            ("o", "^core|meld", vec!["Core", "Meld // Meld"]),
+            ("fo", "often|always", vec!["Core"]),
+            ("fo", "rarely|never", vec!["Meld // Meld"]),
+            ("fo", "^~ blocks.*rarely", vec!["Meld // Meld"]),
+            ("o", "rarely|often", vec![]),
+        ] {
+            for pattern in [pattern.to_owned(), format!("(?=.)(?:{pattern})")] {
+                let leaf = || term("oracle_text", orig, value("RegexValueNode", &pattern));
+                let run = |tree: Value, multilingual: bool| {
+                    let opts = QueryOptions { fields: Some(vec!["name".to_owned()]), ..opts_with("printing", multilingual) };
+                    let out = store.query_value(&tree, &opts).expect("answered");
+                    out.rows.iter().map(|r| r["name"].as_str().expect("a name").to_owned()).collect::<Vec<_>>()
+                };
+                for (how, got) in [
+                    ("no language", run(leaf(), false)),
+                    ("lang:en", run(and_of(vec![leaf(), lang_filter("en")]), false)),
+                    ("multilingual", run(leaf(), true)),
+                ] {
+                    assert_eq!(got, names, "{orig}:/{pattern}/ {how}");
+                }
+                assert_eq!(run(not_of(leaf()), false).len(), 2 - names.len(), "-{orig}:/{pattern}/");
+            }
+        }
+    }
+
+    /// The same two faces read the same on an ordinary card, off its joined column, as on a
+    /// reversible printing, off its own faces: a face that is blank, or only a reminder, is an empty
+    /// text, a reminder that opens a face leaves its empty line, and a card of more than two faces
+    /// has one empty text.
+    #[test]
+    fn a_reversible_printings_faces_read_as_an_ordinary_cards_do() {
+        const REMINDER: &str = "({T}: Add {W}.)";
+        // (each face's text, whether `^$` answers, whether `^~ flies` does)
+        for (texts, empty, flies) in [
+            (vec!["Meld flies.", "Meld blocks."], false, true),
+            (vec!["Meld flies.", ""], true, true),
+            (vec!["", "Meld flies."], true, true),
+            (vec!["", ""], true, false),
+            (vec!["Meld flies.", "Meld flies.", "Meld flies."], true, false),
+            (vec!["Meld flies.", REMINDER], true, true),
+            (vec![REMINDER, "Meld flies."], true, true),
+            (vec![REMINDER, REMINDER], true, false),
+            (vec!["Meld blocks.", "(Transforms from Meld.)\nMeld flies."], true, true),
+            (vec!["Meld flies. (Often.)", "Meld blocks. (Rarely.)"], false, true),
+        ] {
+            let faces: Vec<Value> =
+                texts.iter().map(|t| json!({ "name": "Meld", "type_line": "Creature", "oracle_text": t, "colors": ["R"] })).collect();
+            let mut own = annex_row("Meld // Meld", "oracle-core", "own", "en", 10.0);
+            own["card_faces"] = json!(faces);
+            // An ordinary card's column is its faces' texts, joined as the builder joins them.
+            let mut ordinary = own.clone();
+            ordinary["card_layout"] = json!("transform");
+            let written: Vec<&str> = texts.iter().copied().filter(|t| !t.is_empty()).collect();
+            ordinary["oracle_text"] = json!(written.join(crate::filter::FACE_TEXT_SEPARATOR));
+            let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+            plain["oracle_text"] = json!("Core attacks.");
+            own["card_layout"] = json!("reversible_card");
+            own["oracle_text"] = plain["oracle_text"].clone();
+            for (shape, rows) in [("ordinary", vec![ordinary]), ("reversible", vec![plain, own])] {
+                let store = build_store(&rows).1;
+                // `fo:` keeps its reminders, so only a blank face is empty to it.
+                let fo_empty = empty && !texts.iter().any(|t| t.starts_with('('));
+                for (orig, empty) in [("o", empty), ("fo", fo_empty)] {
+                    for (pattern, hit) in
+                        [("^$", empty), ("(?=^$)^$", empty), ("^$|~zz", empty), ("^~ flies", flies), ("(?=.)^~ flies", flies), ("^..$", false)]
+                    {
+                        let leaf = || term("oracle_text", orig, value("RegexValueNode", pattern));
+                        for (how, tree) in [("no language", leaf()), ("lang:en", and_of(vec![leaf(), lang_filter("en")]))] {
+                            let total = store.query_value(&tree, &opts_with("printing", false)).expect("answered").total;
+                            assert_eq!(total, usize::from(hit), "{shape} {orig}:/{pattern}/ over {texts:?}, {how}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `~` is the name of the face it is asked of beside a BLANK face too: neither the ordinary
+    /// card nor the reversible printing takes the front's mention of its twin for its own name.
+    #[test]
+    fn a_blank_face_does_not_lend_its_name_to_the_other() {
+        let faces = json!([
+            { "name": "Front", "type_line": "Creature", "oracle_text": "Back flies.\nFront blocks.", "colors": ["R"] },
+            { "name": "Back", "type_line": "Creature", "oracle_text": "", "colors": ["R"] },
+        ]);
+        let mut own = annex_row("Front // Back", "oracle-core", "own", "en", 10.0);
+        own["card_faces"] = faces;
+        let mut ordinary = own.clone();
+        ordinary["card_layout"] = json!("transform");
+        ordinary["oracle_text"] = json!("Back flies.\nFront blocks.");
+        let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+        plain["oracle_text"] = json!("Core attacks.");
+        own["card_layout"] = json!("reversible_card");
+        own["oracle_text"] = plain["oracle_text"].clone();
+        for (shape, rows) in [("ordinary", vec![ordinary]), ("reversible", vec![plain, own])] {
+            let store = build_store(&rows).1;
+            for orig in ["o", "fo"] {
+                for (pattern, hits) in [("~ blocks", 1), ("~ flies", 0), ("^$", 1)] {
+                    let leaf = term("oracle_text", orig, value("RegexValueNode", pattern));
+                    let total = store.query_value(&leaf, &opts_with("printing", false)).expect("answered").total;
+                    assert_eq!(total, hits, "{shape} {orig}:/{pattern}/");
+                }
+            }
+        }
+    }
+
+    /// The pinned walk PAST THE PRUNE: `GatherSelect` keeps every match until a page's worth and
+    /// `GATHER_PRUNE_CHUNK` more have come, then drops what cannot reach the page and counts it all
+    /// the same. 4,600 cards with a Japanese printing each, against the full walk and — since both
+    /// walks select through it — against the page the rows were written to give. The EDHREC ranks
+    /// are scattered over the cards, so rows of the page come after the prune as well as before.
+    #[test]
+    fn a_pinned_language_pages_past_the_prune() {
+        const CARDS: usize = 4_600;
+        // One rank a card: 7,919 shares no factor with 4,600.
+        let rank_of = |i: usize| (i * 7_919) % CARDS;
+        let mut by_rank = vec![0; CARDS];
+        (0..CARDS).for_each(|i| by_rank[rank_of(i)] = i);
+        let mut rows = Vec::with_capacity(CARDS * 3);
+        for i in 0..CARDS {
+            let copies = 1 + usize::from(i % 7 == 0);
+            for k in 0..=copies {
+                let lang = if k == 0 { "en" } else { "ja" };
+                let mut row = annex_row(&format!("Card {i:04}"), &format!("oracle-{i:04}"), &format!("{i:04}-{k}"), lang, 50.0);
+                row["is_canonical"] = json!(k == 0);
+                row["edhrec_rank"] = json!(rank_of(i));
+                rows.push(row);
+            }
+        }
+        let store = build_store(&rows).1;
+        let doubled = CARDS.div_ceil(7);
+        let full = or_of(vec![lang_filter("ja"), lang_filter("zz")]);
+        for (unique, total) in [("card", CARDS), ("printing", CARDS + doubled), ("artwork", CARDS + doubled)] {
+            for (orderby, direction) in [("name", "asc"), ("name", "desc"), ("edhrec", "asc"), ("edhrec", "desc"), ("cmc", "asc")] {
+                for (limit, offset) in [(20, 0), (20, 300), (100, total - 60)] {
+                    let opts = QueryOptions {
+                        orderby: orderby.to_owned(),
+                        direction: direction.to_owned(),
+                        limit,
+                        offset,
+                        fields: Some(vec!["name".to_owned(), "lang".to_owned()]),
+                        ..opts_with(unique, false)
+                    };
+                    let at = format!("{unique} {orderby} {direction} {limit}+{offset}");
+                    let (got, want) = (store.query_keys(&lang_filter("ja"), &opts, 0).expect("pinned"), store.query_keys(&full, &opts, 0).expect("full"));
+                    assert_eq!((got.total, want.total), (total, total), "{at}: every match counted");
+                    assert_eq!(got.keys, want.keys, "{at}");
+                    assert_eq!(got.keys.len(), limit.min(total - offset), "{at}: a whole page");
+                    if offset < 1_000 {
+                        assert!(total > offset + limit + crate::GATHER_PRUNE_CHUNK, "{at}: this page prunes");
+                    }
+                    if unique == "card" && orderby != "cmc" {
+                        let page = store.query_value(&lang_filter("ja"), &opts).expect("page").rows;
+                        for (j, row) in page.iter().enumerate() {
+                            let at_place = if direction == "asc" { offset + j } else { CARDS - 1 - offset - j };
+                            let i = if orderby == "name" { at_place } else { by_rank[at_place] };
+                            assert_eq!((&row["name"], &row["lang"]), (&json!(format!("Card {i:04}")), &json!("ja")), "{at}: row {j}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `!"…"` reads a CANONICAL printing's printed name with no language at all — `!"Rhilex the

@@ -4,7 +4,7 @@ use serde_json::Value;
 use super::regex_compat::{
     CompiledRegex, QUERY_REGEX_FLAGS, REGEX_COMPILE_ERR_PREFIX, SELF_REF_SENTINEL, SELF_REF_THIS_PHRASES, SelfRefScope,
 };
-use super::{AOracleCard, APrinting, AStrings, ManaCost, str_at, mana_lane, lane_add, lane_get, lanes_ge, LANES8_HI, mana_pip_counts, mana_cmc, mana_bare_generic, color_list_to_mask, card_type_str_to_bit, trigram_candidates, trigram_min_posting, ARTIST_NONE, NONE_STR, FlavorIndex, NameBigramIndex, NO_TYPE_LINE_INDEX, FaceFlavorNames, PrintedNameIndex, OracleTextIndex, SortedTrigramIndex, TypeLineIndex, flavor_fingerprint, flavor_match_sets};
+use super::{AOracleCard, APrinting, AStrings, ManaCost, str_at, mana_lane, lane_add, lane_get, lanes_ge, LANES8_HI, mana_pip_counts, mana_cmc, mana_bare_generic, color_list_to_mask, card_type_str_to_bit, trigram_candidates, trigram_min_posting, ARTIST_NONE, NONE_STR, FlavorIndex, NameBigramIndex, NO_TYPE_LINE_INDEX, FaceFlavorNames, PrintedNameIndex, LangReach, OracleTextIndex, SortedTrigramIndex, TypeLineIndex, flavor_fingerprint, flavor_match_sets};
 use super::legality::{LEGALITY_LEGAL, LEGALITY_BANNED, LEGALITY_RESTRICTED, format_shift};
 
 /// Compile a query regex for public search.
@@ -1190,6 +1190,15 @@ fn regex_matches_face_split(regex: &CompiledRegex, field: TextField, s: &str) ->
     }
 }
 
+/// One face's text, `~` standing for `names` where the pattern has one.
+fn regex_matches_named(regex: &CompiledRegex, text: &str, names: &[String]) -> bool {
+    if !regex.has_self_reference() {
+        return regex.is_match(text);
+    }
+    let needles: Vec<&str> = names.iter().map(String::as_str).collect();
+    regex.is_match(&with_self_reference(text, &needles))
+}
+
 fn regex_matches_faces(
     regex: &CompiledRegex,
     field: TextField,
@@ -1208,8 +1217,7 @@ fn regex_matches_faces(
         if field_joins_faces(field) { s.split(FACE_TEXT_SEPARATOR).collect() } else { vec![s] };
     let per_face = face_self_names(card, strings, segments.len());
     for (segment, names) in segments.iter().zip(per_face.iter()) {
-        let needles: Vec<&str> = names.iter().map(String::as_str).collect();
-        if regex.is_match(&with_self_reference(segment, &needles)) {
+        if regex_matches_named(regex, segment, names) {
             return true;
         }
     }
@@ -1299,7 +1307,7 @@ const SELF_REF_NON_ALIASING_NAMES: &[&str] =
 /// as printed never appears in the text at all — and `!"A-Blood Artist" o:/~/` is 1 on
 /// api.scryfall.com (2026-08-28). It is not a rounding error either: `name:/^a-/ o:/~/` is 138
 /// there, against a corpus-wide `o:/~/` gap of 144 before this line existed.
-fn self_names_of(name_lower: &str) -> Vec<String> {
+pub(crate) fn self_names_of(name_lower: &str) -> Vec<String> {
     if SELF_REF_NON_ALIASING_NAMES.contains(&name_lower) {
         return Vec::new();
     }
@@ -1331,10 +1339,10 @@ fn self_names_of(name_lower: &str) -> Vec<String> {
 
 /// The names `~` may stand for, ONE LIST PER JOINED SEGMENT and in the same order.
 ///
-/// The segments come from splitting the stored text on the separator, and the join dropped every
-/// face whose text was empty — so the faces that line up with them are exactly the faces that
-/// contributed. When that count matches, each segment gets its own face's names and nothing else,
-/// which is the per-face binding Scryfall has.
+/// The segments come from splitting the stored text on the separator, one a face, blank or not
+/// (`searched_oracle_text`) — or, in a text joined without that care, one for each face that has a
+/// text. When either count matches, each segment gets its own face's names and nothing else, which
+/// is the per-face binding Scryfall has.
 ///
 /// When it does NOT match — a single-face card, a printing-level column like flavor text whose
 /// faces live on the printing rather than here, or any future join this reasoning has not seen —
@@ -1344,10 +1352,11 @@ fn self_names_of(name_lower: &str) -> Vec<String> {
 /// is 2 on api.scryfall.com.
 fn face_self_names(card: &AOracleCard, strings: &AStrings, segments: usize) -> Vec<Vec<String>> {
     if !card.faces.is_empty() {
+        let every = card.faces.len() == segments;
         let contributing: Vec<String> = card
             .faces
             .iter()
-            .filter(|f| str_at(strings, u32::from(f.oracle_text_id)).is_some_and(|t| !t.is_empty()))
+            .filter(|f| every || str_at(strings, u32::from(f.oracle_text_id)).is_some_and(|t| !t.is_empty()))
             .filter_map(|f| str_at(strings, u32::from(f.card_name_id)))
             .map(str::to_lowercase)
             .collect();
@@ -1857,19 +1866,19 @@ pub(crate) enum FilterExpr {
     /// the card, which is right for the other 38,555 cards and for every printing of these 72 but
     /// the reversible one.
     ///
-    /// `name_ids` are the `card_name_id`s of the cards the graft is for, sorted — the same key
-    /// `NameMatch` is addressed by — and `cids` those cards' ids, sorted, for narrowing. A printing
+    /// `oracle_ids` are those of the cards the graft is for, sorted, and `cids` the same cards'
+    /// ids, sorted, for narrowing. Not names: two cards can share one, and answer differently. A printing
     /// is in the set iff its card is named here AND it prints the card's divergent record, which is
     /// `divergent_of`. At CARD level the leaf is PrintingDep for a named card and False for every
     /// other, so a tree it sits in settles at card level for the 38,555 cards that have nothing to
     /// say and only the named few go to their printings.
     ///
-    /// It never appears in a tree the binder did not graft it onto, and the binder grafts nothing
-    /// unless the needle's answer differs between a card and its own reversible printing — which is
-    /// the seam of a joined name, an anchored regex, or a rules text the reversible printing
-    /// copied from its front face. Every other query's tree is byte-identical to what it was.
+    /// It never appears in a tree the binder did not graft it onto. The binder grafts it where the
+    /// needle's answer differs between a card and its own reversible printing (a joined name's seam,
+    /// an anchored regex, a rules text copied from the front face), and, for a regex under a
+    /// `LangReach`, on every reached card whatever it answers. Every other query's tree is unchanged.
     PrintsOwnIn {
-        name_ids: Vec<u32>,
+        oracle_ids: Vec<u128>,
         cids: Vec<u32>,
     },
 
@@ -2298,7 +2307,7 @@ pub(crate) fn verify_cost_tier(f: &FilterExpr) -> u32 {
         FilterExpr::LorePrinting { .. } => TEXT_SCAN_NS100,
         // One length read on the card, and a layout compare on the 71 cards that pass it.
         FilterExpr::PrintsOwnFaces => MASK_COMPARE_NS100,
-        // A binary search of at most 72 name ids on the card, and a layout compare on the hits.
+        // A binary search of at most 72 oracle ids on the card, and a layout compare on the hits.
         FilterExpr::PrintsOwnIn { .. } => MASK_COMPARE_NS100,
         // A few field reads on the card and its faces.
         FilterExpr::FaceStatCmpFalse { .. } => MASK_COMPARE_NS100,
@@ -2943,7 +2952,7 @@ impl FilterExpr {
         flavor: &rkyv::Archived<FlavorIndex>,
         strings: &AStrings,
     ) {
-        self.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, Some(flavor), strings);
+        self.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, Some(flavor), strings, None);
     }
 
     /// LOCAL PATCH (Cloudflare port): `bind`, with the flavor index OPTIONAL.
@@ -2977,14 +2986,17 @@ impl FilterExpr {
         // `None` leaves every flavor-text predicate unbound — see above.
         flavor: Option<&rkyv::Archived<FlavorIndex>>,
         strings: &AStrings,
+        // What the pinned language's printings carry, when a regex here could exhaust its budget on
+        // the rest — see `LangReach`.
+        reach: Option<&LangReach>,
     ) {
         match self {
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 for c in children {
-                    c.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings);
+                    c.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings, reach);
                 }
             }
-            FilterExpr::Not(inner) => inner.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings),
+            FilterExpr::Not(inner) => inner.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings, reach),
             // UNCONDITIONAL, unlike the other bind arms: the weights are read off the CARD's
             // hybrids, not the query's, so `m:{2}` against a twobrid card needs them even though
             // the query carries no hybrid symbol at all. Gating this on `!hybrids.is_empty()` —
@@ -3084,7 +3096,12 @@ impl FilterExpr {
                 *self = FilterExpr::ArtistMatch { ids };
             }
             FilterExpr::TextRegex { field: TextField::ArtistLower, regex } => {
-                let ids = artist_match_ids(artist_vocab, |s| regex.is_match(s));
+                let ids = artist_vocab
+                    .iter()
+                    .enumerate()
+                    .filter(|(vid, s)| reach.is_none_or(|r| r.has_artist(*vid)) && regex.is_match(s.as_str()))
+                    .map(|(vid, _)| vid as u16)
+                    .collect();
                 *self = FilterExpr::ArtistMatch { ids };
             }
             FilterExpr::TextContains { field: TextSearchField::FlavorTextLower, word } if flavor.is_some() => {
@@ -3357,8 +3374,8 @@ impl FilterExpr {
         }
     }
 
-    /// Graft the REVERSIBLE PRINTING's own answer onto a `name:` or `o:` leaf — but only when the
-    /// answer differs between one of the 72 cards that have such a printing and that printing.
+    /// Graft the REVERSIBLE PRINTING's own answer onto a `name:` or `o:` leaf — where the answer differs
+    /// between one of the 72 cards that have such a printing and that printing, or `reach` asks for it.
     ///
     /// A reversible printing prints its own name ("Darksteel Colossus // Darksteel Colossus") and
     /// the rules text of its own faces, and Scryfall's `name:` and `o:` read what a printing prints.
@@ -3377,23 +3394,30 @@ impl FilterExpr {
     /// hundred short strings — and the tree changes only where the two disagree:
     ///
     /// ```text
-    ///   leaf  →  Or( And( leaf, Not(PrintsOwnIn{cards the card satisfies and its printing does not}) ),
+    ///   leaf  →  Or( And( Not(PrintsOwnIn{cards the card satisfies and its printing does not}), leaf ),
     ///                PrintsOwnIn{cards its printing satisfies and the card does not} )
     /// ```
     ///
-    /// with either arm left out when its set is empty. A needle that agrees on every card — which is
-    /// every needle but a joined-name seam, an anchored regex over a name, or a word in an Omen's
-    /// text — leaves the tree byte-identical, and nothing downstream of the binder can tell.
+    /// with either arm left out when its set is empty. Without a `LangReach`, a needle that agrees on
+    /// every card — every one but a joined-name seam, an anchored regex over a name, or a word in an
+    /// Omen's text — leaves the tree byte-identical, and nothing downstream of the binder can tell.
     ///
-    /// Regexes with a `~` are left alone (the alias is a card's own face name, bound per card
-    /// elsewhere), and `o:` on a face-count over two is searched as empty on both sides, as the
-    /// card's own column is.
+    /// UNDER A `LangReach` A REGEX IS ASKED OF THE PRINTING'S TEXT ALONE: every reached card goes in
+    /// the first set and those its printing satisfies in the second, so the leaf — which reads the
+    /// CARD, whose text may be another language's to spend the backtrack budget on — is never
+    /// evaluated for a printing that prints its own. That is why the `Not` comes first: the widened
+    /// driver evaluates an `And` in the order written, and stops at the first False.
+    ///
+    /// A `~` stands for the names of the face whose text it is asked of, on the printing's faces as
+    /// on the card's (`regex_matches_faces`). And `o:` on a face-count over two is searched as empty
+    /// on both sides, as the card's own column is.
     pub(crate) fn bind_divergent_text<'a>(
         &mut self,
         cards: &[AOracleCard],
         divergent: &[rkyv::Archived<u32>],
         strings: &AStrings,
         readings: &dyn Fn() -> &'a crate::DivergentReadings,
+        reach: Option<&LangReach>,
     ) {
         if divergent.is_empty() {
             return;
@@ -3405,12 +3429,12 @@ impl FilterExpr {
         let reading = match self {
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 for c in children.iter_mut() {
-                    c.bind_divergent_text(cards, divergent, strings, readings);
+                    c.bind_divergent_text(cards, divergent, strings, readings, reach);
                 }
                 return;
             }
             FilterExpr::Not(inner) => {
-                inner.bind_divergent_text(cards, divergent, strings, readings);
+                inner.bind_divergent_text(cards, divergent, strings, readings, reach);
                 return;
             }
             FilterExpr::TextContains {
@@ -3421,11 +3445,10 @@ impl FilterExpr {
                     | TextSearchField::FullOracleTextLower),
                 word,
             } => Reading::Contains(*field, word.as_str()),
-            FilterExpr::TextRegex { field: field @ (TextField::NameLower | TextField::OracleTextLower), regex }
-                if !regex.has_self_reference() =>
-            {
-                Reading::Regex(*field, regex)
-            }
+            FilterExpr::TextRegex {
+                field: field @ (TextField::NameLower | TextField::OracleTextLower | TextField::FullOracleTextLower),
+                regex,
+            } => Reading::Regex(*field, regex),
             _ => return,
         };
         let readings = readings();
@@ -3461,11 +3484,17 @@ impl FilterExpr {
         if !all && only.is_empty() {
             return;
         }
-        // (the card's `card_name_id`, card id) for every card the two readings disagree on.
-        let mut gain: Vec<(u32, u32)> = Vec::new();
-        let mut lose: Vec<(u32, u32)> = Vec::new();
+        // Under a reach, a regex takes the printing's word and never reads the card's (see above).
+        let own_only = reach.is_some() && matches!(reading, Reading::Regex(..));
+        // (the card's oracle id, card id) for every card the two readings disagree on.
+        let mut gain: Vec<(u128, u32)> = Vec::new();
+        let mut lose: Vec<(u128, u32)> = Vec::new();
         for i in if all { (0..readings.items.len()).collect::<Vec<_>>() } else { only } {
             let (cid, own) = (u32::from(divergent[i]), &readings.items[i]);
+            // A reading only this card's other languages print decides no row of the pinned one.
+            if reach.is_some_and(|r| !r.has_own_text(cid)) {
+                continue;
+            }
             let card = &cards[cid as usize];
             let card_text = |field| match text_search_field_value(card, None, strings, field) {
                 StrVal::Known(s) => Some(s),
@@ -3480,7 +3509,7 @@ impl FilterExpr {
                     (contains_per_face(word, *field, crate::lower_name(card, strings)), contains_per_face(word, *field, &own.lower))
                 }
                 Reading::Regex(TextField::NameLower, regex) => (
-                    regex_matches_face_split(regex, TextField::NameLower, crate::lower_name(card, strings)),
+                    own_only || regex_matches_face_split(regex, TextField::NameLower, crate::lower_name(card, strings)),
                     regex_matches_face_split(regex, TextField::NameLower, &own.lower),
                 ),
                 Reading::Contains(field, word) => {
@@ -3490,37 +3519,46 @@ impl FilterExpr {
                         faces.iter().any(|t| t.contains(word)),
                     )
                 }
-                Reading::Regex(field, regex) => (
-                    card_text(TextSearchField::OracleTextLower).is_some_and(|s| regex_matches_face_split(regex, *field, s)),
-                    own.oracle.iter().any(|t| regex.is_match(t)),
-                ),
+                Reading::Regex(field, regex) => {
+                    let (search, faces) = match field {
+                        TextField::FullOracleTextLower => (TextSearchField::FullOracleTextLower, &own.full_oracle),
+                        _ => (TextSearchField::OracleTextLower, &own.oracle),
+                    };
+                    (
+                        card_text(search).is_some_and(|s| own_only || regex_matches_faces(regex, *field, s, card, strings)),
+                        faces.iter().zip(&own.self_names).any(|(t, names)| regex_matches_named(regex, t, names)),
+                    )
+                }
             };
-            let key = (u32::from(card.card_name_id), cid);
+            let key = (u128::from(card.oracle_id), cid);
             match (card_hit, own_hit) {
                 (false, true) => gain.push(key),
                 (true, false) => lose.push(key),
+                (true, true) if own_only => {
+                    lose.push(key);
+                    gain.push(key);
+                }
                 _ => {}
             }
         }
         if gain.is_empty() && lose.is_empty() {
             return;
         }
-        let set = |pairs: &[(u32, u32)]| {
-            let mut name_ids: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+        let set = |pairs: &[(u128, u32)]| {
+            let mut oracle_ids: Vec<u128> = pairs.iter().map(|p| p.0).collect();
             let mut cids: Vec<u32> = pairs.iter().map(|p| p.1).collect();
-            name_ids.sort_unstable();
-            name_ids.dedup();
+            oracle_ids.sort_unstable();
             cids.sort_unstable();
-            FilterExpr::PrintsOwnIn { name_ids, cids }
+            FilterExpr::PrintsOwnIn { oracle_ids, cids }
         };
         let mut tree = std::mem::replace(self, FilterExpr::True);
         if !lose.is_empty() {
-            tree = FilterExpr::And(vec![tree, FilterExpr::Not(Box::new(set(&lose)))]);
+            tree = FilterExpr::And(vec![FilterExpr::Not(Box::new(set(&lose))), tree]);
         }
         *self = if gain.is_empty() { tree } else { FilterExpr::Or(vec![tree, set(&gain)]) };
     }
 
-    pub(crate) fn bind_type_lines(&mut self, idx: &rkyv::Archived<TypeLineIndex>, strings: &AStrings) {
+    pub(crate) fn bind_type_lines(&mut self, idx: &rkyv::Archived<TypeLineIndex>, strings: &AStrings, reach: Option<&LangReach>) {
         // MEASUREMENT ESCAPE HATCH, the same shape as CARD_ENGINE_MAX_NARROW_FRACTION and there
         // for the same reason: the gate's ratios only mean something if the unnarrowed state can
         // be measured too. With this set, `t:` keeps its (correct) substring semantics and falls
@@ -3532,10 +3570,10 @@ impl FilterExpr {
         match self {
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 for c in children.iter_mut() {
-                    c.bind_type_lines(idx, strings);
+                    c.bind_type_lines(idx, strings, reach);
                 }
             }
-            FilterExpr::Not(inner) => inner.bind_type_lines(idx, strings),
+            FilterExpr::Not(inner) => inner.bind_type_lines(idx, strings, reach),
             FilterExpr::TypeLineContains { .. } | FilterExpr::TextRegex { field: TextField::TypeLine, .. } => {
                 // The literal scans the index's lowercased copies with a SIMD `memmem`; a user's
                 // own `t:/…/` runs against the original line, where its pattern's own case
@@ -3573,9 +3611,14 @@ impl FilterExpr {
                             idx.lower.get(d).is_some_and(|l| type_word_match(l.as_bytes(), &finder, needle.len()))
                         })
                     }
-                    FilterExpr::TextRegex { regex, .. } => {
-                        scan(idx, |_, gid| str_at(strings, gid).is_some_and(|s| regex.is_match(s)))
-                    }
+                    FilterExpr::TextRegex { regex, .. } => scan(idx, |d, gid| {
+                        // A line no card of the pinned language prints is not asked — see `LangReach`.
+                        let reached = reach.is_none_or(|r| {
+                            let (lo, hi) = (u32::from(idx.offsets[d]) as usize, u32::from(idx.offsets[d + 1]) as usize);
+                            idx.card_indices[lo..hi].iter().any(|c| r.has_card(u32::from(*c)))
+                        });
+                        reached && str_at(strings, gid).is_some_and(|s| regex.is_match(s))
+                    }),
                     _ => unreachable!("guarded by the match arm above"),
                 };
                 *self = FilterExpr::TypeLineMatch { gids, line_ids };
@@ -3941,20 +3984,34 @@ impl FilterExpr {
     /// so answering with the FIRST is a sound (superset) narrowing either way. `lang:any`
     /// requires nothing.
     pub(crate) fn required_lang_value(&self) -> Option<&str> {
-        fn leaf(f: &FilterExpr) -> Option<&str> {
-            match f {
-                FilterExpr::LangMatch { value, any: false, .. } => Some(value.as_str()),
-                _ => None,
-            }
+        match self.required_lang()? {
+            FilterExpr::LangMatch { value, .. } => Some(value.as_str()),
+            _ => None,
         }
+    }
+
+    /// [`Self::required_lang_value`]'s leaf itself, for a caller that has a row to ask it about.
+    pub(crate) fn required_lang(&self) -> Option<&FilterExpr> {
         // THROUGH NESTED Ands (LOCAL PATCH, Cloudflare port): the router sends `AND(<the user's
         // tree>, NOT is:extra, NOT is:variation)`, so `lang:ja t:goblin` arrives with its language
         // one And down — where a direct-conjunct test never saw it, every `lang:` search verified
         // the whole corpus instead of the language's cards, and `graft_printed_text` read `Rhilex
         // lang:en` as unpinned. A conjunct of a conjunct still constrains every match.
         match self {
-            FilterExpr::And(children) => children.iter().find_map(FilterExpr::required_lang_value),
-            other => leaf(other),
+            FilterExpr::And(children) => children.iter().find_map(FilterExpr::required_lang),
+            leaf @ FilterExpr::LangMatch { any: false, .. } => Some(leaf),
+            _ => None,
+        }
+    }
+
+    /// Whether any regex in this tree runs on the backtracking engine, the only one that can be
+    /// refused — what makes a `LangReach` worth building.
+    pub(crate) fn has_backtracking_regex(&self) -> bool {
+        match self {
+            FilterExpr::And(children) | FilterExpr::Or(children) => children.iter().any(FilterExpr::has_backtracking_regex),
+            FilterExpr::Not(inner) => inner.has_backtracking_regex(),
+            FilterExpr::TextRegex { regex, .. } => regex.is_backtracking(),
+            _ => false,
         }
     }
 
@@ -4194,8 +4251,8 @@ impl FilterExpr {
                 tri_bool(crate::divergent_of(card, p).is_some())
             }
 
-            FilterExpr::PrintsOwnIn { name_ids, .. } => {
-                if name_ids.binary_search(&u32::from(card.card_name_id)).is_err() {
+            FilterExpr::PrintsOwnIn { oracle_ids, .. } => {
+                if oracle_ids.binary_search(&u128::from(card.oracle_id)).is_err() {
                     return Tri::False;
                 }
                 match printing {
@@ -5528,7 +5585,8 @@ thread_local! {
 /// Run `test` over the printing's printed `field` as Scryfall shows it, LOWERCASED (and `æ`-folded
 /// when `fold_ae`, as the English type line and rules text are): the top-level value, else the
 /// faces' joined by `sep`. A NAME face Scryfall left unlocalized reads its English name — the
-/// importer's rule for `printed_name_folded`, so a prepare-layout printing still has a whole name;
+/// importer's rule for `printed_name_folded`, so a prepare-layout printing still has a whole name —
+/// off the faces THIS printing prints, which on a reversible one are not the card's (`divergent_of`);
 /// a type line or text face it left out reads empty, since the English leaf beside this one already
 /// answers for the English text. False when no face prints the field at all.
 fn printed_lower(
@@ -5580,7 +5638,8 @@ fn printed_lower(
                     }
                     push(str_at(strings, face_id(f)).unwrap_or_else(|| match field {
                         PrintedField::Name => {
-                            card.faces.get(i).and_then(|o| str_at(strings, u32::from(o.card_name_id))).unwrap_or("")
+                            let own = crate::divergent_of(card, p).map_or(&card.faces, |d| &d.faces);
+                            own.get(i).and_then(|o| str_at(strings, u32::from(o.card_name_id))).unwrap_or("")
                         }
                         PrintedField::TypeLine | PrintedField::Text => "",
                     }));
