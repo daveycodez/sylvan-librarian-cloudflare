@@ -11,6 +11,7 @@ import {
 	parseScryfallQueryDeferringTags,
 	QueryBudgetExceeded,
 	type TagAliasTables,
+	type TagSpellings,
 } from "../parser";
 
 export interface WireParser {
@@ -39,7 +40,10 @@ export interface WireParser {
 		 */
 		options?: LexOptions,
 	): Pick<DeferredTagParse, "directives" | "warnings"> & {
-		resolveTree(loadTagAliases: () => Promise<TagAliasTables>): Promise<unknown>;
+		resolveTree(
+			loadTagAliases: () => Promise<TagAliasTables>,
+		): Promise<{ tree: unknown; spellings: TagSpellings | null }>;
+		respell(spellings: TagSpellings): unknown;
 		/**
 		 * The `field:/regex/` leaves the rewrite lowered to plain substrings — the one parse fact
 		 * the wire tree cannot carry, and the compat route's `include_extras` auto-enable needs in

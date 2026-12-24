@@ -152,33 +152,6 @@ describe("the isolate loader", () => {
 		expect((await liveTagAliases(env, manifestOf("2000"))).oracle.has("new-alias")).toBe(true);
 	});
 
-	test("the last TWO builds stay read, for the minutes the router and the objects are on different ones", async () => {
-		const kv = new FakeKV();
-		const env = envOf(kv);
-		for (const build of ["1000", "2000", "3000"]) kv.put(tagAliasesKey(5, build), VALUE);
-		const read = (build: string) => liveTagAliases(env, manifestOf(build));
-		const [router, objects] = [await read("1000"), await read("2000")];
-		for (let i = 0; i < 3; i++) {
-			expect(await read("1000")).toBe(router);
-			expect(await read("2000")).toBe(objects);
-		}
-		expect(kv.reads.length).toBe(2);
-		// A third takes the oldest one's place, so an isolate never holds more than two.
-		await read("3000");
-		expect(await read("2000")).toBe(objects);
-		expect(kv.reads.length).toBe(3);
-		await read("1000");
-		expect(kv.reads.length).toBe(4);
-	});
-
-	test("two builds' first reads side by side: each is shared, neither takes the other's place", async () => {
-		const kv = new FakeKV();
-		for (const build of ["1000", "2000"]) kv.put(tagAliasesKey(5, build), VALUE);
-		const [a, , c] = await Promise.all(["1000", "2000", "1000"].map((b) => liveTagAliases(envOf(kv), manifestOf(b))));
-		expect(kv.reads.length).toBe(2);
-		expect(a).toBe(c as NonNullable<typeof c>);
-	});
-
 	test("a build without a map resolves nothing, and the isolate stops asking", async () => {
 		const kv = new FakeKV();
 		let reads = 0;

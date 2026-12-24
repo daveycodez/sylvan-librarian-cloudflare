@@ -19,6 +19,7 @@ import {
 	parseScryfallQueryDeferringTags,
 	parseScryfallQueryWithDirectives,
 	type TagAliasTables,
+	type TagSpellings,
 } from "../../src/parser";
 import { SCRYFALL_LEX } from "../../src/routes/scryfall-compat/query-terms";
 
@@ -44,6 +45,9 @@ const TAG_QUERIES = [
 	"art:blackbeard",
 	"-art:blackbeard",
 	"art>blackbeard",
+	// Two tags a hyphen apart share it, and one of them is the spelling itself.
+	"art:aura",
+	"art:au-ra",
 	"otag!=reanimate-copy",
 	"t:elf (c:g or (cmc<3 -otag:reanimate-copy))",
 	"otag:reanimate-copy otag:reanimate-copy art:flames",
@@ -98,8 +102,8 @@ async function both(query: string, options: LexOptions | undefined, tables: TagA
 	let parsed: ReturnType<typeof parseScryfallQueryDeferringTags> | undefined;
 	try {
 		parsed = parseScryfallQueryDeferringTags(query, options);
-		const { resolveTree, ...rest } = parsed;
-		const tree = await resolveTree(async () => {
+		const { resolveTree, respell: _, ...rest } = parsed;
+		const { tree } = await resolveTree(async () => {
 			loads++;
 			return tables;
 		});
@@ -174,14 +178,35 @@ test("the map really decides these trees: the same queries under no tables read 
 	expect((await both("is:fetchland", undefined, renamed)).deferred).toContain('"fetch-lands"');
 });
 
+test("a tree written again with another build's spellings is the tree that build's map writes", async () => {
+	const renamed = new Map([...FIXTURE.oracle, ["reanimate-copy", "renamed"], ["cycle-fetchland", "renamed-too"]]);
+	const groups = FIXTURE.foldGroups as NonNullable<TagAliasTables["foldGroups"]>;
+	const other: TagAliasTables = {
+		oracle: renamed,
+		art: new Map([...FIXTURE.art, ["flames", "renamed"]]),
+		foldGroups: { ...groups, art: new Map([...groups.art, ["blackbeard", ["black-beard", "third", "fourth"]]]) },
+	};
+	let changed = 0;
+	for (const query of TAG_QUERIES) {
+		const parsed = parseScryfallQueryDeferringTags(query);
+		const mine = await parsed.resolveTree(async () => FIXTURE);
+		const theirs = await parseScryfallQueryDeferringTags(query).resolveTree(async () => other);
+		const again = canonicalStringify(parsed.respell(theirs.spellings as TagSpellings));
+		expect({ query, again }).toEqual({ query, again: canonicalStringify(theirs.tree) });
+		if (again !== canonicalStringify(mine.tree)) changed++;
+	}
+	expect(changed).toBeGreaterThan(10);
+});
+
 test("queries that wait at the same time each resolve through their own build's map", async () => {
 	const gates: (() => void)[] = [];
-	const slugOf = (slug: string) => {
+	const slugOf = async (slug: string) => {
 		const tables: TagAliasTables = { oracle: new Map([["x", slug]]), art: new Map() };
-		return parseScryfallQueryDeferringTags("otag:x").resolveTree(async () => {
+		const { tree } = await parseScryfallQueryDeferringTags("otag:x").resolveTree(async () => {
 			await new Promise<void>((resolve) => gates.push(resolve));
 			return tables;
 		});
+		return tree;
 	};
 	const first = slugOf("build-one");
 	const second = slugOf("build-two");
@@ -199,5 +224,8 @@ test("what the load rejects with is what the tree rejects with, and only for a t
 		throw new Error("no manifest");
 	};
 	await expect(parseScryfallQueryDeferringTags("otag:ramp").resolveTree(down)).rejects.toThrow("no manifest");
-	expect(await parseScryfallQueryDeferringTags("bolt").resolveTree(down)).toEqual(parseScryfallQuery("bolt"));
+	expect(await parseScryfallQueryDeferringTags("bolt").resolveTree(down)).toEqual({
+		tree: parseScryfallQuery("bolt"),
+		spellings: null,
+	});
 });

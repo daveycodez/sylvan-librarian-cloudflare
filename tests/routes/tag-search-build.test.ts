@@ -3,17 +3,19 @@
 // A publish writes the manifest and then tells the objects, and the router's own copy of the
 // manifest is minutes old on top, so either side can be ahead. Tags are resolved through ONE build's
 // alias map before the search is asked, and a tag that changed its spelling between the builds
-// matches nothing on the other. Every reply names the build it was answered from, and the search is
-// asked once more, spelled for it, only when that changes the query.
+// matches nothing on the other. The object that answers checks the tags it was sent against its own
+// build, and the search is asked once more only when it corrects one of them.
 //
-// The real routes, PartitionedEngine, RemoteEngine and alias loader, over fake engine objects that
-// hold the tag under their OWN build's spelling alone.
+// The real routes, PartitionedEngine, RemoteEngine, alias loader and tag check, over fake engine
+// objects that hold the tag under their OWN build's spelling alone.
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { PartitionedEngine } from "../../src/engine/partitioned-engine";
-import { RemoteEngine } from "../../src/engine/remote-engine";
+import { RemoteEngine, tagCheckOf } from "../../src/engine/remote-engine";
+import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
 import { forgetLiveTagAliases, tagAliasesKey, tagAliasesOf } from "../../src/engine/tag-aliases";
-import type { Env, StoreManifest } from "../../src/engine/types";
+import { checkTagSpellings, encodeTagCheck } from "../../src/engine/tag-check";
+import type { Env, StoreManifest, TagQuery, WireTagSpellings } from "../../src/engine/types";
 import type { RouteContext } from "../../src/routes/registry";
 import { FakeKV, FIXTURE_CARDS, makeCtx, testDispatch } from "./harness";
 
@@ -28,12 +30,19 @@ const MAPS: Record<string, string> = {
 };
 const ORACLE_ID = "aaaaaaaa-0000-4000-8000-000000000001";
 
+/** What the Worker reads, and what the objects do. */
 let kv: FakeKV;
+let objectKv: FakeKV;
+const key = (build: string) => tagAliasesKey(ARCHIVE_FORMAT_VERSION, build);
 let warn: ReturnType<typeof spyOn>;
 beforeEach(() => {
 	forgetLiveTagAliases();
 	kv = new FakeKV();
-	for (const [build, map] of Object.entries(MAPS)) kv.put(tagAliasesKey(5, build), map);
+	objectKv = new FakeKV();
+	for (const [build, map] of Object.entries(MAPS)) {
+		kv.put(key(build), map);
+		objectKv.put(key(build), map);
+	}
 	warn = spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => {
@@ -47,7 +56,7 @@ const manifestOf = (builtAt: string) =>
 		built_at: builtAt,
 		card_count: 40,
 		printing_count: 100,
-		format_version: 5,
+		format_version: ARCHIVE_FORMAT_VERSION,
 		store_bytes: 1000,
 		chunk_count: N,
 		partition_count: N,
@@ -62,31 +71,36 @@ const manifestOf = (builtAt: string) =>
 	}) as unknown as StoreManifest;
 
 /** A request routed on build `router`, whose objects answer from `objects` (one per call, the last
- * repeating); null is an object of a deploy that does not name its build. */
+ * repeating); null is an object of a deploy that does not check tags. */
 function region(router: string, ...objects: (string | null)[]) {
 	const calls: { call: string; tree: string; opts: Record<string, unknown> }[] = [];
-	/** The builds whose map was asked for, undefined being the router's own. */
-	const mapsAsked: (string | undefined)[] = [];
 	let cancelled = 0;
 	let sparse = false;
-	const answer = (call: string, opts: Record<string, unknown>) => {
+	const answer = async (call: string, opts: Record<string, unknown>) => {
 		const build = objects[Math.min(calls.length, objects.length - 1)] as string | null;
 		const tree = String(opts.filterTreeJson ?? "");
 		// What crosses to the object is data: a function would fail the call in production.
 		structuredClone(opts);
 		calls.push({ call, tree, opts });
-		if (call === "random" && sparse) return { build, cards: [], riders: { answeredBuild: build } };
+		const spellings = opts.tagSpellings as WireTagSpellings | undefined;
+		// An object is another isolate: it neither fills the Worker's alias cache nor reads from it.
+		forgetLiveTagAliases();
+		const objectEnv = { STORE_KV: objectKv } as unknown as Env;
+		const tagCheck = build && spellings && (await checkTagSpellings(objectEnv, spellings, build));
+		forgetLiveTagAliases();
+		const riders = tagCheck ? { tagCheck } : {};
+		if (call === "random" && sparse) return { cards: [], riders };
 		const asked = tree.match(/copy-from-graveyard|reanimate-copy/)?.[0];
 		const cards = asked === undefined || asked === SLUG[build ?? OLD] ? [FIXTURE_CARDS[0]] : [];
-		return { build, cards, riders: build === null ? {} : { answeredBuild: build } };
+		return { cards, riders };
 	};
 	const json = (call: string) => async (opts: Record<string, unknown>) => {
-		const { cards, riders } = answer(call, opts);
+		const { cards, riders } = await answer(call, opts);
 		const cardsBytes = new TextEncoder().encode(JSON.stringify(cards));
 		return { totalCards: cards.length, cardsBytes, rowCount: cards.length, ...riders };
 	};
 	const objectsOf = (call: string) => async (opts: Record<string, unknown>) => {
-		const { cards, riders } = answer(call, opts);
+		const { cards, riders } = await answer(call, opts);
 		return { totalCards: cards.length, cards, ...riders };
 	};
 	const stub = {
@@ -96,12 +110,12 @@ function region(router: string, ...objects: (string | null)[]) {
 		gatherSearchAsJson: json("gather"),
 		scryfallSearch: json("pinned"),
 		gatherScryfallSearch: json("gather"),
-		randomCardsAsJson: (_n: number, _f: string[], _s: string, filterTreeJson: string) =>
-			json("random")({ filterTreeJson }),
+		randomCardsAsJson: (_n: number, _f: string[], _s: string, filterTreeJson: string, tagSpellings?: unknown) =>
+			json("random")({ filterTreeJson, ...(tagSpellings === undefined ? {} : { tagSpellings }) }),
 		typeAndKeywordCounts: async () => ({ types: {}, keywords: {}, setsWithExtras: [] }),
 		fetch: async (request: Request) => {
 			const body = (await request.json()) as { call: string; opts: Record<string, unknown> };
-			const { build, cards } = answer(body.call === "cards" ? "pinned" : "gather", body.opts);
+			const { cards, riders } = await answer(body.call === "cards" ? "pinned" : "gather", body.opts);
 			const text = JSON.stringify({ total_cards: cards.length });
 			const stream = new ReadableStream({
 				pull(controller) {
@@ -114,7 +128,7 @@ function region(router: string, ...objects: (string | null)[]) {
 			});
 			return new Response(stream, {
 				status: cards.length > 0 ? 200 : 404,
-				headers: build === null || body.opts.nameBuild !== true ? {} : { "x-answered-build": build },
+				headers: riders.tagCheck === undefined ? {} : { "x-tag-check": encodeTagCheck(riders.tagCheck) },
 			});
 		},
 	};
@@ -127,13 +141,10 @@ function region(router: string, ...objects: (string | null)[]) {
 	const env = { STORE_KV: kv } as unknown as Env;
 	const ctx: RouteContext = {
 		...makeCtx({ engine: engine as never }),
-		tagAliases: (builtAt) => {
-			mapsAsked.push(builtAt);
-			return tagAliasesOf(env, builtAt === undefined ? manifest : { format_version: 5, built_at: builtAt });
-		},
+		tagAliases: () => tagAliasesOf(env, manifest),
 	};
 	const get = (url: string) => testDispatch(ctx, url);
-	return { get, calls, engine, mapsAsked, cancelled: () => cancelled, drawsNothing: () => (sparse = true) };
+	return { get, calls, engine, cancelled: () => cancelled, drawsNothing: () => (sparse = true) };
 }
 
 /** How many cards a surface's reply shows, from its own body. */
@@ -165,19 +176,20 @@ for (const [name, url] of SURFACES) {
 					const { get, calls } = region(router, objects);
 					const res = await get(url(q));
 					expect({ q, cards: await shown(name, res) }).toEqual({ q, cards: 1 });
-					expect(res.headers.get("x-answered-build")).toBeNull();
+					expect(res.headers.get("x-tag-check")).toBeNull();
 					expect(calls.length).toBe(2);
 					expect(calls[0]?.tree).toContain(SLUG[router] as string);
 					expect(calls[1]?.tree).toContain(SLUG[objects] as string);
 					// The second is the first with the spelling changed and nothing else.
 					expect(calls[1]?.tree).toBe(calls[0]?.tree.replaceAll(SLUG[router] as string, SLUG[objects] as string));
 				}
-				// Two maps read, once each, however many searches: the isolate keeps both.
-				expect(kv.reads.toSorted()).toEqual([tagAliasesKey(5, OLD), tagAliasesKey(5, NEW)]);
+				// The Worker reads the map of its own build and never the other: that one is the objects' to read.
+				expect([...new Set(kv.reads)]).toEqual([key(router)]);
+				expect([...new Set(objectKv.reads)]).toEqual([key(objects)]);
 			});
 		}
 
-		test("asked once: the same build, an unchanged tag, no tag term, an object that names no build", async () => {
+		test("asked once: the same build, an unchanged tag, no tag term, an object that checks nothing", async () => {
 			for (const [q, router, object] of [
 				["otag:reanimate-copy", NEW, NEW],
 				["art:flames", OLD, NEW],
@@ -193,7 +205,7 @@ for (const [name, url] of SURFACES) {
 		});
 
 		test("the map of the build that answered cannot be read: its answer stands, no error", async () => {
-			kv.failOn.add(tagAliasesKey(5, NEW));
+			objectKv.failOn.add(key(NEW));
 			const { get, calls } = region(OLD, NEW);
 			const res = await get(url("t:elf or art:flames"));
 			expect(await shown(name, res)).toBe(1);
@@ -214,8 +226,8 @@ for (const [name, url] of SURFACES) {
 		});
 
 		test("a second answer that cannot be checked is refused too: the tag is known to be spelled two ways", async () => {
-			// An object of the deploy before, which names no build; and a third build whose map does not read.
-			kv.failOn.add(tagAliasesKey(5, "3000"));
+			// An object of the deploy before, which checks nothing; and a third build whose map does not read.
+			objectKv.failOn.add(key("3000"));
 			SLUG["3000"] = SLUG[OLD] as string;
 			for (const second of [null, "3000"]) {
 				const { get, calls, cancelled } = region(OLD, NEW, second);
@@ -228,43 +240,75 @@ for (const [name, url] of SURFACES) {
 		});
 
 		test("a second answer from a third build stands when the tag is spelled the same there", async () => {
-			kv.put(tagAliasesKey(5, "3000"), MAPS[NEW] as string);
+			objectKv.put(key("3000"), MAPS[NEW] as string);
 			SLUG["3000"] = SLUG[NEW] as string;
 			const { get, calls } = region(OLD, NEW, "3000");
 			expect(await shown(name, await get(url("otag:reanimate-copy")))).toBe(1);
 			expect(calls.length).toBe(2);
 		});
 
-		test("a map that cannot be read is read once for the build that also answered", async () => {
-			kv.failOn.add(tagAliasesKey(5, OLD));
+		test("a map that cannot be read is read once, by the Worker, when that build also answered", async () => {
+			kv.failOn.add(key(OLD));
 			const { get, calls } = region(OLD, OLD);
 			await (await get(url("otag:reanimate-copy"))).text();
-			expect(kv.reads).toEqual([tagAliasesKey(5, OLD)]);
+			expect(kv.reads).toEqual([key(OLD)]);
+			expect(objectKv.reads).toEqual([]);
 			const searches = name === "/cards/random" ? calls.filter((c) => c.call === "random") : calls;
 			expect(searches.length).toBe(1);
 		});
 	});
 }
 
-test("the answering build's unreadable map is read once a request, however many searches that makes", async () => {
-	kv.failOn.add(tagAliasesKey(5, NEW));
-	const { get, calls, drawsNothing } = region(OLD, NEW);
+/** `/cards/random` for a tag so rare that the sampled partition holds none: sample, count, draw. */
+async function rareDraw(q: string, router: string, ...objects: (string | null)[]) {
+	const { get, calls, drawsNothing } = region(router, ...objects);
 	drawsNothing();
-	const url = "/cards/random?q=art%3Aflames";
-	expect((await get(url)).status).toBe(200);
-	expect(calls.map((c) => c.call)).toEqual(["random", "gather", "gather"]);
-	expect(kv.reads).toEqual([tagAliasesKey(5, OLD), tagAliasesKey(5, NEW)]);
-	// The next request asks again: a fault is not remembered past the one that met it.
-	await get(url);
-	expect(kv.reads.slice(2)).toEqual([tagAliasesKey(5, NEW)]);
+	const res = await get(`/cards/random?q=${encodeURIComponent(q)}`);
+	return { status: res.status, cache: res.headers.get("cache-control"), calls: calls.map((c) => c.call) };
+}
+
+test("a rare random draw keeps the spelling its sample was corrected to", async () => {
+	expect(await rareDraw("otag:reanimate-copy", OLD, NEW)).toMatchObject({
+		status: 200,
+		calls: ["random", "random", "gather", "gather"],
+	});
 });
 
 test("a rare random draw whose every step meets another build is each asked twice, and no more", async () => {
-	const { get, calls, drawsNothing } = region(OLD, NEW, NEW, OLD, OLD, NEW, NEW);
-	drawsNothing();
-	expect((await get("/cards/random?q=otag%3Areanimate-copy")).status).toBe(200);
-	expect(calls.map((c) => c.call)).toEqual(["random", "random", "gather", "gather", "gather", "gather"]);
-	expect(kv.reads.toSorted()).toEqual([tagAliasesKey(5, OLD), tagAliasesKey(5, NEW)]);
+	expect(await rareDraw("otag:reanimate-copy", OLD, NEW, NEW, OLD, OLD, NEW, NEW)).toMatchObject({
+		status: 200,
+		calls: ["random", "random", "gather", "gather", "gather", "gather"],
+	});
+	expect(kv.reads).toEqual([key(OLD)]);
+});
+
+test("once a tag is known to be spelled two ways, a later step that cannot be checked is refused, not a 404", async () => {
+	SLUG["3000"] = SLUG[NEW] as string;
+	objectKv.failOn.add(key("3000"));
+	for (const unchecked of [null, "3000"]) {
+		// The count, then the draw, answered by an object that says nothing of its tags.
+		for (const [objects, calls] of [
+			[
+				[OLD, OLD, unchecked],
+				["random", "random", "gather"],
+			],
+			[
+				[OLD, OLD, OLD, unchecked],
+				["random", "random", "gather", "gather"],
+			],
+		] as const) {
+			expect(await rareDraw("otag:reanimate-copy", NEW, ...objects)).toEqual({
+				status: 503,
+				cache: "no-cache",
+				calls: [...calls],
+			});
+		}
+	}
+	// With nothing found renamed, the same objects are believed, as every answer was before the check.
+	expect(await rareDraw("art:flames", NEW, OLD, null)).toMatchObject({
+		status: 200,
+		calls: ["random", "gather", "gather"],
+	});
 });
 
 test("a search pinned to one partition is asked again of that partition, not gathered", async () => {
@@ -276,20 +320,12 @@ test("a search pinned to one partition is asked again of that partition, not gat
 	expect(engine.partitionCalls).toBe(2);
 });
 
-test("an answer from the build the query was spelled for is not spelled again to find that out", async () => {
-	for (const [, url] of SURFACES) {
-		const { get, mapsAsked } = region(NEW, NEW);
-		await get(url("otag:reanimate-copy"));
-		expect(mapsAsked).toEqual([undefined]);
-	}
-});
-
 test("the page that is not used is cancelled, and the log names both builds", async () => {
 	const { get, cancelled } = region(OLD, NEW);
 	await get("/cards/search?q=otag%3Areanimate-copy");
 	expect(cancelled()).toBe(1);
 	expect(warn.mock.calls.map((c: unknown[]) => String(c[0]))).toEqual([
-		expect.stringMatching(/answered from build 2000.*router on 1000.*asking once more/),
+		expect.stringMatching(/spelled for build 1000 was answered from build 2000.*asking once more/),
 	]);
 });
 
@@ -304,44 +340,48 @@ test("an ordinary search asks for nothing new, so its request is the one it alwa
 	for (const [, url] of SURFACES) {
 		const { get, calls } = region(OLD, NEW);
 		await get(url("t:elf"));
-		for (const { opts } of calls) expect(opts).not.toHaveProperty("nameBuild");
+		for (const { opts } of calls) expect(opts).not.toHaveProperty("tagSpellings");
 	}
 });
 
-test("the check itself is never sent to an engine object", async () => {
+test("what the route keeps of a tag search is never sent to an engine object", async () => {
 	for (const [, url] of SURFACES) {
 		const { get, calls } = region(OLD, NEW);
 		await get(url("otag:reanimate-copy"));
-		for (const { opts } of calls) expect(opts).not.toHaveProperty("treeForBuild");
+		for (const { opts } of calls) expect(opts).not.toHaveProperty("tagQuery");
 	}
 });
 
-test("two searches in flight on one engine are each held to their own answer's build", async () => {
-	const { engine } = region(OLD, NEW, OLD);
+test("two searches in flight on one engine are each held to their own answer's check", async () => {
+	const { engine } = region(OLD, NEW, OLD, NEW);
 	const heard: string[][] = [[], []];
-	const ask = (i: number) =>
-		engine.searchCardsAsJson(
-			{
-				filterTreeJson: "{}",
-				unique: "card",
-				orderby: "name",
-				limit: 1,
-				offset: 0,
-				fields: [],
-				treeForBuild: async (build: string) => {
-					heard[i]?.push(build);
-					return null;
-				},
-			} as never,
-			"rows",
-		);
+	const ask = (i: number) => {
+		const tagQuery: TagQuery = {
+			spellings: { build: OLD, oracle: [{ slug: "reanimate-copy", to: [SLUG[OLD] as string] }], art: [] },
+			renamed: false,
+			respell: async (check) => {
+				heard[i]?.push(check.build);
+				tagQuery.spellings = check;
+				return "{}";
+			},
+		};
+		const opts = { filterTreeJson: "{}", unique: "card", orderby: "name", limit: 1, offset: 0, fields: [], tagQuery };
+		return engine.searchCardsAsJson(opts as never, "rows");
+	};
 	await Promise.all([ask(0), ask(1)]);
-	expect(heard).toEqual([[NEW], [OLD]]);
+	expect(heard).toEqual([[NEW], []]);
 });
 
-test("a random draw that falls back to counting keeps the spelling its sample was corrected to", async () => {
-	const { get, calls, drawsNothing } = region(OLD, NEW);
-	drawsNothing();
-	expect((await get("/cards/random?q=otag%3Areanimate-copy")).status).toBe(200);
-	expect(calls.map((c) => c.call)).toEqual(["random", "random", "gather", "gather"]);
+test("an answer keeps its own check after others have arrived on the same engine", async () => {
+	const checks = [OLD, NEW].map((build) => ({ build, oracle: [{ slug: "x", to: [build] }], art: [] }));
+	const replies = [...checks, undefined];
+	const searchCardsAsJson = async () => {
+		const tagCheck = replies.shift();
+		return { totalCards: 0, cardsBytes: new Uint8Array(), rowCount: 0, ...(tagCheck && { tagCheck }) };
+	};
+	const engine = new RemoteEngine({ searchCardsAsJson } as never, "wnam");
+	const answers = [];
+	for (let i = 0; i < 3; i++) answers.push(await engine.searchCardsAsJson({} as never, "rows"));
+	expect(answers.map(tagCheckOf)).toEqual([...checks, undefined]);
+	for (const answer of answers) expect(answer).not.toHaveProperty("tagCheck");
 });

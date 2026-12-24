@@ -179,7 +179,8 @@ export function slugifyTag(val: string): string {
  * the map has to name the slugs the store actually carries — so the route reads them for the
  * build it is about to query and hands them to the parse (`withTagAliases`). A parse without
  * tables resolves nothing, which is exactly a plain-slug query — and most queries name no tag at
- * all, so the route asks which kind it has first (`tagAliasProbe`) and reads nothing for those.
+ * all, so the route asks which kind it has first (parseScryfallQueryDeferringTags) and reads nothing
+ * for those.
  */
 export interface TagAliasTables {
 	readonly oracle: ReadonlyMap<string, string>;
@@ -199,49 +200,51 @@ export interface TagAliasTables {
 /** No aliases: every tag spelling is taken as the slug it is typed as. */
 export const EMPTY_TAG_ALIASES: TagAliasTables = { oracle: new Map(), art: new Map() };
 
-/** The tables the current parse resolves through. A parse is synchronous end to end, so the
- * scope set by `withTagAliases` cannot interleave with another request's. */
-let activeTagAliases: TagAliasTables = EMPTY_TAG_ALIASES;
+/** What a slugified tag of either dump selects: usually one slug (see resolveTagSlugs). */
+export type TagLookup = (kind: "oracle" | "art", slug: string) => string[];
+
+const lookupIn =
+	(tables: TagAliasTables): TagLookup =>
+	(kind, slug) =>
+		resolveTagSlugs(slug, tables[kind], tables.foldGroups?.[kind]);
+
+/** What the current parse resolves its tags with; as typed, by default. A parse is synchronous end to
+ * end, so the scope set by `withTagLookup` cannot interleave with another request's. */
+let activeTagLookup: TagLookup = (_kind, slug) => [slug];
 
 /**
  * Run `fn` — a whole synchronous parse, `toJson()` included, since the comparison keys are
- * computed there — with `tables` as the alias maps its tag terms resolve through. `undefined`
- * keeps whatever is active (the empty tables unless a caller up the stack set some).
+ * computed there — with its tag terms resolved by `lookup`.
  */
-export function withTagAliases<T>(tables: TagAliasTables | undefined, fn: () => T): T {
-	if (tables === undefined) return fn();
-	const previous = activeTagAliases;
-	activeTagAliases = tables;
+export function withTagLookup<T>(lookup: TagLookup, fn: () => T): T {
+	const previous = activeTagLookup;
+	activeTagLookup = lookup;
 	try {
 		return fn();
 	} finally {
-		activeTagAliases = previous;
+		activeTagLookup = previous;
 	}
 }
 
-/**
- * Empty tables that remember whether a serialization CONSULTED them. A tree written under these
- * without consulting them is the tree any tables would have written, so its query needs no map.
- *
- * The question is asked of the lookup itself rather than of the query's text or a second walk over
- * its nodes, because only the lookup knows: `is:fetchland` reaches a tag column with no `otag:` in
- * sight, `o:"otag:ramp"` never does, `otag:/ramp/` is lowered to a tag and `otag:/^ramp/` is not.
- */
-export function tagAliasProbe(): { tables: TagAliasTables; consulted(): boolean } {
-	let consulted = false;
-	return {
-		tables: {
-			get oracle() {
-				consulted = true;
-				return EMPTY_TAG_ALIASES.oracle;
-			},
-			get art() {
-				consulted = true;
-				return EMPTY_TAG_ALIASES.art;
-			},
-		},
-		consulted: () => consulted,
-	};
+/** `withTagLookup` through a build's alias maps. `undefined` keeps whatever is active. */
+export function withTagAliases<T>(tables: TagAliasTables | undefined, fn: () => T): T {
+	return tables === undefined ? fn() : withTagLookup(lookupIn(tables), fn);
+}
+
+/** The tags of one query, each slugified spelling with the slugs it was resolved to. */
+export interface TagSpellings {
+	readonly oracle: ReadonlyMap<string, readonly string[]>;
+	readonly art: ReadonlyMap<string, readonly string[]>;
+}
+
+/** Resolve slugified tags through a build's alias maps. */
+export function spellTags(
+	slugs: { oracle: Iterable<string>; art: Iterable<string> },
+	tables: TagAliasTables,
+): TagSpellings {
+	const lookup = lookupIn(tables);
+	const spell = (kind: "oracle" | "art") => new Map([...slugs[kind]].map((slug) => [slug, lookup(kind, slug)]));
+	return { oracle: spell("oracle"), art: spell("art") };
 }
 
 /**
@@ -296,9 +299,9 @@ interface FoldedAliases {
 const foldedAliases = new WeakMap<ReadonlyMap<string, string>, FoldedAliases>();
 
 /**
- * Folded as ONE string and searched in place. An isolate does this for its first tag search and again
- * for the build a publish brings, inside a request that has 10ms of CPU: a Map filled entry by entry
- * took ~1.1ms of it, this ~0.2ms, and a lookup costs ~1.5us (Node, local, 2026-12-24).
+ * Folded as ONE string and searched in place. An isolate does this for its first tag search, inside a
+ * request that has 10ms of CPU: a Map filled entry by entry took ~1.1ms of it, this ~0.2ms, and a
+ * lookup costs ~1.5us (Node, local, 2026-12-24).
  */
 function foldAliases(aliases: ReadonlyMap<string, string>): FoldedAliases {
 	const targets = [...aliases.values()];
@@ -331,13 +334,13 @@ function foldTagAlias(slug: string, aliases: ReadonlyMap<string, string>): strin
 }
 
 /** get_oracle_tags_comparison_object(...).keys() — several slugs mean ANY of them (see toJson). */
-export function getOracleTagsComparisonKeys(val: string, tables: TagAliasTables = activeTagAliases): string[] {
-	return resolveTagSlugs(slugifyTag(val), tables.oracle, tables.foldGroups?.oracle);
+export function getOracleTagsComparisonKeys(val: string, tables?: TagAliasTables): string[] {
+	return (tables ? lookupIn(tables) : activeTagLookup)("oracle", slugifyTag(val));
 }
 
 /** get_art_tags_comparison_object(...).keys() — several slugs mean ANY of them (see toJson). */
-export function getArtTagsComparisonKeys(val: string, tables: TagAliasTables = activeTagAliases): string[] {
-	return resolveTagSlugs(slugifyTag(val), tables.art, tables.foldGroups?.art);
+export function getArtTagsComparisonKeys(val: string, tables?: TagAliasTables): string[] {
+	return (tables ? lookupIn(tables) : activeTagLookup)("art", slugifyTag(val));
 }
 
 /** get_is_tags_comparison_object(...).keys() */

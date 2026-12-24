@@ -29,6 +29,9 @@
 // fresh isolate that HAS a tag term waits for the map — the colo's copy, or one KV read — before its
 // tree is written. A search without one never asks (parser/index.ts DeferredTagParse), and every tag
 // search after the first reads the isolate's copy.
+//
+// THE WORKER READS ITS OWN BUILD'S. An engine object reads one only when it answers a tag search that
+// was spelled for another build (tag-check.ts).
 
 import { EMPTY_TAG_ALIASES, type TagAliasTables } from "../parser/card-query-nodes";
 import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";
@@ -80,8 +83,8 @@ export function parseTagAliasTables(json: string): TagAliasTables {
 		const map = (parsed as Record<string, unknown>)[name];
 		if (!map || typeof map !== "object" || Array.isArray(map))
 			throw new Error(`tag aliases: "${name}" is not an object`);
-		// The Map is built from the entries whole: filled one by one, two maps took twice the CPU of a
-		// request that has 10ms of it.
+		// The Map is built from the entries whole: filled one by one, the two maps took ~1.1ms, this
+		// ~0.5ms, of a request that has 10ms of CPU (Node, local, 2026-12-24).
 		const entries = Object.entries(map as Record<string, unknown>);
 		const bad = entries.find((entry) => typeof entry[1] !== "string");
 		if (bad !== undefined) throw new Error(`tag aliases: ${name}.${bad[0]} is not a string`);
@@ -171,27 +174,9 @@ export async function writeTagAliases(env: Env, formatVersion: number, builtAt: 
 
 /** Cached per isolate and keyed by BUILD, because the map is immutable per build — a new
  * generation is a new key, not a new value under the old one. A build with no map is remembered
- * as EMPTY so the isolate stops asking KV for it once per request.
- *
- * TWO builds, the last two read: around a publish the router is on one and the engine objects on
- * the other, and every tag search then asks for both (EngineSearchOptions.treeForBuild). With room
- * for one, each search would read both again. */
-const aliasCache = new Map<string, { tables: TagAliasTables; missAt: number | null }>();
-const ALIAS_CACHE_BUILDS = 2;
-
-/** Set `builtAt`'s entry as the newest, dropping the oldest past ALIAS_CACHE_BUILDS. */
-function keepNewest<V>(byBuild: Map<string, V>, builtAt: string, value: V): void {
-	byBuild.delete(builtAt);
-	byBuild.set(builtAt, value);
-	for (const oldest of byBuild.keys()) {
-		if (byBuild.size <= ALIAS_CACHE_BUILDS) break;
-		byBuild.delete(oldest);
-	}
-}
-
-/** The reads in flight, by build, and bounded like the cache: two builds are read side by side around a
- * publish, and a cancelled request's read never settles to take itself off. */
-const aliasLoads = new Map<string, { done: Promise<TagAliasTables> }>();
+ * as EMPTY so the isolate stops asking KV for it once per request. */
+let aliasCache: { builtAt: string; tables: TagAliasTables; missAt: number | null } | null = null;
+let aliasLoad: { builtAt: string; done: Promise<TagAliasTables> } | null = null;
 
 /**
  * How long a request waits on an alias read ANOTHER request began before reading for itself
@@ -208,10 +193,10 @@ export function setAliasJoinForTests(ms: number): void {
 
 /** Whether the isolate's copy answers for `builtAt` right now. */
 function cachedAliases(builtAt: string): TagAliasTables | null {
-	const cached = aliasCache.get(builtAt);
+	const cached = aliasCache;
 	// A published table is the build's for the isolate's life; an unpublished one is re-asked after
 	// ALIAS_MISS_RETRY_MS, since a late publish is exactly what the miss can be hiding.
-	if (cached !== undefined && (cached.missAt === null || Date.now() - cached.missAt < ALIAS_MISS_RETRY_MS)) {
+	if (cached?.builtAt === builtAt && (cached.missAt === null || Date.now() - cached.missAt < ALIAS_MISS_RETRY_MS)) {
 		return cached.tables;
 	}
 	return null;
@@ -232,36 +217,34 @@ export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 	if (!builtAt) return EMPTY_TAG_ALIASES;
 	const cached = cachedAliases(builtAt);
 	if (cached !== null) return cached;
-	const shared = aliasLoads.get(builtAt);
-	if (shared !== undefined) {
+	const shared = aliasLoad;
+	if (shared?.builtAt === builtAt) {
 		const joined = await settledWithin(shared.done, ALIAS_JOIN_MS);
 		if (joined !== null) return joined.value;
 		// Someone else may have finished, or taken the slot over, while this request waited.
 		const since = cachedAliases(builtAt);
 		if (since !== null) return since;
-		const now = aliasLoads.get(builtAt);
-		if (now !== undefined && now !== shared) return liveTagAliases(env, manifest);
+		if (aliasLoad !== shared && aliasLoad?.builtAt === builtAt) return liveTagAliases(env, manifest);
 		console.warn(
 			`tag aliases for build ${builtAt}: the read another request began has not settled in ${ALIAS_JOIN_MS}ms ` +
 				"(a cancelled request's reads never do); reading again for this request",
 		);
 	}
-	const load = { done: Promise.resolve(EMPTY_TAG_ALIASES) };
+	const load = { builtAt, done: Promise.resolve(EMPTY_TAG_ALIASES) };
 	load.done = (async (): Promise<TagAliasTables> => {
 		try {
 			const tables = await readTagAliases(env, manifest);
 			if (tables === null) {
 				// A read given up on may settle after its successor found the map: a published map stays.
-				const published = aliasCache.get(builtAt);
-				if (published?.missAt === null) return published.tables;
+				if (aliasCache?.builtAt === builtAt && aliasCache.missAt === null) return aliasCache.tables;
 				console.warn(
 					`tag aliases for build ${builtAt} are not published (${tagAliasesKeyFor(manifest)}); ` +
 						"alias spellings (otag:reanimate-copy for copy-from-graveyard) match nothing until a publisher writes them",
 				);
-				keepNewest(aliasCache, builtAt, { tables: EMPTY_TAG_ALIASES, missAt: Date.now() });
+				aliasCache = { builtAt, tables: EMPTY_TAG_ALIASES, missAt: Date.now() };
 				return EMPTY_TAG_ALIASES;
 			}
-			keepNewest(aliasCache, builtAt, { tables, missAt: null });
+			aliasCache = { builtAt, tables, missAt: null };
 			console.log(`tag aliases loaded for build ${builtAt}: ${tables.oracle.size} oracle, ${tables.art.size} art`);
 			return tables;
 		} catch (err) {
@@ -269,14 +252,14 @@ export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 			return EMPTY_TAG_ALIASES;
 		} finally {
 			// Only its OWN slot: a read that was given up on and settles late must not clear its successor's.
-			if (aliasLoads.get(builtAt) === load) aliasLoads.delete(builtAt);
+			if (aliasLoad === load) aliasLoad = null;
 		}
 	})();
-	keepNewest(aliasLoads, builtAt, load);
+	aliasLoad = load;
 	return load.done;
 }
 
-/** A build's alias tables with the build they are of: EMPTY tables alone cannot say whose they are. */
+/** A build's alias tables with the build they are of. */
 export interface BuildTagAliases {
 	builtAt: string;
 	tables: TagAliasTables;
@@ -289,6 +272,6 @@ export async function tagAliasesOf(env: Env, manifest: AliasBuild): Promise<Buil
 
 /** Test hook: forget the isolate's cached alias map. */
 export function forgetLiveTagAliases(): void {
-	aliasCache.clear();
-	aliasLoads.clear();
+	aliasCache = null;
+	aliasLoad = null;
 }

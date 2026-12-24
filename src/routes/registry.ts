@@ -20,10 +20,8 @@ export interface RouteContext {
 	 *
 	 * Read through `resolveTags` (tag-trees.ts) rather than awaited up front: a fresh isolate pays a
 	 * read and a ~1.5ms parse for it, and only a query with a tag term needs it.
-	 *
-	 * `builtAt` asks for that build's tables instead, for a search another build answered.
 	 */
-	tagAliases(builtAt?: string): Promise<BuildTagAliases>;
+	tagAliases(): Promise<BuildTagAliases>;
 	request: Request;
 	/**
 	 * The public host absolute URLs address: an ALLOWLISTED `X-Proxy-Host`, else

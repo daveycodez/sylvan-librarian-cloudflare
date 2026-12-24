@@ -21,7 +21,7 @@ import { RemoteEngine } from "./engine/remote-engine";
 import { runRetiredEngineSweep } from "./engine/retired-engine-sweep";
 import { SearchEngine } from "./engine/search-engine-do";
 import { effectiveShardCap, markShardReady, pickShard, takeWarmTarget, unmarkPending } from "./engine/shard-controller";
-import { ARCHIVE_FORMAT_VERSION, readManifest } from "./engine/store-kv";
+import { readManifest } from "./engine/store-kv";
 import { tagAliasesOf } from "./engine/tag-aliases";
 import type { Engine, Env } from "./engine/types";
 import { EngineUnavailableError } from "./engine/types";
@@ -371,12 +371,10 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, record:
 								.track("manifest", () => resolveEngine(request, env, ctx, engineSource))
 								.then((e) => stages.watch(e)),
 						// Read from the manifest the isolate holds (cached for 60s): nearly always the build that
-						// will answer. A tag search another build answered asks again for THAT build's.
-						tagAliases: (builtAt) =>
+						// will answer, and an answer from another one checks the tags (tag-check.ts).
+						tagAliases: () =>
 							stages.track("tag-aliases", () =>
-								builtAt === undefined
-									? livePartitionedManifest(env).then((manifest) => tagAliasesOf(env, manifest))
-									: tagAliasesOf(env, { format_version: ARCHIVE_FORMAT_VERSION, built_at: builtAt }),
+								livePartitionedManifest(env).then((manifest) => tagAliasesOf(env, manifest)),
 							),
 						// The KV-only routes' reads (catalog, sets, rulings, the oracle index) as stages too.
 						track: (label, work) => stages.track(label, work),

@@ -475,7 +475,8 @@ export function installFakeParser(parse: (query: string) => unknown = fakeParse)
 			// Parsed here and not in resolveTree: the real parser throws every error from this call.
 			const tree = parse(query);
 			return {
-				resolveTree: async () => tree,
+				resolveTree: async () => ({ tree, spellings: null }),
+				respell: () => tree,
 				directives: [],
 				warnings: [],
 				loweredRegexTerms: [],
@@ -544,7 +545,7 @@ export function makeCtx(options: CtxOptions = {}): RouteContext {
 			}
 			return engine;
 		},
-		tagAliases: async (builtAt = "0") => ({ builtAt, tables: tagAliases }),
+		tagAliases: async () => ({ builtAt: "0", tables: tagAliases }),
 		request,
 		requestHost,
 		requestScheme,

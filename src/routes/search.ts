@@ -473,7 +473,7 @@ async function prepareSearch(ctx: RouteContext, opts: RunSearchOptions): Promise
 			limit: limit !== null ? limit : 1_000_000,
 			offset,
 			fields: resolvedFields,
-			...tags.forBuild(async (tree) => {
+			...tags.forEngine(async (tree) => {
 				// The explanation names the slugs that were searched, so it follows the tree.
 				if (query) prep.queryExplanation = explainWireTree(tree);
 				return canonicalStringify((await applyExtrasGate(engine, tree, spellings)).tree as FilterValue);

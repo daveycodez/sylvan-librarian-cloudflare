@@ -115,7 +115,7 @@ import { NAMED_CONTAINMENT_LIMIT, resolveNamedFuzzyStaged, weakWinnerOrContained
 import type { OracleTagPartitions } from "./oracle-tag-partitions";
 import { gatherPartitionOf, partitionOfOracleId } from "./partition";
 import { pinnedExactName, pinnedOracleId, pinnedScryfallId } from "./pinned-oracle";
-import { answeredBuildOf, EngineCallTimeoutError, isTransientEngineFailure, type RemoteEngine } from "./remote-engine";
+import { EngineCallTimeoutError, isTransientEngineFailure, type RemoteEngine, tagCheckOf } from "./remote-engine";
 import {
 	externalIdKey,
 	illustrationIdKey,
@@ -134,6 +134,7 @@ import {
 	readRoutingFilter,
 	readRoutingFilterFromColo,
 } from "./store-kv";
+import { namesNoTag } from "./tag-check";
 import {
 	type CollectionBatch,
 	type CollectionBatchAnswer,
@@ -157,7 +158,8 @@ import {
 	type SearchPageEnvelope,
 	StaleModulusError,
 	type StoreManifest,
-	type TreeForBuild,
+	type TagQuery,
+	type WireTagSpellings,
 } from "./types";
 
 /**
@@ -995,7 +997,7 @@ export class PartitionedEngine implements Engine {
 		return restriction !== null && restriction.partitions.length < this.n ? restriction : null;
 	}
 
-	/** One search; for one with a tag term, held to the build that answers it (askInItsSpelling). */
+	/** One search; for one with a tag term, held to the build that answers it (askAsSpelled). */
 	private pinnedOrGathered<T extends object>(
 		search: EngineSearchOptions,
 		pinned: (owner: RemoteEngine, partitionCount: number, opts: EngineSearchOptions) => Promise<T>,
@@ -1005,48 +1007,48 @@ export class PartitionedEngine implements Engine {
 		const ask = (opts: EngineSearchOptions) =>
 			this.pinnedOrGatheredOnce(opts, (owner, n) => pinned(owner, n, opts), gathered, empty);
 		// Without a tag term there is nothing to check: the search goes straight through.
-		if (search.treeForBuild === undefined) return ask(search);
-		const { treeForBuild, ...opts } = search;
-		return this.askInItsSpelling(treeForBuild, opts.filterTreeJson, (filterTreeJson) => {
+		if (search.tagQuery === undefined) return ask(search);
+		const { tagQuery, ...opts } = search;
+		return this.askAsSpelled(tagQuery, opts.filterTreeJson, (filterTreeJson, tagSpellings) => {
 			this.pinnedAnswer = false;
 			this.listPartitions = null;
 			this.gatheredPartitions = null;
-			return ask({ ...opts, filterTreeJson, nameBuild: true });
+			return ask({ ...opts, filterTreeJson, tagSpellings });
 		});
 	}
 
 	/**
-	 * Ask with `sent`, and hold the answer to the build it came from: when that build's aliases write
-	 * ANOTHER tree, ask once more with that one. It costs one more search, for a tag whose spelling
-	 * moved in a publish the router and the objects have not both heard of. A first answer whose build
-	 * is not named, or whose map cannot be read, stands as it came: nothing says it is wrong.
+	 * Ask with `sent`, and hold the answer to the build it came from: when that build resolves a tag of
+	 * the search to something else, ask once more with its spelling. It costs one more search, for a
+	 * tag whose spelling moved in a publish the router and the objects have not both heard of. An
+	 * answer that says nothing of its tags (an object of an older deploy, or one that cannot read its
+	 * build's alias map) stands as it came: nothing says it is wrong.
 	 *
-	 * The second answer must be SHOWN right, because by then the tag is known to be spelled two ways
-	 * and the objects may change builds between the two asks. Another build's spelling, an object that
-	 * names no build and an unreadable map all end in a 503: an empty page would be cached for hours,
-	 * and the caller's next try is likely to find the publish settled.
+	 * Until a tag IS known to be spelled two ways. From then on an answer has to be shown right, the
+	 * second one here and those of the request's further searches, because the objects may change
+	 * builds between any two of them. One that is not is a 503: an empty page would be cached for
+	 * hours, and the caller's next try is likely to find the publish settled.
 	 */
-	private async askInItsSpelling<T extends object>(
-		treeForBuild: TreeForBuild,
+	private async askAsSpelled<T extends object>(
+		tags: TagQuery,
 		sent: string,
-		ask: (tree: string) => Promise<T>,
+		ask: (tree: string, spellings: WireTagSpellings) => Promise<T>,
 	): Promise<T> {
 		let tree = sent;
 		for (let retried = false; ; retried = true) {
-			const answer = await ask(tree);
-			const build = answeredBuildOf(answer);
-			const theirs = build === null ? null : await treeForBuild(build, tree);
-			if (theirs === tree || (theirs === null && !retried)) return answer;
+			const answer = await ask(tree, tags.spellings);
+			const check = tagCheckOf(answer);
+			if (check === undefined ? !tags.renamed : namesNoTag(check)) return answer;
 			// The page that is not used: its stream would otherwise hold the object's pipe open.
 			if (answer instanceof Response) answer.body?.cancel().catch(() => {});
+			const again = check !== undefined && !retried;
 			console.warn(
-				`tag search answered from build ${build ?? "(not named)"}, whose aliases ` +
-					`${theirs === null ? "cannot be read" : "differ from the ones it was asked with"} ` +
-					`(router on ${this.storeBuild}); ${retried ? "giving up after two asks" : "asking once more"}`,
+				`tag search spelled for build ${tags.spellings.build} was answered from ` +
+					`${check === undefined ? "one that did not check its tags" : `build ${check.build}, which spells them differently`}; ` +
+					(again ? "asking once more" : "giving up"),
 			);
-			if (retried || theirs === null)
-				throw new EngineUnavailableError("The card store is being refreshed, please try again.");
-			tree = theirs;
+			if (!again) throw new EngineUnavailableError("The card store is being refreshed, please try again.");
+			tree = await tags.respell(check);
 		}
 	}
 
@@ -1195,7 +1197,7 @@ export class PartitionedEngine implements Engine {
 	 * answering, is null: the caller runs the whole search, which is what it cost before.
 	 */
 	async searchCardsAtAddress(
-		{ treeForBuild: _, ...opts }: EngineSearchOptions,
+		{ tagQuery: _, ...opts }: EngineSearchOptions,
 		shape: ResultShape,
 		addressKey: string,
 	): Promise<EngineSerializedResult | null> {
@@ -1360,12 +1362,13 @@ export class PartitionedEngine implements Engine {
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
-		treeForBuild?: TreeForBuild,
+		tagQuery?: TagQuery,
 	): Promise<EngineSerializedResult> {
 		const partition = this.weightedPartition();
-		const draw = (tree?: string) => this.at(partition).randomCardsAsJson(numCards, fields, shape, tree);
-		if (treeForBuild === undefined || filterTreeJson === undefined) return draw(filterTreeJson);
-		return this.askInItsSpelling(treeForBuild, filterTreeJson, draw);
+		const draw = (tree?: string, spellings?: WireTagSpellings) =>
+			this.at(partition).randomCardsAsJson(numCards, fields, shape, tree, spellings && { spellings });
+		if (tagQuery === undefined || filterTreeJson === undefined) return draw(filterTreeJson);
+		return this.askAsSpelled(tagQuery, filterTreeJson, draw);
 	}
 
 	// ── bare-UUID and external ids: ONE RPC when the filter knows the id ────────

@@ -4,11 +4,30 @@ import type { NameHint } from "./routing-filter";
 // Routes depend only on this interface; tests may inject a fake.
 
 /**
- * The filter tree a tag search has on build `builtAt`, as canonical JSON: `sent`, the tree it was
- * asked with, when that is already the right one. NULL when it cannot be told, because that build's
- * alias map cannot be read. See EngineSearchOptions.treeForBuild.
+ * The tags of a search as they cross to the engine objects: each slugified tag with the slugs it was
+ * resolved to, and the build whose alias map resolved them (tag-check.ts).
  */
-export type TreeForBuild = (builtAt: string, sent: string) => Promise<string | null>;
+export interface WireTagSpellings {
+	build: string;
+	oracle: WireTagSpelling[];
+	art: WireTagSpelling[];
+}
+
+export interface WireTagSpelling {
+	slug: string;
+	to: string[];
+}
+
+/** A search with a tag term, as its route keeps it for the length of the request (tag-trees.ts). */
+export interface TagQuery {
+	/** What its tags are resolved to now. */
+	spellings: WireTagSpellings;
+	/** Whether an answer has shown a tag of it to be spelled two ways: from then on an answer that
+	 * cannot be checked is not believed, in this search or the request's next. */
+	renamed: boolean;
+	/** Take an answer's corrections, and give the filter tree to ask with again, as canonical JSON. */
+	respell(corrections: WireTagSpellings): Promise<string>;
+}
 
 /** Options accepted by the engine search, mirroring upstream's pyo3 query() surface. */
 export interface EngineSearchOptions {
@@ -69,18 +88,16 @@ export interface EngineSearchOptions {
 	vouchedBuild?: string;
 	/**
 	 * Set by the route on a search with a TAG term, whose tree was written through ONE build's alias
-	 * map (src/engine/tag-aliases.ts). The router and the engine objects learn of a publish at
-	 * different moments, so another build may answer, and a tag that changed its spelling in between
-	 * then matches nothing. PartitionedEngine holds each answer to its own build (askInItsSpelling).
-	 * NEVER SENT: PartitionedEngine takes it off every call and sends `nameBuild` instead.
+	 * map (tag-check.ts). PartitionedEngine holds each answer to the build it came from
+	 * (askAsSpelled). NEVER SENT: PartitionedEngine sends `tagSpellings` in its place.
 	 */
-	treeForBuild?: TreeForBuild;
+	tagQuery?: TagQuery;
 	/**
-	 * Ask a streamed page to name the build it was answered from (`x-answered-build`). Set by the
-	 * ROUTER beside `treeForBuild`, and by nothing a client sends. Only on request, because a router
-	 * that predates the header would pass it on to the client. Carried opaquely like `namesBuild`.
+	 * What the search's tags were resolved to, for the object that answers to check against its own
+	 * build. Set by PartitionedEngine from `tagQuery`, and by nothing a client sends. An object that
+	 * predates it ignores it.
 	 */
-	nameBuild?: boolean;
+	tagSpellings?: WireTagSpellings;
 	/**
 	 * Measure this gather and report back (gather-telemetry.ts). Set by the ROUTER on the gathered
 	 * searches it samples, and by nothing a client sends. Absent, or on an object that predates it,
@@ -285,8 +302,8 @@ export interface Engine {
 		fields: string[],
 		shape: ResultShape,
 		filterTreeJson?: string,
-		/** For a filter with a tag term: see EngineSearchOptions.treeForBuild. */
-		treeForBuild?: TreeForBuild,
+		/** For a filter with a tag term: see EngineSearchOptions.tagQuery. */
+		tagQuery?: TagQuery,
 	): Promise<EngineSerializedResult>;
 	/** Number of cards in the store; 0 means "not loaded" upstream — here a loaded engine is never empty. */
 	cardCount(): Promise<number>;

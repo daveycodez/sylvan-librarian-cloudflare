@@ -752,7 +752,7 @@ export async function cardsSearchHandler(
 				// Always present, never omitted: false IS Scryfall's default (English/canonical
 				// printings only), and fixing it on the wire keeps "absent" from meaning anything.
 				includeMultilingual,
-				...tags.forBuild(async (tree) =>
+				...tags.forEngine(async (tree) =>
 					canonicalStringify(scryfallNegations((await gated(tree)).tree) as FilterValue),
 				),
 			},
@@ -1154,7 +1154,7 @@ export async function cardsRandomHandler(
 	const q = truncateScryfallQuery(params.q);
 
 	let filterTreeJson = TRUE_TREE;
-	let forBuild: ReturnType<ResolvedTags["forBuild"]> = {};
+	let tagTerms: ReturnType<ResolvedTags["forEngine"]> = {};
 	if (q?.trim()) {
 		// The same ignore-and-continue policy `/cards/search` runs, because Scryfall runs it here
 		// too: `/cards/random?q=subtype:elf` is a 400 "All of your terms were ignored." and not a
@@ -1244,7 +1244,7 @@ export async function cardsRandomHandler(
 			return filterTreeJson;
 		};
 		await write(tree);
-		forBuild = tags.forBuild(write);
+		tagTerms = tags.forEngine(write);
 	}
 
 	try {
@@ -1260,7 +1260,7 @@ export async function cardsRandomHandler(
 			[...CARD_OBJECT_FIELDS],
 			"rows",
 			filterTreeJson,
-			forBuild.treeForBuild,
+			tagTerms.tagQuery,
 		);
 		const sampledRows = JSON.parse(new TextDecoder().decode(sampled.cardsBytes)) as EngineRow[];
 		const sampledRow = sampledRows[0];
@@ -1287,7 +1287,7 @@ export async function cardsRandomHandler(
 				limit: 1,
 				offset: 0,
 				fields: [],
-				...forBuild,
+				...tagTerms,
 			},
 			baseUrl,
 		);
@@ -1306,7 +1306,7 @@ export async function cardsRandomHandler(
 				limit: 1,
 				offset,
 				fields: [],
-				...forBuild,
+				...tagTerms,
 			},
 			baseUrl,
 		);
