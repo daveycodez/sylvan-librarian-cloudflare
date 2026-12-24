@@ -27,8 +27,8 @@
 // UNLIKE THE ROUTING FILTER IT IS AWAITED. A missing routing filter costs a fan-out; a missing
 // alias map costs a WRONG ANSWER (the alias spelling matches nothing), so the first search in a
 // fresh isolate that HAS a tag term waits for the map — the colo's copy, or one KV read — before it
-// is sent. A search without one never asks (parser/index.ts DeferredTagParse), and every tag
-// search after the first reads the isolate's copy.
+// is sent. A search without one never asks (parser/index.ts DeferredTagParse), and tag
+// searches after the first read the isolate's copy, which is of one build: the last it read.
 //
 // THE WORKER READS ITS OWN BUILD'S. An engine object reads one only when it answers a tag search that
 // was spelled for another build (tag-check.ts).
