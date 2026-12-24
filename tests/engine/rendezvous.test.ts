@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { BUILD_COMMIT } from "../../src/build-info.gen";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
+import { ENGINE_STREAM_PATH } from "../../src/engine/types";
 
 let clock = 5_000_000;
 let nowSpy: ReturnType<typeof spyOn> | null = null;
@@ -794,6 +795,74 @@ describe("a cold gather wakes every partition at once", () => {
 			expect(page.totalCards).toBe(WIDTH);
 			expect(new TextDecoder().decode(page.cardsBytes)).toBe(expectedPage);
 		});
+
+		// gather-telemetry.ts, through the real coordinator: its split, its limiter, its two transports.
+		describe("measured", () => {
+			const SAMPLED = { ...OPTS, measureGather: true };
+			type Measured = { cardsBytes: Uint8Array; gatherReport?: string };
+			const fields = (report: string | null | undefined): Record<string, number> =>
+				Object.fromEntries((report ?? "").split(" ").map((f) => [f.split("=")[0], Number(f.split("=")[1])]));
+			const keyBytes = (inline: number) =>
+				Array.from({ length: WIDTH - 1 }, (_, i) => packet(i + 1, inline).byteLength).reduce((a, b) => a + b, 0);
+
+			test("warm: eleven calls, five of which found no slot, and no relay", async () => {
+				const { engine, groups } = twelveWide(false, 5);
+				const page = (await engine.gatherSearchAsJson(SAMPLED, "rows")) as Measured;
+				expect(new TextDecoder().decode(page.cardsBytes)).toBe(expectedPage);
+				expect(groups).toEqual([]);
+				const report = fields(page.gatherReport);
+				expect(report).toMatchObject({
+					...{ passes: 1, asked: WIDTH, remote: WIDTH - 1, own_warm: 1, unknown: WIDTH - 1 },
+					...{ calls: WIDTH - 1, rpcs: WIDTH - 1, retries: 0, hedges: 0, failed: 0, queued: 5 },
+					...{ key_bytes: keyBytes(1), page: 2, own_rows: 1, inline: WIDTH - 1, inline_used: 1, row_calls: 0 },
+				});
+				expect(report.relay_sends).toBeUndefined();
+			});
+
+			test("cold: the six relayed siblings are counted once, and the relay is one more call beside them", async () => {
+				objectIsWarm = false;
+				try {
+					const { engine, groups } = twelveWide(true);
+					const page = (await engine.gatherSearchAsJson(SAMPLED, "rows")) as Measured;
+					expect(new TextDecoder().decode(page.cardsBytes)).toBe(expectedPage);
+					expect(groups).toEqual([[6, 7, 8, 9, 10, 11]]);
+					const relayed = [6, 7, 8, 9, 10, 11].reduce((sum, p) => sum + packet(p, 1).byteLength, 0);
+					expect(fields(page.gatherReport)).toMatchObject({
+						...{ own_warm: 0, calls: WIDTH - 1, rpcs: WIDTH - 1, queued: 0, failed: 0, key_bytes: keyBytes(1) },
+						...{ relay_sends: 1, relay_replies: 6, relay_bytes: relayed },
+					});
+				} finally {
+					objectIsWarm = true;
+				}
+			});
+
+			test("the streamed page carries the same report in its header, and only when asked", async () => {
+				const { engine } = twelveWide(false, 5);
+				const ask = async (opts: unknown) => {
+					const envelope = { pretty: false, pageOffset: 0, noMatchDetails: "" };
+					const body = JSON.stringify({ call: "cards2", opts, baseUrl: "https://x", envelope });
+					return (engine as unknown as { fetch(r: Request): Promise<Response> }).fetch(
+						new Request(`https://engine${ENGINE_STREAM_PATH}`, { method: "POST", body }),
+					);
+				};
+				const [measured, plain] = [await ask(SAMPLED), await ask(OPTS)];
+				expect(fields(measured.headers.get("x-gather-report"))).toMatchObject({ v: 1, calls: WIDTH - 1 });
+				expect(plain.headers.has("x-gather-report")).toBe(false);
+				expect(await measured.text()).toBe(await plain.text());
+			});
+
+			test("unmeasured, neither the page nor a sibling's reply nor a relay gains a field", async () => {
+				for (const cold of [false, true]) {
+					const { engine } = twelveWide(cold, 5);
+					expect(await engine.gatherSearchAsJson(OPTS, "rows")).not.toHaveProperty("gatherReport");
+					const shaping = { shape: "rows", baseUrl: "" };
+					const own = engine as unknown as { searchKeys(o: unknown, i: number, s: unknown): Promise<object> };
+					expect(await own.searchKeys(OPTS, 0, shaping)).not.toHaveProperty("warm");
+					expect(await own.searchKeys(SAMPLED, 0, shaping)).toMatchObject({ warm: true });
+					expect(await engine.searchKeysGroup(OPTS, 0, shaping, [6, 7], WIDTH)).not.toHaveProperty("measure");
+				}
+			});
+		});
 	});
 });
 
@@ -1251,6 +1320,28 @@ describe("a full gather keeps at most six sibling calls outstanding (x44)", () =
 			await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
 		} finally {
 			console.warn = realWarn;
+			restoreHedge();
+		}
+	});
+
+	test("a measured gather counts the hedge as sent and won, and says nothing of the call that lost", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const { engine, seen } = warmRegion();
+			seen.stuck = 4;
+			const page = (await engine.gatherSearchAsJson({ ...OPTS, measureGather: true }, "rows")) as {
+				gatherReport?: string;
+			};
+			expect(page.gatherReport).toMatch(/ retries=0 hedges=1 hedge_won=1 failed=0 /);
+			expect(page.gatherReport).toMatch(new RegExp(` calls=${N - 1} rpcs=${N} `));
+			// Ten accepted key packets, not the eleven that were sent for.
+			const accepted = Array.from({ length: N }, (_, p) => p).filter((p) => p !== OWN);
+			const bytes = accepted.reduce((sum, p) => sum + keys(p, 1).byteLength, 0);
+			expect(page.gatherReport).toContain(` key_bytes=${bytes} `);
+			await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
+		} finally {
+			quiet.mockRestore();
 			restoreHedge();
 		}
 	});

@@ -688,6 +688,12 @@ export interface SearchKeysReply {
 	 * `acquireMs: 0` over it handed the autoscaler a multi-second "warm" latency sample.
 	 */
 	acquireMs?: number;
+	/**
+	 * Whether this partition held its store BEFORE the call acquired it. Sent only when the gather is
+	 * measured (`EngineSearchOptions.measureGather`), and not the same as `acquireMs === 0`: a store
+	 * reloaded from the object's own SQLite takes no I/O, so its wake reports 0 as well.
+	 */
+	warm?: boolean;
 }
 
 /** One partition's phase-2 answer. */
@@ -716,6 +722,21 @@ export interface PartitionClient {
 	 * from what it serves. The gather's remedy for a straggler that no publish told; optional
 	 * only so an older sibling build without it still answers a gather. */
 	refresh?(): Promise<void>;
+	/** Which partition this is, and whether it is served in this object. Read by the measurements alone. */
+	readonly who?: { partition: number; local: boolean };
+}
+
+/** The parts of a run a GatherObserver times: the deep page's probe, phase 1, the page cut, phase 2. */
+export type GatherPhase = "probe" | "keys" | "page" | "rows" | "done";
+
+/** Watches a run without taking part in it — see gather-telemetry.ts, its one implementation. */
+export interface GatherObserver {
+	/** The run's clients, each wrapped to note its replies as they arrive, still packed. */
+	observe(clients: PartitionClient[]): PartitionClient[];
+	/** `phase` begins and the one before it ends. */
+	phase(phase: GatherPhase): void;
+	/** The page as cut, and the inline rows each client's keys carried. */
+	page(page: readonly MergedRef[], inlineRows: readonly (readonly Uint8Array[])[], locals: readonly boolean[]): void;
 }
 
 /** How long to let stragglers finish their commit before phase 1 is re-asked.
@@ -915,10 +936,13 @@ export async function runTwoPhase(
 	opts: EngineSearchOptions,
 	shaping: GatherShaping,
 	sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+	observer: GatherObserver | null = null,
 ): Promise<GatheredPage> {
 	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
 	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
-	const clients = partitionClients.map((c) => tolerateUnknownShape(c, shaping.shape));
+	const clients = (observer?.observe(partitionClients) ?? partitionClients).map((c) =>
+		tolerateUnknownShape(c, shaping.shape),
+	);
 	// Phase 1 asks every partition for its best `offset + limit` keys FROM ZERO,
 	// never for its own page at `offset`. The distinction is the whole
 	// correctness argument of the merge: the global rows [offset, offset+limit)
@@ -942,7 +966,9 @@ export async function runTwoPhase(
 	// extra round trip; pages under the threshold are untouched.
 	let acquireMs = 0;
 	if (opts.offset >= DEEP_OFFSET_PROBE) {
+		observer?.phase("probe");
 		const probe = await askKeys(clients, { ...opts, offset: 0, limit: 1 }, 0, shaping, sleep);
+		observer?.phase("page");
 		acquireMs = probe.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), 0);
 		const probed = probe.map((r) => decodeKeyPacket(r.packed));
 		// The art-less group's row is in no partition's total, and neither is the row of an
@@ -967,7 +993,9 @@ export async function runTwoPhase(
 	// (or a build that ignores the argument) simply leaves rows for phase 2 to
 	// fetch, so nothing about the answer depends on it. See inlineRowBudget.
 	const budget = inlineRowBudget(opts.offset, opts.limit, clients.length);
+	observer?.phase("keys");
 	const replies = await askKeys(clients, phase1, budget, shaping, sleep);
+	observer?.phase("page");
 
 	acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), acquireMs);
 
@@ -1019,6 +1047,11 @@ export async function runTwoPhase(
 	const carried = packets.map((p) => p.inlineRows.length);
 	const { page, byPartition } = selectPage(merged, opts.offset, opts.limit, carried);
 	const builtAt = pinnedBuild(replies);
+	observer?.page(
+		page,
+		packets.map((p) => p.inlineRows),
+		partitionClients.map((c) => c.who?.local === true),
+	);
 	if (page.length === 0) return { total, slots: [], acquireMs, widened, builtAt };
 
 	// The previous build's rows, reshaped: parse, rebuild, encode. Only ever runs
@@ -1032,6 +1065,7 @@ export async function runTwoPhase(
 	const pinnedKeyOf = new Map<number, string>();
 	for (let p = 0; p < replies.length; p++) pinnedKeyOf.set(p, (replies[p] as SearchKeysReply).storeKey);
 	const fetched = new Map<number, Uint8Array[]>();
+	observer?.phase("rows");
 	await Promise.all(
 		[...byPartition.entries()].map(async ([partition, vpids]) => {
 			const reply = await (clients[partition] as PartitionClient).fetchRows(
@@ -1058,6 +1092,7 @@ export async function runTwoPhase(
 			fetched.set(partition, frames);
 		}),
 	);
+	observer?.phase("done");
 
 	// Reassemble. A page slot takes its row from the partition's inline prefix when
 	// its local index falls inside it, and otherwise from that partition's fetched

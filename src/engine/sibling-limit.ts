@@ -48,6 +48,9 @@ export interface SiblingLoad {
 	queued: number;
 }
 
+/** Hears a task's slot being taken: how long it waited, and whether it had to. Measurement only. */
+export type SlotObserver = (waitedMs: number, queued: boolean) => void;
+
 export class SiblingLimiter {
 	private openCalls = 0;
 	private readonly waiting: (() => void)[] = [];
@@ -78,14 +81,18 @@ export class SiblingLimiter {
 	 * memory reservation and its calls going out) — and otherwise when an earlier call settles, in
 	 * the order asked — except an `urgent` task (a hedge), which goes ahead of every task still
 	 * waiting: the gather is waiting on its answer NOW, and on nothing a not-yet-started call holds.
+	 *
+	 * `onStart` hears the wait just before the task runs (gather-telemetry.ts); without it no clock is read.
 	 */
-	run<T>(task: () => Promise<T>, urgent = false): Promise<T> {
+	run<T>(task: () => Promise<T>, urgent = false, onStart?: SlotObserver): Promise<T> {
 		if (this.openCalls < this.limit) {
 			this.openCalls++;
 			this.load.open++;
+			onStart?.(0, false);
 			return this.settle(task);
 		}
 		this.load.queued++;
+		const askedAt = onStart ? Date.now() : 0;
 		return new Promise<void>((resolve) => {
 			if (urgent) this.waiting.unshift(resolve);
 			else this.waiting.push(resolve);
@@ -93,6 +100,7 @@ export class SiblingLimiter {
 			// The slot was handed over still counted (see release), so only the tallies move.
 			this.load.queued--;
 			this.load.open++;
+			onStart?.(Date.now() - askedAt, true);
 			return this.settle(task);
 		});
 	}
