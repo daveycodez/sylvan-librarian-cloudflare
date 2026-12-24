@@ -1262,7 +1262,7 @@ export class SearchEngine extends DurableObject<Env> {
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
 									: evidence.refuse(reply, ownBuild()),
 							),
-							heard: (reply) => evidence.noteBuild(reply),
+							heard: (reply) => evidence.noteBuild(reply, ownBuild()),
 						},
 					);
 				},

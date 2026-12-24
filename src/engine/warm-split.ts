@@ -27,9 +27,10 @@
  * GROUP_ARRIVAL_MS more to finish. It hands over each reply as it comes, so what it has by then is
  * kept, with all that was learnt from it, exactly as if this gather had asked; only the siblings that
  * have not answered are asked again. The group sends and hedges nothing more from then on; its calls
- * already out finish by themselves, so a sibling can be asked twice only if it had not answered.
+ * already out finish by themselves, so what is asked twice on this account had not answered.
  */
 
+import { builtAtOfStoreKey } from "./gather";
 import { HedgeEvidence, PhaseBuild } from "./sibling-hedge";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
 import type { GroupedEntry, GroupedKeys, SearchKeysGroupReply, SplitPlan } from "./sibling-split";
@@ -90,9 +91,18 @@ export class GatherEvidence {
 		return other;
 	}
 
-	/** One of this region's own answers. Not from a call this half's gather no longer waits for. */
-	noteBuild(reply: Parameters<PhaseBuild["note"]>[0]): void {
-		if (!this.keys.over) this.build.note(reply);
+	/**
+	 * One of this region's own answers. Not from a call this half's gather no longer waits for, nor, in
+	 * a split gather, from a build older than this object's own (`ownBuild`). The page is pinned to the
+	 * newest build answered from (gather.ts pinGeneration) and this object answers too, so such a reply
+	 * is asked for again whatever happens, and says nothing about the build a neighbour must match.
+	 * Counted, it would stop every rescue; a split gather, asking everybody at once, hears it in time to.
+	 */
+	noteBuild(reply: Parameters<PhaseBuild["note"]>[0], ownBuild: string | undefined): void {
+		if (this.keys.over) return;
+		const split = this.siblings !== undefined;
+		if (split && ownBuild !== undefined && Number(builtAtOfStoreKey(reply.storeKey)) < Number(ownBuild)) return;
+		this.build.note(reply);
 	}
 
 	refuse(...args: Parameters<PhaseBuild["refuse"]>): string | null {
@@ -171,13 +181,17 @@ export class GroupCall {
 	 * the one that lets the stuck calls the group is still waiting for be hedged.
 	 */
 	entries(siblings: GroupTicket["ask"]): GroupedEntry {
+		const failed = new Map<number, GroupedKeys>();
 		const reply = this.ask((publish) =>
 			siblings((entry) => {
 				publish(entry);
-				if (!entry.ok) this.broken.get(entry.partition)?.(entry);
+				if (entry.ok) return;
+				failed.set(entry.partition, entry);
+				this.broken.get(entry.partition)?.(entry);
 			}),
 		);
-		return (partition) =>
+		return async (partition) =>
+			failed.get(partition) ??
 			Promise.race([
 				new Promise<GroupedKeys>((resolve) => this.broken.set(partition, resolve)),
 				reply.then(({ calls }) => calls.find((c) => c.partition === partition)),

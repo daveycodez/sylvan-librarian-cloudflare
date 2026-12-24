@@ -136,7 +136,7 @@ describe("evidence of a gather's two halves", () => {
 		const half = whole.half();
 		whole.keys.noteAnswer(5);
 		half.keys.noteAnswer(7);
-		half.noteBuild(reply("7"));
+		half.noteBuild(reply("7"), "7");
 		half.keys.noteUnhedged(1);
 		half.keys.track(new Promise(() => {}));
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
@@ -147,7 +147,7 @@ describe("evidence of a gather's two halves", () => {
 
 		half.keys.end();
 		half.keys.noteAnswer(9);
-		half.noteBuild(reply("8"));
+		half.noteBuild(reply("8"), "7");
 		half.keysFromNeighbour.add(3);
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect(whole.keys.unhedged).toBe(0);
@@ -155,6 +155,25 @@ describe("evidence of a gather's two halves", () => {
 		expect(whole.refuse(reply("7"), "7")).toBeNull();
 		expect(whole.keysFromNeighbour.size).toBe(0);
 		expect(whole.keys.over).toBe(false);
+	});
+});
+
+describe("which answers say what build a neighbour must match", () => {
+	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
+	const refusal = (evidence: GatherEvidence, own: string | undefined, builds: string[]) => {
+		for (const build of builds) evidence.noteBuild(reply(build), own);
+		return evidence.refuse(reply("10"), own);
+	};
+
+	test("split: none older than this object's own; a newer one, and any when it has none, still counts", () => {
+		expect(refusal(new GatherEvidence(11), "10", ["9", "10"])).toBeNull();
+		expect(refusal(new GatherEvidence(11), "10", ["9"])).toContain("0 builds");
+		expect(refusal(new GatherEvidence(11), "10", ["10", "11"])).toContain("2 builds");
+		expect(refusal(new GatherEvidence(11), undefined, ["9", "10"])).toContain("2 builds");
+	});
+
+	test("unsplit: every answer, as ever", () => {
+		expect(refusal(new GatherEvidence(), "10", ["9", "10"])).toContain("2 builds");
 	});
 });
 
@@ -331,6 +350,25 @@ describe("the group call and its ticket", () => {
 		expect(half.keys.over).toBe(true);
 		more({ partition: 8, ok: false, error: "late", timing: null });
 		expect(reply.calls).toHaveLength(1);
+	});
+
+	test("a failure is heard at once, or on asking when it came first; an answer with the whole group", async () => {
+		const desk = new GroupDesk();
+		const group = new GroupCall(desk, new GatherEvidence(11).half(), (id) => desk.serve(id), 1000);
+		const broken = (partition: number): GroupedKeys => ({ partition, ok: false, error: "x", timing: null });
+		const entry = group.entries((publish) => {
+			publish(broken(6));
+			publish(broken(7));
+			return never;
+		});
+		const six = entry(6);
+		await pause(0);
+		expect(await six).toEqual(broken(6));
+		expect(await entry(7)).toEqual(broken(7));
+		expect(group.outcome).toBe("pending");
+		const eight = entry(8);
+		group.close();
+		expect(await eight).toBeUndefined();
 	});
 
 	test("the gather ending first ends the group: no calls, no ticket, the call aborted, its half cut off", async () => {

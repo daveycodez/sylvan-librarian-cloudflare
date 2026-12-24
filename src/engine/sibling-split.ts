@@ -30,7 +30,7 @@
  * directly, as if no group had been sent. Only the first phase-1 ask goes through the group: a
  * straggler's re-ask (pinGeneration), a deep page's second ask and phase 2 go direct.
  *
- * WHEN NOT. A warm coordinator never splits (search-engine-do.ts fullGatherClients: its memory knows
+ * WHEN NOT. A warm coordinator never splits this way (the trial in warm-split.ts apart; search-engine-do.ts fullGatherClients: its memory knows
  * only the gathers IT coordinated, so it cannot tell a cold region from siblings warmed by the other
  * eleven coordinators), nor a cold one whose siblings answered it within nine seconds, nor one
  * whose siblings fit one wave. Neither a list gather (y1) nor a names-index gather (n15) splits:

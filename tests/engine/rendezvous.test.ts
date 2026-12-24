@@ -2123,6 +2123,8 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			neighbourMs: (_partition: number): number => 0,
 			/** How long a sibling takes to answer. */
 			takes: (_partition: number): number => 2,
+			/** Siblings whose keys calls fail after so many ms, for good. */
+			fails: new Map<number, number>(),
 			/** Siblings whose first keys call loses its connection after so many ms. */
 			breaks: new Map<number, number>(),
 			keys: [] as number[],
@@ -2184,6 +2186,11 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 				at.peak = Math.max(at.peak, ++at.open);
 				try {
 					if (first && at.failing.has(p)) throw new Error("query failed");
+					const failsAt = at.fails.get(p);
+					if (failsAt !== undefined) {
+						await new Promise((resolve) => setTimeout(resolve, failsAt));
+						throw new Error("query failed");
+					}
 					const breaksAt = first ? at.breaks.get(p) : undefined;
 					if (breaksAt !== undefined) {
 						await new Promise((resolve) => setTimeout(resolve, breaksAt));
@@ -2462,43 +2469,42 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		return Promise.reject(new Error("Network connection lost."));
 	};
 
-	test("a stale answer heard before the rescues are due: split or not, none can be judged, and the page is right", async () => {
+	test("a stale answer heard before the rescues are due stops an unsplit gather's, not a split one's", async () => {
 		// The group's connection lost or not, before the first rescue is due or after it.
 		for (const floorMs of [30, 120]) {
 			restoreHedge();
 			restoreHedge = setSiblingHedgeForTests({ floorMs, wakingFloorMs: floorMs, crossAfterMs: 10 });
-			const seen = [region(undefined), region("100"), region("100")].map(({ at, gather }, arm) => async () => {
+			const won: number[] = [];
+			for (const arm of ["unsplit", "split", "lost"]) {
+				const { at, rescued } = region(arm === "unsplit" ? undefined : "100");
+				logged.length = 0;
 				for (const p of [1, 2, 6]) at.stuck.add(p);
 				at.behind.add(10);
-				if (arm === 2) at.self = connectionLost;
-				let done = false;
-				const page = gather().finally(() => {
-					done = true;
-				});
-				await new Promise((resolve) => setTimeout(resolve, 250));
-				const before = done;
-				at.release();
-				return { page: await page, before };
-			});
-			expect(seen).toHaveLength(3);
-			for (const run of seen) expect(await run()).toEqual({ page: wholePage(WIDTH), before: false });
+				if (arm === "lost") at.self = connectionLost;
+				expect((await rescued()).page).toBe(wholePage(WIDTH));
+				const lines = logged.filter((l) => l.includes("] sibling hedge") && l.includes("won by hedge"));
+				won.push(new Set(lines.map((l) => /hedge p(\d+)/.exec(l)?.[1])).size);
+			}
+			expect(won).toEqual([0, 3, 3]);
 		}
 	});
 
-	test("KNOWN DIFFERENCE: a slow stale answer the split hears early stops rescues an unsplit gather makes", async () => {
+	test("a slow stale answer the split hears early stops no rescue an unsplit gather makes", async () => {
 		restoreHedge();
 		restoreHedge = setSiblingHedgeForTests({ floorMs: 200, wakingFloorMs: 200, crossAfterMs: 10 });
-		const rescues: number[] = [];
 		for (const value of [undefined, "100"]) {
 			const { at, rescued } = region(value);
 			logged.length = 0;
-			for (const p of [1, 2, 3, 4]) at.stuck.add(p);
+			for (const p of [2, 3, 4]) at.stuck.add(p);
+			// Late, and then no answer at all: without its rescue the whole gather fails.
+			at.fails.set(1, 450);
 			at.takes = (p) => (p === 11 ? 140 : 40);
 			at.behind.add(11);
 			expect((await rescued()).page).toBe(wholePage(WIDTH));
-			rescues.push(logged.filter((l) => l.includes("] sibling hedge") && l.includes("won by hedge")).length);
+			expect([...at.neighbour].sort()).toEqual(["keys:1", "keys:2", "keys:3", "keys:4"]);
+			expect(logged.filter((l) => l.includes("] sibling hedge") && l.includes("won by hedge"))).toHaveLength(4);
+			expect(at.keys.filter((p) => p === 11)).toHaveLength(2);
 		}
-		expect(rescues).toEqual([4, 0]);
 	});
 
 	test("a grouped sibling failing beside stuck ones is asked again at once, and makes the quorum", async () => {
