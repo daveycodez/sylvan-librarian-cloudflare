@@ -10,6 +10,11 @@
 // it before: `toFixed(2)` and Rust's `{:.2}` round an exact half cent differently (0.125 is "0.13"
 // and "0.12"), and the CSV prints what the writer rounded.
 //
+// THE ROW'S NUMBERS ARE PARSED ONCE MORE on the way, by serde_json without `float_roundtrip`, which can
+// move a double of 16 or 17 digits by its last place. No CSV number has that many: a mana value is
+// whole or a half, and a price is stored as whole cents. An f32 mana value like 3.9 would not survive
+// it, and would need that feature (and a new blob) first; csv-page.test.ts pins the values that do.
+//
 // NOTHING NEW CROSSES THE WIRE. `"rows"` is the oldest shape the sibling protocol has, so a sibling
 // on the previous build answers this gather as one on this build does, and a coordinator on the
 // previous build still asks for `"cards"`. The pinned path (`"cards"` to one partition) is untouched.

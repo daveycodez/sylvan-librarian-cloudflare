@@ -140,22 +140,14 @@ describe.skipIf(!readable)(`CSV pages off the local store (${STORE_DIR})`, () =>
 		for (const engine of engines) {
 			const fetch = (ids: Uint32Array, fields: readonly string[], shape: string) =>
 				decodeRowPacket(engine.use((g) => g.fetch_rows(ids, JSON.stringify(fields), shape, BASE)));
-			// vpids are dense from 0; the first unknown one is refused.
-			const known = (vpid: number) => {
-				try {
-					fetch(Uint32Array.of(vpid), ["name"], "rows");
-					return true;
-				} catch {
-					return false;
-				}
-			};
-			let [count, above] = [0, 1];
-			while (known(above - 1)) [count, above] = [above, above * 2];
-			while (above - count > 1) {
-				const mid = (count + above) >>> 1;
-				if (known(mid - 1)) count = mid;
-				else above = mid;
+			// vpids are dense from 0, and the refusal of one past the end names how many there are.
+			let count = 0;
+			try {
+				fetch(Uint32Array.of(0xffff_ffff), ["name"], "rows");
+			} catch (err) {
+				count = Number(/out of range \((\d+) printings/.exec(String(err))?.[1] ?? 0);
 			}
+			expect(count).toBeGreaterThan(0);
 			for (let from = 0; from < count; from += 500) {
 				const ids = Uint32Array.from({ length: Math.min(500, count - from) }, (_, i) => from + i);
 				const want = cardsToCsv(parse(joinJsonArray(fetch(ids, CARD_OBJECT_FIELDS, "cards"))));

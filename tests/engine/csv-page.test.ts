@@ -56,6 +56,18 @@ describe("the cells that decide the design", () => {
 		expect(cells(half).slice(11, 15)).toEqual(["0.12", "0.38", "0.62", "1.12"]);
 	});
 
+	test("a mana value and a price in cents survive the extra parse exactly", () => {
+		const card = (over: Row) =>
+			JSON.parse(writeCard(JSON.stringify({ name: "x", scryfall_id: "ab", ...over }), BASE)) as {
+				cmc: number;
+				prices: { usd: string };
+			};
+		for (const cmc of [...Array.from({ length: 200 }, (_, i) => i / 2), 1_000_000]) expect(card({ cmc }).cmc).toBe(cmc);
+		for (let cents = 1; cents < 1_000_000; cents += 997) {
+			expect(card({ price_usd: cents / 100 }).prices.usd).toBe((cents / 100).toFixed(2));
+		}
+	});
+
 	test("an empty cost is a quoted empty cell and an absent one is nothing", () => {
 		expect(cells(named("Forest"))[7]).toBe('""');
 		expect(cells(CSV_TEST_ROWS.find((r) => r.mana_cost === null) as Row)[7]).toBe("");

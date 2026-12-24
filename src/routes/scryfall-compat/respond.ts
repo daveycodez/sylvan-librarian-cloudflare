@@ -293,9 +293,10 @@ export function scryfallCollectionJson(
 /**
  * The same page of cards as `scryfallListJson`, rendered as Scryfall's CSV instead.
  *
- * It takes the SAME `data` bytes the JSON envelope would have been spliced around, which is what
+ * It takes a JSON array of card objects in page order, as the JSON envelope is spliced around, which
  * keeps the two formats from ever disagreeing about which rows a page holds: `format=csv` selects a
- * serialization, never a query. The array is parsed here rather than in the engine because this
+ * serialization, never a query. (A gathered page's objects are complete for the CSV's columns alone —
+ * src/engine/csv-page.ts.) The array is parsed here rather than in the engine because this
  * runs where the payload already is — inside the Durable Object for the deployed path, in-process
  * for the direct one — and never in the request isolate, whose 10ms budget is the reason
  * `/cards/search` builds its whole response on the far side of the RPC in the first place.
