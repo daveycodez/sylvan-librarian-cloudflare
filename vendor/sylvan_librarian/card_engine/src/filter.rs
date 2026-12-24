@@ -3394,7 +3394,7 @@ impl FilterExpr {
     /// hundred short strings — and the tree changes only where the two disagree:
     ///
     /// ```text
-    ///   leaf  →  Or( And( leaf, Not(PrintsOwnIn{cards the card satisfies and its printing does not}) ),
+    ///   leaf  →  Or( And( Not(PrintsOwnIn{cards the card satisfies and its printing does not}), leaf ),
     ///                PrintsOwnIn{cards its printing satisfies and the card does not} )
     /// ```
     ///
@@ -3409,8 +3409,8 @@ impl FilterExpr {
     /// driver evaluates an `And` in the order written, and stops at the first False.
     ///
     /// A `~` stands for the names of the face whose text it is asked of, on the printing's faces as
-    /// on the card's (`regex_matches_faces`). And `o:` on a face-count over two is searched as empty on both sides, as the
-    /// card's own column is.
+    /// on the card's (`regex_matches_faces`). And `o:` on a face-count over two is searched as empty
+    /// on both sides, as the card's own column is.
     pub(crate) fn bind_divergent_text<'a>(
         &mut self,
         cards: &[AOracleCard],
