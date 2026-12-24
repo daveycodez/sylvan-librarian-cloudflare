@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collect, compare, fastJobs, report, type Seen, seenBy } from "../../scripts/rust-test-parity";
-import { markIgnored, parseListing } from "../../scripts/rust-test-recorder";
+import { checkArguments, markIgnored, parseListing, splitRustdocArguments } from "../../scripts/rust-test-recorder";
 
 // The nightly workflow (rust-nightly.yml) compares ci.yml's fast test jobs with the whole Rust suite.
 // These are the ways that comparison could say "the same" when it is not.
@@ -68,6 +68,41 @@ describe("the listing", () => {
 		expect(() => parseListing("m::a: test\n", "x")).toThrow("harness = false");
 		expect(() => parseListing("", "x")).toThrow("harness = false");
 		expect(() => parseListing("hello\n0 tests, 0 benchmarks\n", "x")).toThrow("not a line of a libtest listing");
+		expect(() => parseListing("a: test\n\n1 test, 0 benchmarks\nb: test\n", "x")).toThrow("without a count");
+	});
+
+	// rustdoc 1.97.1 on an edition-2024 crate: the doctests it merged, those it ran apart, timings.
+	const MERGED = "s.rs - f (line 1): test\ns.rs - f (line 7): test\n\n2 tests, 0 benchmarks\n";
+	const APART = "s.rs - f (line 10): test\n\n1 test, 0 benchmarks\n";
+	const TIMINGS = "all doctests ran in 0.33s; merged doctests compilation took 0.14s\n";
+
+	test("doctests may come in several lists and end in timings, each list still held to its count", () => {
+		expect(parseListing(MERGED + APART + TIMINGS, "x", "doctests")).toEqual([
+			"s.rs - f (line 1)",
+			"s.rs - f (line 7)",
+			"s.rs - f (line 10)",
+		]);
+		expect(parseListing(MERGED + TIMINGS, "x", "doctests").length).toBe(2);
+		expect(() => parseListing(MERGED + APART.replace("1 test,", "2 tests,"), "x", "doctests")).toThrow("names 1");
+		expect(() => parseListing(TIMINGS, "x", "doctests")).toThrow("without a count");
+		expect(() => parseListing(MERGED + TIMINGS, "x")).toThrow("not a line of a libtest listing");
+		expect(() => parseListing(MERGED + APART, "x")).toThrow("2 listings from one test binary");
+	});
+
+	test("an argument that changes what runs but not what is listed is refused", () => {
+		checkArguments(["name", "--skip", "--odd-name", "--skip=b", "--exact", "--nocapture", "--test-threads=1"], "x");
+		for (const arg of ["--bench", "--test", "--ignored", "--include-ignored", "--shuffle", "-q", "--format=json"]) {
+			expect(() => checkArguments(["a", arg], "x")).toThrow(`what \`${arg}\` does`);
+		}
+	});
+
+	test("rustdoc's arguments come apart, and cargo's runner is left out", () => {
+		const args = ["--test", "--test-runtool", "/r", "--test-runtool-arg", "run", "--test-args", "--bench", "a.rs"];
+		expect(splitRustdocArguments(args)).toEqual({ rustdoc: ["--test", "a.rs"], harness: ["--bench"] });
+		expect(splitRustdocArguments(["--test-args=--skip x", "a.rs"])).toEqual({
+			rustdoc: ["a.rs"],
+			harness: ["--skip", "x"],
+		});
 	});
 
 	test("ignored is marked by name, as many times as it is listed", () => {
@@ -91,7 +126,21 @@ describe("what one command ran", () => {
 
 	test("a library and a program of the same name are told apart by cargo's own line", () => {
 		const both = seenBy("j", [record("p-1111", ["t"]), record("p-2222", ["t"])], lib + main);
-		expect(both.map((t) => t.target)).toEqual(["unittests src/lib.rs", "unittests src/main.rs"]);
+		expect(both.map((t) => t.target)).toEqual(["unittests src/lib.rs (p-1111)", "unittests src/main.rs (p-2222)"]);
+	});
+
+	test("two programs built from one source file are two targets, whatever their hashes", () => {
+		const unit = (name: string, hash: string) => `${name}-${hash.repeat(16)}`;
+		const line = (u: string) => `     Running unittests src/main.rs (target/x/deps/${u})\n`;
+		const ran = (...units: string[]) =>
+			seenBy(
+				"j",
+				units.map((u) => record(u, ["same"])),
+				units.map(line).join(""),
+			);
+		const both = ran(unit("one", "a"), unit("two", "b"));
+		expect(compare(both, ran(unit("one", "c"), unit("two", "d")))).toEqual([]);
+		expect(compare(both, ran(unit("one", "c"), unit("one", "c"))).map((d) => d.kind)).toEqual(["extra", "missing"]);
 	});
 
 	test("a binary cargo ran and nobody recorded is an error, not a target without tests", () => {
@@ -108,34 +157,72 @@ describe("what one command ran", () => {
 
 describe("ci.yml", () => {
 	const yml = readFileSync(join(import.meta.dir, "../../.github/workflows/ci.yml"), "utf-8");
+	/** The real file with one edit, which has to have found its place. */
+	const edited = (from: string, to: string) => {
+		expect(yml.split(from).length).toBe(2);
+		return yml.replace(from, () => to);
+	};
+	const RUST = "  rust:\n    name:";
+	const MATRIX_STEP = "      - run: ${" + "{ matrix.run }}\n";
+	const CLIPPY = "          - name: clippy\n";
 
 	test("the real file still has the shape the nightly check reads", () => {
 		const { env, jobs } = fastJobs(yml);
 		expect(env.RUSTUP_TOOLCHAIN).toMatch(/^\d+\.\d+\.\d+$/);
 		expect(jobs.length).toBeGreaterThan(0);
 		for (const job of jobs) expect(job.name).toStartWith("test");
+		expect(jobs.map((job) => job.name)).not.toContain("clippy");
 	});
 
-	const rust = (over: string, entry = "{ name: test a, run: cargo test }") =>
-		`jobs:\n  rust:\n    strategy: { matrix: { include: [${entry}] } }\n${over}`;
-	const steps = `    steps: [{ run: "\${{ matrix.run }}" }]\n`;
-
-	test("only the test entries are taken, with the job's env", () => {
-		const entries = "{ name: clippy, run: lint }, { name: test a, run: cargo test -p a }";
-		expect(fastJobs(rust(`    env: { A: "1" }\n${steps}`, entries))).toEqual({
-			env: { A: "1" },
-			jobs: [{ name: "test a", run: "cargo test -p a" }],
+	// Each of these would leave the comparison equal while the jobs on GitHub ran something else.
+	const engine = "scripts/with-rust.sh cargo test -p card_engine";
+	const cases: [string, string, string, string][] = [
+		["a job that waits for one a pull request skips", RUST, `  rust:\n    needs: smoke\n    name:`, "has `needs`"],
+		["a condition on the job", RUST, `  rust:\n    if: false\n    name:`, "has `if`"],
+		["another runner", "    strategy:\n", "    container: x\n    strategy:\n", "has `container`"],
+		["env for the whole workflow", "\njobs:\n", "\nenv: { RUSTFLAGS: x }\njobs:\n", "the workflow has `env`"],
+		["a shell for the whole workflow", "\njobs:\n", "\ndefaults: { run: { shell: sh } }\njobs:\n", "has `defaults`"],
+		["fewer pull requests", "  pull_request:\n", "  pull_request: { paths: [src] }\n", "every pull request"],
+		["a second test step", MATRIX_STEP, `${MATRIX_STEP}      - run: ${engine}\n`, "step of another kind"],
+		["the matrix command twice", MATRIX_STEP, MATRIX_STEP + MATRIX_STEP, "runs its matrix command 2 times"],
+		["no matrix command", MATRIX_STEP, "", "runs its matrix command 0 times"],
+		["a condition on the step", MATRIX_STEP, `${MATRIX_STEP}        if: false\n`, "has `if`"],
+		[
+			"a step allowed to fail",
+			MATRIX_STEP,
+			`${MATRIX_STEP}        continue-on-error: true\n`,
+			"has `continue-on-error`",
+		],
+		[
+			"tests under another name",
+			CLIPPY,
+			`          - name: engine again\n            run: ${engine}\n${CLIPPY}`,
+			"may run tests",
+		],
+		[
+			"tests behind a lint",
+			"run: CLIPPY_FORCE=1 scripts/clippy.sh",
+			`run: scripts/clippy.sh && ${engine}`,
+			"may run tests",
+		],
+		["an excluded entry", "        include:\n", "        exclude: []\n        include:\n", "plain `include` list"],
+		[
+			"tests in another job",
+			"      - run: bun run typecheck\n",
+			`      - run: ${engine}\n`,
+			"job `js` may run Rust tests",
+		],
+		["a command filled in by GitHub", `-p card_engine\n`, "-p ${" + "{ github.actor }}\n", "not plain text"],
+	];
+	for (const [what, from, to, why] of cases) {
+		test(`refused: ${what}`, () => {
+			expect(() => fastJobs(edited(from, to))).toThrow(why);
 		});
-	});
+	}
 
-	test("a shape it would misread is refused", () => {
+	test("refused: no rust job, or no test entry in it", () => {
 		expect(() => fastJobs("jobs: {}")).toThrow("no `rust` job");
-		expect(() => fastJobs(rust(steps, "{ name: clippy, run: lint }"))).toThrow("no rust matrix entry is named");
-		expect(() => fastJobs(rust(`    if: false\n${steps}`))).toThrow("the rust job has `if`");
-		expect(() => fastJobs(rust(`    steps: [{ run: "\${{ matrix.run }} --lib" }]\n`))).toThrow("one plain step");
-		expect(() => fastJobs(rust(`    steps: [{ run: "\${{ matrix.run }}", if: x }]\n`))).toThrow("one plain step");
-		expect(() => fastJobs(rust(steps, "{ name: test a, run: cargo test, os: x }"))).toThrow("exactly `name` and `run`");
-		expect(() => fastJobs(rust(steps, `{ name: test a, run: "cargo test \${{ x }}" }`))).toThrow("not plain text");
+		expect(() => fastJobs(yml.replaceAll("- name: test ", "- name: check "))).toThrow("may run tests");
 	});
 });
 
@@ -170,7 +257,7 @@ esac
 
 	test("lists the binary's tests, ignored ones marked, and honours the command's own filter", () =>
 		at(async (dir) => {
-			const it = { package: "p", target: "tests/it.rs", job: "test it" };
+			const it = { package: "p", target: "tests/it.rs (it-abc)", job: "test it" };
 			expect(await run(dir, `${announce}; ${binary}`)).toEqual([
 				{ ...it, name: "fast", ignored: false },
 				{ ...it, name: "slow", ignored: true },
@@ -183,5 +270,6 @@ esac
 			await expect(run(dir, `${announce}; ${binary}; exit 3`)).rejects.toThrow("exit 3");
 			await expect(run(dir, announce)).rejects.toThrow("not recorded: binary it-abc");
 			await expect(run(dir, `${announce}; $CARGO_TARGET_TEST_TRIPLE_RUNNER false`)).rejects.toThrow("exit 1");
+			await expect(run(dir, `${announce}; ${binary} --bench`)).rejects.toThrow("exit 1");
 		}));
 });

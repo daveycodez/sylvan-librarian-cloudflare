@@ -29,43 +29,92 @@ export type Difference = { kind: "missing" | "extra" | "ignored"; line: string }
 type Yaml = Record<string, unknown>;
 const isMap = (value: unknown): value is Yaml => typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Matrix commands known to run no tests. */
+const RUNS_NO_TESTS = [
+	/^(CLIPPY_FORCE=1 )?scripts\/clippy\.sh$/,
+	/^scripts\/with-rust\.sh cargo (build|check|clippy|rustc) [^;&|`$\n]*$/,
+];
+/** What a command that could run Rust tests has in it, for the jobs that are not the matrix. */
+const COULD_RUN_TESTS = /\b(cargo|with-rust|test-builder|gate|nextest)\b/;
+
 /**
  * The matrix entries of ci.yml's `rust` job whose name starts with `test`, and the job's env.
  *
- * Refuses any shape it would misread: a condition, an extra matrix axis or a wrapped command would
- * make what GitHub runs differ from what is run here.
+ * Everything here is a list of what is understood, and anything else is refused. A setting this did
+ * not know could keep the jobs from running at all (`needs: smoke` skips them on every pull request)
+ * or run tests a second time beside the matrix, and the comparison would still come out equal.
+ * tests/scripts/rust-test-parity.test.ts reads the real file, so a refusal is red on the pull
+ * request that causes it.
  */
 export function fastJobs(yml: string): FastJobs {
 	const refuse = (why: string): never => {
 		throw new Error(`ci.yml: ${why}. scripts/rust-test-parity.ts reads the fast test jobs from there; teach it.`);
 	};
+	const only = (map: Yaml, known: string[], what: string) => {
+		const other = Object.keys(map).filter((key) => !known.includes(key));
+		if (other.length > 0) refuse(`${what} has \`${other.join("`, `")}\``);
+	};
 	const literal = (value: unknown, what: string): string => {
-		if (typeof value !== "string" || value.trim() === "" || value.includes("${{")) refuse(`${what} is not plain text`);
+		if (typeof value !== "string" || value.trim() === "" || value.includes("${" + "{"))
+			refuse(`${what} is not plain text`);
 		return value as string;
 	};
+
 	const root = Bun.YAML.parse(yml);
-	const rust = isMap(root) && isMap(root.jobs) ? root.jobs.rust : undefined;
-	if (!isMap(rust)) return refuse("there is no `rust` job");
-	for (const key of ["if", "defaults", "continue-on-error", "container"]) {
-		if (key in rust) refuse(`the rust job has \`${key}\``);
+	if (!isMap(root) || !isMap(root.jobs) || !isMap(root.jobs.rust)) return refuse("there is no `rust` job");
+	only(root, ["name", "on", "jobs", "permissions"], "the workflow");
+	if (!Bun.deepEquals(root.on, { pull_request: null, push: { branches: ["main"] } })) {
+		refuse("it does not run on exactly every pull request and every push to main");
 	}
-	const steps = Array.isArray(rust.steps) ? rust.steps.filter(isMap) : [];
-	const runs = steps.filter((step) => String(step.run ?? "").includes("matrix.run"));
-	if (runs.length !== 1 || runs[0]?.run !== `\${{ matrix.run }}` || Object.keys(runs[0]).some((k) => k !== "run")) {
-		refuse("the rust job does not run `matrix.run` as one plain step, alone and unconditional");
+
+	const rust = root.jobs.rust;
+	only(rust, ["name", "runs-on", "strategy", "env", "steps", "timeout-minutes"], "the rust job");
+	if (rust["runs-on"] !== "ubuntu-latest") refuse("the rust job does not run on ubuntu-latest, where the nightly does");
+
+	let matrixSteps = 0;
+	for (const step of Array.isArray(rust.steps) ? rust.steps : []) {
+		if (!isMap(step)) return refuse("a rust step is not a map");
+		if (step.run === "${" + "{ matrix.run }}") {
+			only(step, ["name", "run"], "the rust step that runs the matrix command");
+			matrixSteps++;
+		} else if (/^rustup toolchain install [^;&|`\n]*$/.test(String(step.run))) {
+			only(step, ["name", "run"], "the rust step that installs the toolchain");
+		} else if (/^actions\/checkout@/.test(String(step.uses))) {
+			only(step, ["name", "uses"], "the rust job's checkout");
+		} else if (/^actions\/cache@/.test(String(step.uses))) {
+			only(step, ["name", "uses", "with"], "the rust job's cache");
+		} else refuse(`the rust job has a step of another kind: ${JSON.stringify(step.run ?? step.uses)}`);
 	}
-	const matrix = isMap(rust.strategy) ? rust.strategy.matrix : undefined;
+	if (matrixSteps !== 1) refuse(`the rust job runs its matrix command ${matrixSteps} times`);
+
+	const strategy = isMap(rust.strategy) ? rust.strategy : {};
+	only(strategy, ["fail-fast", "matrix"], "the rust job's strategy");
+	const matrix = strategy.matrix;
 	if (!isMap(matrix) || Object.keys(matrix).join() !== "include" || !Array.isArray(matrix.include)) {
 		return refuse("the rust job's matrix is not a plain `include` list");
 	}
-	const entries = matrix.include.map((entry: unknown) => {
+	const jobs: FastJobs["jobs"] = [];
+	for (const entry of matrix.include as unknown[]) {
 		if (!isMap(entry) || Object.keys(entry).sort().join() !== "name,run") {
 			return refuse("a rust matrix entry is not exactly `name` and `run`");
 		}
-		return { name: literal(entry.name, "a matrix name"), run: literal(entry.run, "a matrix command") };
-	});
-	const jobs = entries.filter((entry) => /^test\b/.test(entry.name));
+		const name = literal(entry.name, "a matrix name");
+		const run = literal(entry.run, "a matrix command");
+		if (/^test\b/.test(name)) jobs.push({ name, run });
+		else if (!RUNS_NO_TESTS.some((known) => known.test(run.trim()))) {
+			refuse(`matrix entry \`${name}\` is not named \`test …\` and its command may run tests: ${run.trim()}`);
+		}
+	}
 	if (jobs.length === 0) refuse("no rust matrix entry is named `test …`");
+
+	for (const [name, job] of Object.entries(root.jobs)) {
+		if (name === "rust") continue;
+		const steps = isMap(job) && Array.isArray(job.steps) ? job.steps.filter(isMap) : undefined;
+		if (!steps) return refuse(`job \`${name}\` has no steps to read`);
+		const suspect = steps.find((step) => COULD_RUN_TESTS.test(String(step.run ?? "")));
+		if (suspect) refuse(`job \`${name}\` may run Rust tests beside the matrix: ${String(suspect.run).trim()}`);
+	}
+
 	const env = isMap(rust.env) ? rust.env : {};
 	return {
 		env: Object.fromEntries(Object.entries(env).map(([key, value]) => [key, literal(value, `env ${key}`)])),
@@ -77,7 +126,8 @@ export function fastJobs(yml: string): FastJobs {
  * The tests one command recorded, matched against the binaries cargo said it was running.
  *
  * A record alone cannot tell a library's unit tests from those of a program of the same name; cargo's
- * `Running unittests src/lib.rs (…/name-hash)` line can. And a `Running` line without its record is a
+ * `Running unittests src/lib.rs (…/name-hash)` line can; two programs built from one source file differ
+ * only in the name before the hash, so a target is named by both. And a `Running` line without its record is a
  * binary the recorder never saw, which would otherwise read as tests that do not exist.
  */
 export function seenBy(job: string, records: TestRecord[], cargoOutput: string): Seen[] {
@@ -104,7 +154,10 @@ export function seenBy(job: string, records: TestRecord[], cargoOutput: string):
 	const seen = records.flatMap((r) =>
 		r.tests.map((test) => ({
 			package: r.package,
-			target: r.kind === "doctests" ? `doctests of ${r.unit}` : (targets.get(r.unit) ?? r.unit),
+			target:
+				r.kind === "doctests"
+					? `doctests of ${r.unit}`
+					: `${targets.get(r.unit)} (${r.unit.replace(/-[0-9a-f]{16}$/, "")})`,
 			...test,
 			job,
 		})),
