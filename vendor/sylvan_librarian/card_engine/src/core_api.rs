@@ -5723,8 +5723,8 @@ mod tests {
     /// ...and spends none while BINDING, where `artist:`, `t:`, `name:` and `o:` regexes run over a
     /// store's whole vocabulary before any row is walked (`LangReach`). Each text below exhausts
     /// the budget and is on no German printing: the artist of an English one, the type line of a
-    /// card with no German at all, and the name and rules text a reversible English printing
-    /// prints instead of its card's.
+    /// card with no German at all, the name and rules text a reversible English printing prints
+    /// instead of its card's — and the card's, where German has only the reversible printing.
     #[test]
     fn a_pinned_language_binds_its_regexes_to_its_own_printings() {
         let evil = format!("{}b", "a".repeat(60));
@@ -5752,19 +5752,47 @@ mod tests {
         own_en["card_faces"] = json!([face, face]);
         own_en["card_artist"] = json!("Blume");
         own_en["prefer_score"] = json!(10.0);
-        let store = build_store(&[one_en, one_de, two_en, own_en]).1;
-        assert_eq!(store.data().indexes.name_divergent.len(), 1, "the reversible printing prints its own text");
+        let mut rows = vec![one_en.clone(), one_de, two_en, own_en];
+        // The other way round: the CARD's name and text are the English printing's, and the one
+        // German printing is reversible. In each printing space, one whose own text matches and one
+        // whose does not.
+        for (i, (own, canonical)) in [("Blume", true), ("Blume", false), ("Zwei", true), ("Zwei", false)].into_iter().enumerate() {
+            let mut en = one_en.clone();
+            en["card_name"] = json!(format!("{evil}{i}"));
+            en["card_name_folded"] = en["card_name"].clone();
+            en["oracle_id"] = json!(format!("oracle-own-{i}"));
+            en["scryfall_id"] = json!(format!("own-{i}-en"));
+            en["illustration_id"] = json!(format!("own-{i}-en-art"));
+            en["oracle_text"] = json!(evil);
+            let mut de = en.clone();
+            let face = json!({ "name": own, "type_line": "Blume", "oracle_text": own, "colors": ["R"] });
+            de["card_name"] = json!(format!("{own} // {own}"));
+            de["card_name_folded"] = de["card_name"].clone();
+            de["scryfall_id"] = json!(format!("own-{i}-de"));
+            de["illustration_id"] = json!(format!("own-{i}-de-art"));
+            de["card_layout"] = json!("reversible_card");
+            de["card_faces"] = json!([face, face]);
+            de["card_artist"] = json!("Blume");
+            de["prefer_score"] = json!(10.0);
+            de["is_canonical"] = json!(canonical);
+            de["card_compat_blob"] = json!({"lang": "de"});
+            rows.extend([en, de]);
+        }
+        let store = build_store(&rows).1;
+        assert_eq!(store.data().indexes.name_divergent.len(), 5, "the reversible printings print their own text");
 
         let pattern = || value("RegexValueNode", "((?=a)a+)+(?!b)b|blume");
-        for (attr, orig) in [("card_artist", "artist"), ("card_types", "t"), ("card_name", "name"), ("oracle_text", "o")] {
+        // Of the five German printings, the two reversible ones that say "Zwei" miss by name and text.
+        for (attr, orig, hits) in [("card_artist", "artist", 5), ("card_types", "t", 5), ("card_name", "name", 3), ("oracle_text", "o", 3)] {
             let leaf = || term(attr, orig, pattern());
             for unique in ["card", "printing", "artwork"] {
                 let run = |tree: Value| store.query_value(&tree, &opts_with(unique, false));
                 for tree in [and_of(vec![leaf(), lang_filter("de")]), and_of(vec![and_of(vec![lang_filter("de"), leaf()])])] {
                     let out = run(tree).unwrap_or_else(|e| panic!("{orig} {unique}: refused over another language: {}", e.msg));
-                    assert_eq!((out.total, &out.rows[0]["lang"]), (1, &json!("de")), "{orig} {unique}");
+                    assert_eq!(out.total, hits, "{orig} {unique}");
+                    assert!(out.rows.iter().all(|r| r["lang"] == json!("de")), "{orig} {unique}");
                 }
-                assert_eq!(run(and_of(vec![not_of(leaf()), lang_filter("de")])).expect("negated").total, 0, "-{orig} {unique}");
+                assert_eq!(run(and_of(vec![not_of(leaf()), lang_filter("de")])).expect("negated").total, 5 - hits, "-{orig} {unique}");
                 // Where the English printings ARE the query's, or nothing is pinned, it is refused as before.
                 for language in [lang_filter("en"), lang_filter("any"), or_of(vec![lang_filter("de"), lang_filter("zz")])] {
                     let err = run(and_of(vec![leaf(), language])).expect_err("an English text exhausts the budget");

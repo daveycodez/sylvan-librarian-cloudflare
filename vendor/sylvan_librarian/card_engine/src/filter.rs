@@ -3393,6 +3393,12 @@ impl FilterExpr {
     /// every needle but a joined-name seam, an anchored regex over a name, or a word in an Omen's
     /// text — leaves the tree byte-identical, and nothing downstream of the binder can tell.
     ///
+    /// UNDER A `LangReach` A REGEX IS ASKED OF THE PRINTING'S TEXT ALONE: every reached card goes in
+    /// the first set and those its printing satisfies in the second, so the leaf — which reads the
+    /// CARD, whose text may be another language's to spend the backtrack budget on — is never
+    /// evaluated for a printing that prints its own. That is why the `Not` comes first: the widened
+    /// driver evaluates an `And` in the order written, and stops at the first False.
+    ///
     /// Regexes with a `~` are left alone (the alias is a card's own face name, bound per card
     /// elsewhere), and `o:` on a face-count over two is searched as empty on both sides, as the
     /// card's own column is.
@@ -3470,6 +3476,8 @@ impl FilterExpr {
         if !all && only.is_empty() {
             return;
         }
+        // Under a reach, a regex takes the printing's word and never reads the card's (see above).
+        let own_only = reach.is_some() && matches!(reading, Reading::Regex(..));
         // (the card's `card_name_id`, card id) for every card the two readings disagree on.
         let mut gain: Vec<(u32, u32)> = Vec::new();
         let mut lose: Vec<(u32, u32)> = Vec::new();
@@ -3493,7 +3501,7 @@ impl FilterExpr {
                     (contains_per_face(word, *field, crate::lower_name(card, strings)), contains_per_face(word, *field, &own.lower))
                 }
                 Reading::Regex(TextField::NameLower, regex) => (
-                    regex_matches_face_split(regex, TextField::NameLower, crate::lower_name(card, strings)),
+                    own_only || regex_matches_face_split(regex, TextField::NameLower, crate::lower_name(card, strings)),
                     regex_matches_face_split(regex, TextField::NameLower, &own.lower),
                 ),
                 Reading::Contains(field, word) => {
@@ -3504,7 +3512,8 @@ impl FilterExpr {
                     )
                 }
                 Reading::Regex(field, regex) => (
-                    card_text(TextSearchField::OracleTextLower).is_some_and(|s| regex_matches_face_split(regex, *field, s)),
+                    card_text(TextSearchField::OracleTextLower)
+                        .is_some_and(|s| own_only || regex_matches_face_split(regex, *field, s)),
                     own.oracle.iter().any(|t| regex.is_match(t)),
                 ),
             };
@@ -3512,6 +3521,10 @@ impl FilterExpr {
             match (card_hit, own_hit) {
                 (false, true) => gain.push(key),
                 (true, false) => lose.push(key),
+                (true, true) if own_only => {
+                    lose.push(key);
+                    gain.push(key);
+                }
                 _ => {}
             }
         }
@@ -3528,7 +3541,7 @@ impl FilterExpr {
         };
         let mut tree = std::mem::replace(self, FilterExpr::True);
         if !lose.is_empty() {
-            tree = FilterExpr::And(vec![tree, FilterExpr::Not(Box::new(set(&lose)))]);
+            tree = FilterExpr::And(vec![FilterExpr::Not(Box::new(set(&lose))), tree]);
         }
         *self = if gain.is_empty() { tree } else { FilterExpr::Or(vec![tree, set(&gain)]) };
     }
