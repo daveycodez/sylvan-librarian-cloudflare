@@ -4,7 +4,7 @@
 // mid-run and a real replacement run publishing, is `bun run harness:failover`.
 
 import { describe, expect, test } from "bun:test";
-import { formatManifestKey } from "../../src/engine/store-kv";
+import { formatManifestKey, STORE_CONTENT_GENERATION } from "../../src/engine/store-kv";
 import { DUMP_KINDS } from "../../src/import-phases";
 import {
 	COORDINATOR_POINTER_KEY,
@@ -367,7 +367,13 @@ describe("runImportWatchdog", () => {
 		await startNightlyImport(envOf(kv, ns), NOW, fresh);
 		expect(urls).toEqual([`?reason=cron&name=singleton&epoch=0&bulk=${Date.parse(stamp)}`]);
 
-		await kv.put(formatManifestKey(), JSON.stringify({ built_at: String(Date.parse(stamp) / 1000 + 600) }));
+		await kv.put(
+			formatManifestKey(),
+			JSON.stringify({
+				built_at: String(Date.parse(stamp) / 1000 + 600),
+				content_generation: STORE_CONTENT_GENERATION,
+			}),
+		);
 		expect(await startNightlyImport(envOf(kv, ns), NOW, fresh)).toBeNull();
 		expect(urls.length).toBe(1);
 	});

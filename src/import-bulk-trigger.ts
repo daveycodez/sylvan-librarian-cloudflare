@@ -25,9 +25,18 @@
  * it no longer re-imports a store the tick already built from the same dumps. A failed run is not
  * retried by the tick (the coordinator remembers which dumps it last attempted); the backstop
  * retries it once a day, as the nightly always did.
+ *
+ * A store of an OLDER CONTENT GENERATION than this code builds is behind too, however new its dumps
+ * (2026-12-24). A push to main rebuilds for the generation itself, but its Worker can still go live
+ * over an older store: a deploy interrupted after it published is retried, finds its store current and
+ * writes no fence, and a nightly the previous Worker began in between publishes its own after that
+ * check. A code-only deploy never builds one at all. Nothing else would notice until Scryfall's next
+ * refresh. OLDER only: a rollback's code meeting a newer store leaves it, and so does the outgoing
+ * Worker in the minutes between a deploy's store and its Worker. Settled dumps only, like any build.
  */
 
-import { ARCHIVE_FORMAT_VERSION, formatManifestKey, MANIFEST_KEY } from "./engine/store-kv";
+import { DEPLOY_FENCE_KEY, parseDeployFence } from "./engine/kv-retention";
+import { ARCHIVE_FORMAT_VERSION, formatManifestKey, MANIFEST_KEY, STORE_CONTENT_GENERATION } from "./engine/store-kv";
 import { DUMP_KINDS } from "./import-phases";
 
 /** Scryfall's dump listing. Overridable for tests and self-hosted mirrors (SCRYFALL_BULK_URL var). */
@@ -42,6 +51,17 @@ export const TURNOVER_SPREAD_MS = 60 * 60_000;
 export const SETTLE_MS = 45 * 60_000;
 /** How long the tick waits on Scryfall's listing before trying again next tick. */
 export const LISTING_TIMEOUT_MS = 10_000;
+/**
+ * How long after a deploy began (its fence) an older generation, or no store at all, is not yet
+ * believed, whatever its dumps' age. The deploy published its own store moments before this Worker went
+ * live, and KV may go on showing what was there before it for a minute or more; an import started on
+ * that would rebuild what is already there, and the coordinator would not refuse it: only other code
+ * has tried those dumps. Workers Builds ends a build at 20 minutes, and the fence is written before the build.
+ *
+ * It holds the tick, which asks again in ten minutes. Never the backstop: that is the one retry a day of
+ * a run that failed, and the tick would refuse those dumps once the hold is over.
+ */
+export const DEPLOY_HOLD_MS = 30 * 60_000;
 
 /** `sylvan-librarian-worker/<YYYYMMDD>` — Scryfall rejects default UAs. */
 export function scryfallUserAgent(d: Date = new Date()): string {
@@ -110,14 +130,20 @@ interface ManifestKV {
 	get(key: string, type: "json"): Promise<unknown>;
 }
 
+export interface LiveStore {
+	/** When it was built (ms). */
+	builtAtMs: number;
+	/** The STORE_CONTENT_GENERATION it was built under; 0 when its manifest records none, as store-age.ts reads it. */
+	generation: number;
+}
+
 /**
- * The live store's `built_at` in ms: null when no manifest for this build's format is published,
- * "error" when KV could not be read. The legacy key counts only for this format, as readManifest
- * has it.
+ * The live store: null when no manifest for this build's format is published, "error" when KV could
+ * not be read. The legacy key counts only for this format, as readManifest has it.
  */
-export async function liveStoreBuiltAt(kv: ManifestKV): Promise<number | null | "error"> {
+export async function liveStore(kv: ManifestKV): Promise<LiveStore | null | "error"> {
 	try {
-		type Manifest = { built_at?: unknown; format_version?: unknown } | null;
+		type Manifest = { built_at?: unknown; format_version?: unknown; content_generation?: unknown } | null;
 		let manifest = (await kv.get(formatManifestKey(ARCHIVE_FORMAT_VERSION), "json")) as Manifest;
 		if (!manifest) {
 			const legacy = (await kv.get(MANIFEST_KEY, "json")) as Manifest;
@@ -125,10 +151,22 @@ export async function liveStoreBuiltAt(kv: ManifestKV): Promise<number | null | 
 		}
 		if (!manifest) return null;
 		const seconds = Number(manifest.built_at);
-		return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
+		if (!Number.isFinite(seconds) || seconds <= 0) return null;
+		return { builtAtMs: seconds * 1000, generation: Number(manifest.content_generation ?? 0) || 0 };
 	} catch (err) {
 		console.warn(`Bulk trigger: could not read the store manifest (${err})`);
 		return "error";
+	}
+}
+
+/** Why a store this code did not build is not to be replaced yet, or null when nothing holds it (DEPLOY_HOLD_MS). */
+async function deployHold(kv: ManifestKV, now: number): Promise<string | null> {
+	try {
+		const fence = parseDeployFence(await kv.get(DEPLOY_FENCE_KEY, "json"));
+		if (!fence || now - fence.at >= DEPLOY_HOLD_MS) return null;
+		return `a deploy began ${new Date(fence.at).toISOString()} and may have published a newer one`;
+	} catch (err) {
+		return `the deploy fence could not be read (${err})`;
 	}
 }
 
@@ -155,16 +193,27 @@ export async function bulkGate(
 			? { kind: "start", bulkMs: null, why: "Scryfall's /bulk-data listing was unusable; starting anyway (backstop)" }
 			: { kind: "skip", why: "Scryfall's /bulk-data listing was unusable; asking again next tick" };
 	}
-	const builtAt = await liveStoreBuiltAt(kv);
-	if (builtAt === "error") {
+	const live = await liveStore(kv);
+	if (live === "error") {
 		return backstop
 			? { kind: "start", bulkMs: stamps.newestMs, why: "the manifest could not be read; starting anyway (backstop)" }
 			: { kind: "skip", why: "the manifest could not be read; asking again next tick" };
 	}
-	const verdict = judgeStore(stamps, builtAt, now);
-	return verdict.kind === "stale"
-		? { kind: "start", bulkMs: stamps.newestMs, why: verdict.why }
-		: { kind: "skip", why: verdict.why };
+	const verdict = judgeStore(stamps, live?.builtAtMs ?? null, now);
+	const older = live === null || live.generation < STORE_CONTENT_GENERATION;
+	if (verdict.kind === "settling" || (verdict.kind === "current" && !older)) return { kind: "skip", why: verdict.why };
+	let why = verdict.why;
+	if (verdict.kind === "current") {
+		why = `the store is content generation ${live?.generation}, and this code builds ${STORE_CONTENT_GENERATION}`;
+		// judgeStore calls a store built mid-refresh current until the refresh's next dump lands.
+		if (!bulkSettled(stamps, now)) {
+			return { kind: "skip", why: `${why}, but Scryfall is mid-refresh; waiting for it to finish` };
+		}
+	}
+	const hold = older && !backstop ? await deployHold(kv, now) : null;
+	return hold === null
+		? { kind: "start", bulkMs: stamps.newestMs, why }
+		: { kind: "skip", why: `${why}, but ${hold}; asking again next tick` };
 }
 
 /** Scryfall's listing, with a deadline. */

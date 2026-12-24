@@ -830,7 +830,8 @@ fn card_is_vanilla(card: &AOracleCard, strings: &AStrings) -> bool {
     match card.faces.first() {
         // `oracle_text_lower_id` is ALREADY the reminder-stripped form, and a textless card interns
         // "" rather than NONE_STR — so absence and emptiness agree and the strip is not repeated.
-        None => str_at(strings, u32::from(card.oracle_text_lower_id)).is_none_or(str::is_empty),
+        // Trimmed as a face is: two lines of nothing but reminders leave the break between them.
+        None => str_at(strings, u32::from(card.oracle_text_lower_id)).is_none_or(|t| t.trim().is_empty()),
         // A FACE carries the printed string (nothing strips a face's text at build), so the strip
         // happens here — for the one face, never the whole list.
         Some(front) => str_at(strings, u32::from(front.oracle_text_id)).is_none_or(text_blank_after_reminders),

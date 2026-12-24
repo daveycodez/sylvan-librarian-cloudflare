@@ -285,8 +285,9 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | "timeout"
 
 /**
  * The backstop cron: start a run on whichever coordinator the pointer names — unless the live store
- * already holds Scryfall's newest dumps (the tick built it last night). When Scryfall or the
- * manifest cannot be asked it starts anyway, as the nightly always did. Null when it started nothing.
+ * already holds Scryfall's newest dumps in this code's content generation (the tick built it last
+ * night). When Scryfall or the manifest cannot be asked it starts anyway, as the nightly always did.
+ * Null when it started nothing.
  */
 export async function startNightlyImport(
 	env: WatchdogEnv,

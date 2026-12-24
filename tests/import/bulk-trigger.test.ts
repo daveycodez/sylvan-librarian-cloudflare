@@ -3,13 +3,20 @@
 // coordinator's half — a run in flight, dumps already tried — is `bun run harness:failover` (10).
 
 import { describe, expect, test } from "bun:test";
-import { ARCHIVE_FORMAT_VERSION, formatManifestKey, MANIFEST_KEY } from "../../src/engine/store-kv";
+import { DEPLOY_FENCE_KEY } from "../../src/engine/kv-retention";
+import {
+	ARCHIVE_FORMAT_VERSION,
+	formatManifestKey,
+	MANIFEST_KEY,
+	STORE_CONTENT_GENERATION,
+} from "../../src/engine/store-kv";
 import {
 	bulkGate,
 	bulkSettled,
 	bulkStamps,
+	DEPLOY_HOLD_MS,
 	judgeStore,
-	liveStoreBuiltAt,
+	liveStore,
 	SETTLE_MS,
 	TURNOVER_SPREAD_MS,
 } from "../../src/import-bulk-trigger";
@@ -119,34 +126,37 @@ class MapKV {
 	}
 }
 
-describe("liveStoreBuiltAt", () => {
-	test("reads this format's manifest, in ms", async () => {
+describe("liveStore", () => {
+	test("reads this format's manifest: its build time in ms, and its generation", async () => {
 		const kv = new MapKV();
-		kv.values.set(formatManifestKey(ARCHIVE_FORMAT_VERSION), JSON.stringify({ built_at: "1794608158" }));
-		expect(await liveStoreBuiltAt(kv)).toBe(1_794_608_158_000);
+		kv.values.set(
+			formatManifestKey(ARCHIVE_FORMAT_VERSION),
+			JSON.stringify({ built_at: "1794608158", content_generation: 99 }),
+		);
+		expect(await liveStore(kv)).toEqual({ builtAtMs: 1_794_608_158_000, generation: 99 });
 	});
 
 	test("the legacy key counts only for this format", async () => {
 		const kv = new MapKV();
 		kv.values.set(MANIFEST_KEY, JSON.stringify({ built_at: "100", format_version: ARCHIVE_FORMAT_VERSION }));
-		expect(await liveStoreBuiltAt(kv)).toBe(100_000);
+		expect(await liveStore(kv)).toEqual({ builtAtMs: 100_000, generation: 0 });
 		kv.values.set(MANIFEST_KEY, JSON.stringify({ built_at: "100", format_version: ARCHIVE_FORMAT_VERSION - 1 }));
-		expect(await liveStoreBuiltAt(kv)).toBeNull();
+		expect(await liveStore(kv)).toBeNull();
 	});
 
 	test("a KV failure is 'error', not 'no store'", async () => {
 		const broken = { get: async () => Promise.reject(new Error("kv down")) };
-		expect(await liveStoreBuiltAt(broken)).toBe("error");
+		expect(await liveStore(broken)).toBe("error");
 	});
 });
 
 describe("bulkGate", () => {
 	const now = at("2026-11-13T22:30:00Z");
-	const nightlyStore = () => {
+	const nightlyStore = (generation?: number) => {
 		const kv = new MapKV();
 		kv.values.set(
 			formatManifestKey(ARCHIVE_FORMAT_VERSION),
-			JSON.stringify({ built_at: String(at("2026-11-13T11:25:09Z") / 1000) }),
+			JSON.stringify({ built_at: String(at("2026-11-13T11:25:09Z") / 1000), content_generation: generation }),
 		);
 		return kv;
 	};
@@ -166,7 +176,10 @@ describe("bulkGate", () => {
 		const kv = new MapKV();
 		kv.values.set(
 			formatManifestKey(ARCHIVE_FORMAT_VERSION),
-			JSON.stringify({ built_at: String(at("2026-11-13T23:12:00Z") / 1000) }),
+			JSON.stringify({
+				built_at: String(at("2026-11-13T23:12:00Z") / 1000),
+				content_generation: STORE_CONTENT_GENERATION,
+			}),
 		);
 		const gate = await bulkGate(kv, at("2026-11-14T11:17:00Z"), true, async () => listing(REFRESHED_1113));
 		expect(gate.kind).toBe("skip");
@@ -178,5 +191,94 @@ describe("bulkGate", () => {
 		for (const backstop of [false, true]) {
 			expect((await bulkGate(nightlyStore(), at("2026-11-13T22:12:00Z"), backstop, mid)).kind).toBe("skip");
 		}
+	});
+
+	// A deploy's Worker can go live over a store of the generation before it: the file header has how.
+	describe("a store of another content generation, built from the newest dumps", () => {
+		const later = at("2026-11-14T03:00:00Z");
+		const storeOf = (generation: number | undefined, fence?: number) => {
+			const kv = new MapKV();
+			kv.values.set(
+				formatManifestKey(ARCHIVE_FORMAT_VERSION),
+				JSON.stringify({ built_at: String(at("2026-11-13T23:12:00Z") / 1000), content_generation: generation }),
+			);
+			if (fence !== undefined) kv.values.set(DEPLOY_FENCE_KEY, JSON.stringify({ at: fence }));
+			return kv;
+		};
+		const gate = (kv: Parameters<typeof bulkGate>[0], backstop = false) =>
+			bulkGate(kv, later, backstop, async () => listing(REFRESHED_1113));
+
+		test("an older one is rebuilt, by either trigger", async () => {
+			for (const generation of [STORE_CONTENT_GENERATION - 1, undefined]) {
+				for (const backstop of [false, true]) {
+					const outcome = await gate(storeOf(generation), backstop);
+					expect(outcome).toMatchObject({ kind: "start", bulkMs: at("2026-11-13T22:22:58Z") });
+					expect(outcome.why).toContain("content generation");
+				}
+			}
+		});
+
+		test("this one, or a newer one a rollback finds, is left alone", async () => {
+			for (const generation of [STORE_CONTENT_GENERATION, STORE_CONTENT_GENERATION + 1]) {
+				expect((await gate(storeOf(generation))).kind).toBe("skip");
+			}
+		});
+
+		test("right after a deploy began, KV may still show the manifest it replaced: it waits", async () => {
+			const held = await gate(storeOf(STORE_CONTENT_GENERATION - 1, later - DEPLOY_HOLD_MS + 1));
+			expect(held.kind).toBe("skip");
+			expect(held.why).toContain("a deploy began");
+			expect((await gate(storeOf(STORE_CONTENT_GENERATION - 1, later - DEPLOY_HOLD_MS))).kind).toBe("start");
+		});
+
+		// The deploy fenced the nightly these dumps started and published them itself. KV still shows what
+		// it replaced: the store from before the dumps, or, after a format bump, none under the new key.
+		test("a deploy also holds an older store whose dumps are stale, and a missing one", async () => {
+			const held = later - 5 * 60_000;
+			const behind = (generation: number | null, fence: number) => {
+				const kv = generation === null ? new MapKV() : nightlyStore(generation);
+				kv.values.set(DEPLOY_FENCE_KEY, JSON.stringify({ at: fence }));
+				return kv;
+			};
+			for (const generation of [STORE_CONTENT_GENERATION - 1, null]) {
+				const outcome = await gate(behind(generation, held));
+				expect(outcome.kind).toBe("skip");
+				expect(outcome.why).toContain("a deploy began");
+				expect((await gate(behind(generation, later - DEPLOY_HOLD_MS))).kind).toBe("start");
+				// The day's one retry of a failed run: held, it would be lost, for the tick refuses its dumps.
+				expect((await gate(behind(generation, held), true)).kind).toBe("start");
+			}
+			// A store this code built is only waiting for its dumps, as ever.
+			expect((await gate(behind(STORE_CONTENT_GENERATION, held))).kind).toBe("start");
+		});
+
+		test("a fence it cannot read holds it too", async () => {
+			const kv = storeOf(STORE_CONTENT_GENERATION - 1);
+			const broken = {
+				get: (key: string, type: "json") =>
+					key === DEPLOY_FENCE_KEY ? Promise.reject(new Error("kv down")) : kv.get(key, type),
+			};
+			expect((await gate(broken)).kind).toBe("skip");
+			expect((await gate(broken, true)).kind).toBe("start");
+		});
+
+		test("an older one built mid-refresh waits for the refresh to finish", async () => {
+			const kv = new MapKV();
+			kv.values.set(
+				formatManifestKey(ARCHIVE_FORMAT_VERSION),
+				JSON.stringify({
+					built_at: String(at("2026-11-13T22:11:00Z") / 1000),
+					content_generation: STORE_CONTENT_GENERATION - 1,
+				}),
+			);
+			const mid = async () => listing({ ...REFRESHED_1113, all_cards: "2026-11-12T22:21:40Z" });
+			for (const backstop of [false, true]) {
+				const outcome = await bulkGate(kv, at("2026-11-13T22:16:00Z"), backstop, mid);
+				expect(outcome.kind).toBe("skip");
+				expect(outcome.why).toContain("mid-refresh");
+				const settled = await bulkGate(kv, at("2026-11-13T22:06:41Z") + SETTLE_MS, backstop, mid);
+				expect(settled.kind).toBe("start");
+			}
+		});
 	});
 });

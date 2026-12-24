@@ -47,6 +47,23 @@ async function resume(change: (storage: MeteredStorage) => void) {
 	return { recorded: recorded[0]?.value, after, armed, again, released: storage.deleteAllCalls > 0 };
 }
 
+/** A run that ENDED under `code`, asked for the same dumps again: what the start answers. */
+async function finishedUnder(code: string) {
+	const storage = new MeteredStorage();
+	const ctx = { storage, abort: (why?: string) => Promise.reject(new Error(`ctx.abort: ${why}`)) };
+	const env = { STORE_KV: new FakeKV(), SCRYFALL_API_URL: "http://127.0.0.1:9" };
+	const coordinator = new (ImportCoordinator as unknown as new (c: unknown, e: unknown) => Coordinator)(ctx, env);
+	const params = new URLSearchParams({ reason: BULK_REFRESH_REASON, bulk: String(BULK_MS) });
+	const start = async () => {
+		const response = await coordinator.fetch(new Request(`https://coordinator/start-import?${params}`));
+		return (await response.json()) as { skipped?: string; alreadyRunning?: boolean };
+	};
+	await start();
+	setCode(code)(storage);
+	await storage.put("run", { state: "done", startedAt: new Date().toISOString() });
+	return start();
+}
+
 /** Every asynchronous call an alarm makes that the object can be reset during. */
 const CALLS = {
 	kv: ["get", "put", "delete", "list"],
@@ -149,6 +166,10 @@ const results = {
 	format: await resume(setCode(`${ARCHIVE_FORMAT_VERSION - 1}/${STORE_CONTENT_GENERATION}`)),
 	generation: await resume(setCode(`${ARCHIVE_FORMAT_VERSION}/${STORE_CONTENT_GENERATION - 1}`)),
 	unrecorded: await resume((s) => s.db.run("DELETE FROM meta WHERE key = 'run_code'")),
+	finished: {
+		same: await finishedUnder(`${ARCHIVE_FORMAT_VERSION}/${STORE_CONTENT_GENERATION}`),
+		older: await finishedUnder(`${ARCHIVE_FORMAT_VERSION}/${STORE_CONTENT_GENERATION - 1}`),
+	},
 	resets: {
 		retire: await resetEverywhere("superseded", async (s, kv) => {
 			s.db.run("DELETE FROM meta WHERE key = 'run_code'");

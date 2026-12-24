@@ -1878,19 +1878,30 @@ pub(crate) fn str_at(strings: &AStrings, id: u32) -> Option<&str> {
 ///     the reminder's line and lost that empty line, and would also have
 ///     joined `"Lifelink (…)\nWhen this creature dies"` into one line, which
 ///     the `o:/lifelink$/` count above rules out directly.
+///   - A LINE BREAK BEFORE THE PARENTHESIS STAYS TOO: a reminder on a line of its own leaves the
+///     line, empty. `o:/\n$/ include:extras` is 135 printings (2026-12-24) and each prints such a
+///     reminder last on a face — the Rooms, on both halves, but also "(Melds with …)", "(This
+///     token's mana cost is …)", theme and playtest cards. `fo:/\n\(/` is those and two more, which
+///     do not end so: a full stop follows the one's parenthesis, and the other's break is inside
+///     an earlier `(` nothing closes. The theme card Vampires, two reminder lines and no more, is
+///     `o:/^\n$/`. Eating the break answered `t:room o:/^$/` with none of Scryfall's 61 printings.
+///     (Ask with `\n$`: `o:/^$/` answers every one-faced card there, Lightning Bolt too.)
 ///
-/// An unclosed `(` — which no real card carries, and which `o:/\(/`'s zero
-/// rows says Scryfall does not leave standing either — strips to the end.
+/// An unclosed `(` — only the one card just named carries one, and `o:/\(/`'s
+/// zero rows says Scryfall does not leave it standing — strips to the end.
 pub(crate) fn strip_reminder_text(text: &str) -> std::borrow::Cow<'_, str> {
-    strip_delimited(text, b'(', ')')
+    strip_delimited(text, b'(', ')', |b| matches!(b, b' ' | b'\t'))
 }
 
-/// Remove every `open … close` run and the whitespace immediately before it.
+/// Remove each delimited run and the preceding whitespace selected by `trim`.
+/// Reminder text keeps line breaks. Cleave keeps its original whitespace rule.
 ///
 /// The one walk behind [`strip_reminder_text`] (parentheses) and the cleaved text of
 /// [`searchable_oracle_text`] (square brackets) — Scryfall removes both the same way, down to
-/// which side's space goes.
-fn strip_delimited(text: &str, open: u8, close: char) -> std::borrow::Cow<'_, str> {
+/// which side's space goes. They part at a line break before the opener: a reminder's is measured
+/// to stay, and no cleave card prints a bracket at the start of a line to measure, so the cleaved
+/// text goes on taking any whitespace.
+fn strip_delimited(text: &str, open: u8, close: char, trim: impl Fn(u8) -> bool) -> std::borrow::Cow<'_, str> {
     if !text.as_bytes().contains(&open) {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -1909,7 +1920,7 @@ fn strip_delimited(text: &str, open: u8, close: char) -> std::borrow::Cow<'_, st
         // ASCII bytes compare true here, and every byte of a multi-byte UTF-8
         // sequence is >= 0x80, so `start` always lands on a char boundary.
         let mut start = i;
-        while start > kept && bytes[start - 1].is_ascii_whitespace() {
+        while start > kept && trim(bytes[start - 1]) {
             start -= 1;
         }
         out.push_str(&text[kept..start]);
@@ -1971,8 +1982,8 @@ fn strip_delimited(text: &str, open: u8, close: char) -> std::borrow::Cow<'_, st
 /// trigram postings read this one string, so they all agree and none of them pays. Thirteen
 /// cards, roughly 2.5 KB across the whole store.
 ///
-/// EACH FACE OF A JOINED TEXT ON ITS OWN. A reminder takes the whitespace before it, so stripping
-/// the join took the line break out of the separator wherever the back face OPENS with a reminder:
+/// EACH FACE OF A JOINED TEXT ON ITS OWN. A reminder used to take the line break before it, so
+/// stripping the join took the one out of the separator wherever the back face OPENS with a reminder:
 /// 46 transform cards ("(Transforms from Search for Azcanta.)\n{T}: Add {U}.") lost the empty line
 /// a leading reminder leaves, and a face that is nothing but a reminder would lose its separator,
 /// and be read as part of the front. On api.scryfall.com 2026-12-24 `!"Search for Azcanta" o:/^$/`
@@ -1989,7 +2000,7 @@ fn searchable_face_text(oracle_text: &str) -> String {
         return printed;
     }
     let unbracketed: String = printed.chars().filter(|c| !matches!(c, '[' | ']')).collect();
-    let cleaved = strip_delimited(&printed, b'[', ']');
+    let cleaved = strip_delimited(&printed, b'[', ']', |b| b.is_ascii_whitespace());
     format!("{printed}\n{unbracketed}\n{cleaved}")
 }
 
