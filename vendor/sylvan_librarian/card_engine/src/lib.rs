@@ -23168,9 +23168,9 @@ fn bind_and_split_filter_value(
     filter_expr.bind_flavor_names(&data.indexes.flavor_names, &data.indexes.flavor_names_collated, &|| {
         face_flavors.get(data)
     });
-    // A reversible printing's own name and rules text, grafted on only where the needle reads
-    // differently there than on its card — see `bind_divergent_text`. After the flavor arms, so a
-    // flavor-name `Or` around a name leaf stays whole.
+    // A reversible printing's own name and rules text, grafted on where the needle reads differently
+    // there than on its card, and for a regex under a `LangReach` on every card it reaches — see
+    // `bind_divergent_text`. After the flavor arms, so a flavor-name `Or` around a name leaf stays whole.
     filter_expr.bind_divergent_text(&data.cards, &data.indexes.name_divergent, &data.strings, &|| face_flavors.divergent(data), reach.as_ref());
     if let Some(msg) = take_regex_match_failed() {
         return Err(EngineError::unsupported_regex(msg.strip_prefix(REGEX_MATCH_ERR_PREFIX).unwrap_or(&msg)));

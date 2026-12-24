@@ -3374,8 +3374,8 @@ impl FilterExpr {
         }
     }
 
-    /// Graft the REVERSIBLE PRINTING's own answer onto a `name:` or `o:` leaf — but only when the
-    /// answer differs between one of the 72 cards that have such a printing and that printing.
+    /// Graft the REVERSIBLE PRINTING's own answer onto a `name:` or `o:` leaf — where the answer differs
+    /// between one of the 72 cards that have such a printing and that printing, or `reach` asks for it.
     ///
     /// A reversible printing prints its own name ("Darksteel Colossus // Darksteel Colossus") and
     /// the rules text of its own faces, and Scryfall's `name:` and `o:` read what a printing prints.
@@ -3398,9 +3398,9 @@ impl FilterExpr {
     ///                PrintsOwnIn{cards its printing satisfies and the card does not} )
     /// ```
     ///
-    /// with either arm left out when its set is empty. A needle that agrees on every card — which is
-    /// every needle but a joined-name seam, an anchored regex over a name, or a word in an Omen's
-    /// text — leaves the tree byte-identical, and nothing downstream of the binder can tell.
+    /// with either arm left out when its set is empty. Without a `LangReach`, a needle that agrees on
+    /// every card — every one but a joined-name seam, an anchored regex over a name, or a word in an
+    /// Omen's text — leaves the tree byte-identical, and nothing downstream of the binder can tell.
     ///
     /// UNDER A `LangReach` A REGEX IS ASKED OF THE PRINTING'S TEXT ALONE: every reached card goes in
     /// the first set and those its printing satisfies in the second, so the leaf — which reads the

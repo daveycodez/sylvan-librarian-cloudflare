@@ -1,5 +1,5 @@
 {
-	"source_hash": "fa7f502effdf2d5543e8f6c9388cc90850c53e99a4042a3388e0f2734091dfa6",
+	"source_hash": "a699effd9f6e5a2362f4482dc3afdeca30a21b534af78404b63e743a31f2fe7c",
 	"archive_format_version": 2026122401,
 	"blob_hashes": {
 		"engine/wasm/pkg/sylvan_engine_wasm_bg.wasm": "614bd2da9e49c8e67d9d6e085c1a7676f4fbe241ca0b6b3498b7e126e0523ebe",

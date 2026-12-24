@@ -5539,8 +5539,9 @@ mod tests {
     /// 180 cards in up to five languages, and how many rows each language has. What the pinned walk
     /// has to get right is in it: languages of both posting shapes (`ko` is under 1/32 of either
     /// space, a list; `en` and `ja` are bitmaps), cards whose CANONICAL row is not English and whose
-    /// annex holds more of the same language at the same prefer score, tied sort keys throughout, artworks shared inside a card and
-    /// across two, and printings with no artwork at all.
+    /// annex holds more of the same language at the same prefer score, tied sort keys throughout,
+    /// four artists and none in both spaces, artworks shared inside a card and across two, and
+    /// printings with no artwork at all.
     fn many_language_store() -> (BufferStore, HashMap<&'static str, usize>) {
         let mut rows = Vec::new();
         let mut counts: HashMap<&'static str, usize> = HashMap::new();
@@ -5558,6 +5559,8 @@ mod tests {
                 row["price_usd"] = if (i + k).is_multiple_of(4) { Value::Null } else { json!(((i + k) % 6) as f64) };
                 row["released_at"] = json!(format!("20{:02}-01-01", 10 + (i + k) % 5));
                 row["flavor_text"] = json!(if k.is_multiple_of(2) { "Dawn." } else { "Dusk." });
+                // Not in name order, and not in step with any other key.
+                row["card_artist"] = [json!("Mori"), Value::Null, json!("Abe"), json!("Zhao"), json!("Kerr")][(i * 7 + k) % 5].clone();
                 row["illustration_id"] = match (i, k) {
                     (_, 1) if i % 9 == 0 => Value::Null,
                     // One artwork on two cards, which the builder's tag says.
@@ -5657,6 +5660,21 @@ mod tests {
             }
         }
         assert!(compared > 10_000 && nonempty > compared / 4, "{nonempty} of {compared} had rows");
+
+        // `order:artist` had artists to order, whichever space a row is stored in.
+        for lang in ["en", "ja", "de"] {
+            let opts = QueryOptions {
+                orderby: "artist".to_owned(),
+                direction: "asc".to_owned(),
+                limit: 1000,
+                fields: Some(vec!["artist".to_owned()]),
+                ..opts_with("printing", false)
+            };
+            let rows = store.query_value(&lang_filter(lang), &opts).expect("by artist").rows;
+            let mut artists: Vec<_> = rows.iter().map(|r| r["artist"].as_str()).collect();
+            artists.dedup(); // sorted, so one run each; the printings with no artist lead an ascending page
+            assert_eq!(artists, [None, Some("Abe"), Some("Kerr"), Some("Mori"), Some("Zhao")], "lang:{lang}");
+        }
 
         // And both against the rows as they were written, so the two walks cannot be wrong together.
         let total = |tree: Value| store.query_value(&tree, &opts_with("printing", false)).expect("count").total;
