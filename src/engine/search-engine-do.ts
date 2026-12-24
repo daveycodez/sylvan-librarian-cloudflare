@@ -60,6 +60,7 @@ import { concatBytes, encodeUtf8 } from "./bytes";
 import { mayBeNameOnly } from "./card-names";
 import { collectionPacketRanks } from "./collection-batch";
 import { assembleColumnar, columnKeys, columnsGather } from "./columnar";
+import { CSV_ROW_FIELDS, csvCardBytes, csvGather } from "./csv-page";
 import { type EngineReport, healthReport, noteHealth } from "./engine-health";
 import { ownStub, parseEngineName, placeEngineStub, seedSiblingStub, siblingStub } from "./engine-namespace";
 import {
@@ -93,6 +94,7 @@ import { SiblingLimiter, type SiblingLoad } from "./sibling-limit";
 import { type GroupedKeys, planSplit, type SearchKeysGroupReply, splitClients } from "./sibling-split";
 import {
 	autocompleteFromNames,
+	cardWriterFor,
 	collectionPacketOf,
 	currentManifest,
 	gatherOps,
@@ -487,7 +489,9 @@ export class SearchEngine extends DurableObject<Env> {
 			result =
 				body.call === "cards2"
 					? await this.instrumentedGather(body.shards, () =>
-							this.gatherScryfallSearchLocal(vouchedOpts(body.opts, body.shards), body.baseUrl ?? ""),
+							body.envelope?.csv === true
+								? this.gatherScryfallCsvLocal(vouchedOpts(body.opts, body.shards), body.baseUrl ?? "")
+								: this.gatherScryfallSearchLocal(vouchedOpts(body.opts, body.shards), body.baseUrl ?? ""),
 						)
 					: await this.instrumented(body.shards, (engine) => {
 							this.assertPinnedModulus(body.pinnedPartitionCount ?? body.pinned);
@@ -1746,6 +1750,28 @@ export class SearchEngine extends DurableObject<Env> {
 		return this.instrumentedGather(reportedShards, () =>
 			this.gatherScryfallSearchLocal(vouchedOpts(opts, reportedShards), baseUrl),
 		);
+	}
+
+	/**
+	 * `gatherScryfallSearchLocal` for a page that will be written as CSV: the partitions answer with
+	 * rows of the fields the CSV reads, and only the rows the page kept become card objects, here.
+	 * `cardsBytes` is still a JSON array of card objects in page order, so the CSV branch of `fetch`
+	 * renders it exactly as it renders any other page — but its objects are complete for the CSV's
+	 * columns alone. See csv-page.ts.
+	 */
+	private async gatherScryfallCsvLocal(
+		opts: EngineSearchOptions,
+		baseUrl: string,
+	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number }> {
+		const page = await this.gatherRun({ ...opts, fields: [...CSV_ROW_FIELDS] }, csvGather(baseUrl));
+		return {
+			totalCards: page.total,
+			cardsBytes: csvCardBytes(page.slots, baseUrl, cardWriterFor(this.label)),
+			rowCount: page.slots.length,
+			widened: page.widened,
+			acquireMs: page.acquireMs,
+			gathered: page.gathered,
+		};
 	}
 
 	/**

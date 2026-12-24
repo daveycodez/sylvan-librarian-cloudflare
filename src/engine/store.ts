@@ -2320,6 +2320,15 @@ export interface GatherOps {
 	fuzzyCandidates(name: string, setCode: string): FuzzyCandidateWire[];
 }
 
+/**
+ * The engine's own card writer over one row's JSON — how a gathered CSV page turns the rows it kept
+ * into card objects (csv-page.ts). Pure, so it neither needs nor starts a store load: a coordinator
+ * outside a card list's partitions (`gatherListed`) may hold no store at all.
+ */
+export function cardWriterFor(label: string): (rowJson: string, baseUrl: string) => string {
+	return wasm.engineFor(label).scryfall_card_from_row;
+}
+
 /** How many candidate classes each partition ships the race — see the wasm export's docstring
  * for why 8 makes the bounded reply practically exact. */
 const FUZZY_CANDIDATE_CLASSES = 8;
