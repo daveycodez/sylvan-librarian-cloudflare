@@ -364,10 +364,10 @@ rows (~28% of it). The query is 1–2ms of DO CPU, metered separately against a
 names becomes up to 16KB of filter tree, and the isolate parses, serializes,
 hashes and routes all of it, while the page itself is only passed through (in
 local workerd, 850KB of it adds about 0.2ms, both ends and the sockets
-included). So anything the router runs over the whole tree has to be cheap per character: the
-hash that picks a gather's coordinator is 32-bit arithmetic, not `BigInt`, and
-the tree is parsed once for every reader. `scripts/bench-search-routing.ts`
-measures that work, two builds side by side.
+included). So anything the router runs over the whole tree has to be cheap per
+character: the hash that picks a gather's coordinator is 32-bit arithmetic, not
+`BigInt`, and the last tree parsed is kept for the request's next reader.
+`scripts/bench-search-routing.ts` measures that work, two builds side by side.
 
 ## Upstream tracking
 

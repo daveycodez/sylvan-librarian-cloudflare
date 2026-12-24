@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pinnedExactName, pinnedOracleId, wireTreeOf } from "../../src/engine/pinned-oracle";
+import { MAX_KEPT_TREE_CHARS, pinnedExactName, pinnedOracleId, wireTreeOf } from "../../src/engine/pinned-oracle";
 import { canonicalStringify, EMPTY_TAG_ALIASES, parseScryfallQueryWithDirectives } from "../../src/parser";
 import type { FilterValue } from "../../src/parser/nodes";
 import { applyExtrasGate } from "../../src/routes/extras-gate";
@@ -158,5 +158,25 @@ describe("the parsed tree shared by one request's readers", () => {
 		expect(pinnedExactName(broken)).toBeNull();
 		expect(pinnedOracleId(broken)).toBeNull();
 		expect(wireTreeOf(bolt)).toBe(tree);
+	});
+
+	test("empty text throws, on a fresh isolate as after a tree", async () => {
+		// A module of its own, so nothing has been parsed in it yet.
+		const url = "../../src/engine/pinned-oracle?fresh";
+		const fresh = (await import(url)) as { wireTreeOf: typeof wireTreeOf };
+		expect(() => fresh.wireTreeOf("")).toThrow();
+		fresh.wireTreeOf(await wire('!"Fireball"'));
+		expect(() => fresh.wireTreeOf("")).toThrow();
+	});
+
+	test("a tree past the size limit is answered and not kept", async () => {
+		const bolt = await wire('!"Lightning Bolt"');
+		const kept = wireTreeOf(bolt);
+		const words = Array.from({ length: 600 }, (_, i) => (i + 1296).toString(36)).join(" ");
+		const long = await wire(`!"Fireball" ${words}`);
+		expect(long.length).toBeGreaterThan(MAX_KEPT_TREE_CHARS);
+		expect(pinnedExactName(long)).toBe("fireball");
+		expect(wireTreeOf(long)).not.toBe(wireTreeOf(long));
+		expect(wireTreeOf(bolt)).toBe(kept);
 	});
 });
