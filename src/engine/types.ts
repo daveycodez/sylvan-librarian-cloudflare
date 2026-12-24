@@ -71,9 +71,16 @@ export interface EngineSearchOptions {
 	 * Set by the route on a search with a TAG term, whose tree was written through ONE build's alias
 	 * map (src/engine/tag-aliases.ts). The router and the engine objects learn of a publish at
 	 * different moments, so another build may answer, and a tag that changed its spelling in between
-	 * then matches nothing. PartitionedEngine holds each answer to its own build (askInItsSpelling). NEVER SENT: PartitionedEngine takes it off every call.
+	 * then matches nothing. PartitionedEngine holds each answer to its own build (askInItsSpelling).
+	 * NEVER SENT: PartitionedEngine takes it off every call and sends `nameBuild` instead.
 	 */
 	treeForBuild?: TreeForBuild;
+	/**
+	 * Ask a streamed page to name the build it was answered from (`x-answered-build`). Set by the
+	 * ROUTER beside `treeForBuild`, and by nothing a client sends. Only on request, because a router
+	 * that predates the header would pass it on to the client. Carried opaquely like `namesBuild`.
+	 */
+	nameBuild?: boolean;
 	/**
 	 * Measure this gather and report back (gather-telemetry.ts). Set by the ROUTER on the gathered
 	 * searches it samples, and by nothing a client sends. Absent, or on an object that predates it,

@@ -112,7 +112,7 @@ function region(router: string, ...objects: (string | null)[]) {
 			});
 			return new Response(stream, {
 				status: cards.length > 0 ? 200 : 404,
-				headers: build === null ? {} : { "x-answered-build": build },
+				headers: build === null || body.opts.nameBuild !== true ? {} : { "x-answered-build": build },
 			});
 		},
 	};
@@ -251,6 +251,14 @@ test("/search explains the query it answered with, not the one it asked first", 
 	const body = (await (await get("/search?q=otag%3Acopy-from-graveyard")).json()) as { query_explanation: string };
 	expect(body.query_explanation).toContain("reanimate-copy");
 	expect(body.query_explanation).not.toContain("copy-from-graveyard");
+});
+
+test("an ordinary search asks for nothing new, so its request is the one it always was", async () => {
+	for (const [, url] of SURFACES) {
+		const { get, calls } = region(OLD, NEW);
+		await get(url("t:elf"));
+		for (const { opts } of calls) expect(opts).not.toHaveProperty("nameBuild");
+	}
 });
 
 test("the check itself is never sent to an engine object", async () => {

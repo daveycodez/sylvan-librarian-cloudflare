@@ -1011,7 +1011,7 @@ export class PartitionedEngine implements Engine {
 			this.pinnedAnswer = false;
 			this.listPartitions = null;
 			this.gatheredPartitions = null;
-			return ask({ ...opts, filterTreeJson });
+			return ask({ ...opts, filterTreeJson, nameBuild: true });
 		});
 	}
 

@@ -533,7 +533,7 @@ export class SearchEngine extends DurableObject<Env> {
 			"x-total-cards": String(result.totalCards),
 			"x-row-count": String(result.rowCount),
 			"x-acquire-ms": String(result.acquireMs),
-			...(result.answeredBuild ? { [ANSWERED_BUILD_HEADER]: result.answeredBuild } : {}),
+			...(body.opts.nameBuild && result.answeredBuild ? { [ANSWERED_BUILD_HEADER]: result.answeredBuild } : {}),
 			"x-load": String(result.load),
 			"x-rate": String(result.rate),
 			"x-shards": String(result.shards),

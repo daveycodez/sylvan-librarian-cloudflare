@@ -216,6 +216,7 @@ const { CSV_ROW_FIELDS } = await import("../../src/engine/csv-page");
 const { CSV_COLUMNS, cardsToCsv } = await import("../../src/routes/scryfall-compat/csv");
 const { CARD_OBJECT_FIELDS } = await import("../../src/routes/scryfall-compat/objects");
 const { CSV_TEST_ROWS, projectRow } = await import("./csv-rows");
+const { columnsFrameOf } = await import("../../src/engine/columnar");
 const { encodeKeyPacket, encodeRowPacket } = await import("../../src/engine/gather");
 const { resetGatherHealthForTests } = await import("../../src/engine/gather-health");
 
@@ -1039,12 +1040,16 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		})),
 	};
 	const row = (p: number) => new TextEncoder().encode(`{"name":"p${p}"}`);
-	const packet = (p: number, inline: number) =>
+	/** One card as the shape asked for: its row, or its columns' values alone. */
+	const frame = (p: number, shape = "rows") =>
+		shape === "columns" ? columnsFrameOf({ name: `p${p}` }, ["name"]) : row(p);
+	const packet = (p: number, inline: number, shape?: string) =>
 		encodeKeyPacket({
 			total: 1,
 			entries: [{ key: new Uint8Array([p + 1]), vpid: 0 }],
-			inlineRows: inline > 0 ? [row(p)] : [],
+			inlineRows: inline > 0 ? [frame(p, shape)] : [],
 		});
+	type Shaping = { shape: string };
 	type GatherDo = {
 		gatherSearchAsJson(opts: unknown, shape: string): Promise<{ totalCards: number; cardsBytes: Uint8Array }>;
 	};
@@ -1064,21 +1069,21 @@ describe("a name-only gather asks only the partitions its names index names (n15
 					asked.push(0);
 					return packet(0, 0);
 				},
-				fetchRows: () => encodeRowPacket([row(0)]),
+				fetchRows: (_v: unknown, _f: unknown, { shape }: Shaping) => encodeRowPacket([frame(0, shape)]),
 			},
 		};
 		const sibling = (p: number) => ({
-			async searchKeys(_opts: unknown, inline: number) {
+			async searchKeys(_opts: unknown, inline: number, { shape }: Shaping) {
 				asked.push(p);
 				return {
-					packed: packet(p, inline),
+					packed: packet(p, inline, shape),
 					storeKey: `card-store-v1-${siblingBuild}-p${p}.store`,
 					sortKeyVersion: 1,
-					shape: "rows",
+					shape,
 				};
 			},
-			async fetchRows() {
-				return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows" };
+			async fetchRows(_v: unknown, _f: unknown, _key: string, { shape }: Shaping) {
+				return { rowsBytes: encodeRowPacket([frame(p, shape)]), shape };
 			},
 			async notifyPublish() {
 				return { swapped: false, shards: 1 };
@@ -1130,7 +1135,11 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		const both = engine as unknown as { gatherSearchAsObjects(o: unknown): Named; gatherSearchAsJson: () => Named };
 		expect((await both.gatherSearchAsObjects(OPTS)).answeredBuild).toBe("7");
 		expect(((await engine.gatherSearchAsJson(OPTS, "rows")) as { answeredBuild?: string }).answeredBuild).toBe("7");
-		expect(((await engine.gatherSearchAsJson(OPTS, "columns")) as { answeredBuild?: string }).answeredBuild).toBe("7");
+		const columnar = await engine.gatherSearchAsJson(OPTS, "columnar");
+		expect((columnar as { answeredBuild?: string }).answeredBuild).toBe("7");
+		expect(JSON.parse(text(columnar.cardsBytes))).toEqual({
+			name: ["p0", "p1", "p2"],
+		});
 	});
 
 	test("so does every search answered from this object's own store, and a random draw", async () => {
@@ -1436,14 +1445,15 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 			expect(csv.headers.get("x-scryfall-has-more")).toBe(hasMore);
 			expect(csv.headers.get("x-total-cards")).toBe(String(CSV_TEST_ROWS.length));
 			expect(csv.headers.get("x-row-count")).toBe(String(json.data.length));
-			expect(csv.headers.get("x-answered-build")).toBe("7");
 		});
 	}
 
-	test("every gathered page names the build it is of, an empty one above all", async () => {
+	test("every gathered page names the build it is of when asked, an empty one above all", async () => {
 		// A tag asked in another build's spelling matches nothing: the 404 is the reply that must say so.
 		for (const envelope of [{}, { csv: true }, { pageOffset: 90 }, { csv: true, pageOffset: 90 }]) {
-			const res = await region().page(envelope);
+			// Only when asked: a router that predates the header would pass it on to the client.
+			expect((await region().page(envelope)).headers.get("x-answered-build")).toBeNull();
+			const res = await region().page(envelope, { nameBuild: true });
 			expect({ envelope, status: res.status, build: res.headers.get("x-answered-build") }).toEqual({
 				envelope,
 				status: envelope.pageOffset === undefined ? 200 : 422,
