@@ -16844,6 +16844,10 @@ fn a_cleave_card_is_searched_under_three_readings() {
     );
     let dig = "Return up to two target [black or green] creature cards from your graveyard to your hand.\nYou may cast this spell for {2}{B/G}{B/G}. If you do, ignore the bracketed text.";
     assert_eq!(searchable(dig), dig.to_lowercase());
+    // A bracket at the start of a line takes the line break with it, as it always has. No cleave
+    // card prints one, so this pins the port's own reading, not a probe.
+    let line = searchable("Cleave {1}\nDraw a card.\n[Discard a card.]");
+    assert!(line.ends_with("\ncleave {1}\ndraw a card."), "{line:?}");
     // And everything else is the reminder-stripped text it always was.
     assert_eq!(searchable("Lifelink (Damage dealt by this creature also causes you to gain that much life.)\nWhen this creature dies, draw a card."), "lifelink\nwhen this creature dies, draw a card.");
 }
@@ -16872,6 +16876,20 @@ fn strip_reminder_text_matches_scryfalls_measured_rule() {
     assert_eq!(strip("(As this Saga enters, add a lore counter.)\nI — Draw a card."), "\nI — Draw a card.");
     // Every parenthesized run, not just the trailing one.
     assert_eq!(strip("A (one) B (two) C"), "A B C");
+    // A LINE BREAK BEFORE THE PARENTHESIS STAYS: a reminder on its own line leaves the line, empty.
+    // On 2026-12-24 `!"Hanweir Garrison" o:/attacking\.\n$/` is all 4 printings and `o:/\n\n/` none,
+    // and `!"Vampires" t:card o:/^\n$/` is the theme card.
+    assert_eq!(strip("tapped and attacking.\n(Melds with Hanweir Battlements.)"), "tapped and attacking.\n");
+    assert_eq!(strip("(Theme color: {B})\n(Don't shuffle this deck.)"), "\n");
+    // Meat Locker: a reminder that ends its line gives up its space and one alone on the next
+    // keeps the break — `o:/on it\.\n$/` 1, `o:/on it\. \n/` 0.
+    assert_eq!(strip("two stun counters on it. (If a permanent…)\n(You may cast either half.)"), "two stun counters on it.\n");
+    // Gravitational Capture's full stop is outside the parenthesis: a break, and not a last one.
+    assert_eq!(strip("in a random order.\n(Then planeswalk away from this phenomenon)."), "in a random order.\n.");
+    // Between two other lines, which no card prints: the same reading, not a probe.
+    assert_eq!(strip("Flying\n(A reminder.)\nHaste"), "Flying\n\nHaste");
+    // Only the break. Spaces between it and the parenthesis are the reminder's own.
+    assert_eq!(strip("Flying\n \t(A reminder.)"), "Flying\n");
     // Unclosed: no real card carries one, and Scryfall leaves no `(` standing anywhere.
     assert_eq!(strip("Flying (this never closes"), "Flying");
     // Untouched input is borrowed, not copied — this runs on every card at load.

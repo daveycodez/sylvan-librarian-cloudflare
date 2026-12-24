@@ -2535,8 +2535,19 @@ export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
  *      deploy publishes its store before its Worker, and the running build would have bound `~` in
  *      one face to a blank face's name (`o:/~ is 4/` answering Start Your Engines! // Max Speed).
  *      Under a new format it goes on reading its own store (MANIFEST_KEY). No SORT_KEY_VERSION.
+ *
+ *   100 (2026-12-24): A REMINDER ON ITS OWN LINE LEAVES THE LINE. Taking a reminder out of the text
+ *      `o:` searches took the line break before it as well, where Scryfall keeps it: every Room half
+ *      ends in "\n(You may cast either half. …)", and `t:room o:/^$/` was 0 printings of 61. Meld
+ *      halves, tokens and theme cards print such a line too; `o:/\n$/ include:extras` is 135
+ *      printings on api.scryfall.com. The column is written at build (lib.rs `strip_reminder_text`),
+ *      hence the generation.
+ *
+ *      ARCHIVE_FORMAT_VERSION stays 2026122401: no layout moves, and either build reads either
+ *      store's text the way that store spells it. A deploy publishes over the running Worker's
+ *      manifest, and that Worker answers these searches right a few minutes early.
  */
-export const STORE_CONTENT_GENERATION = 99;
+export const STORE_CONTENT_GENERATION = 100;
 
 /**
  * Which per-build SIDE BLOBS — and which formats of them — the code publishing a store writes beside
