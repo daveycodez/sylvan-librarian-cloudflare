@@ -25,6 +25,7 @@
 import { BUILD_COMMIT } from "../../build-info.gen";
 import { concatBytes, encodeUtf8 } from "../../engine/bytes";
 import { edgeCacheUrl, hasEdgeCache, matchEdgeCache, putEdgeCache } from "../../engine/edge-cache";
+import { gatherLogSuffix } from "../../engine/gather-telemetry";
 import { readKvBytesMemo } from "../../engine/kv-memo";
 import { resolveNamedFuzzyStaged } from "../../engine/named-fuzzy";
 import {
@@ -723,6 +724,8 @@ export async function cardsSearchHandler(
 	// next_page is computed up front because it does not depend on the counts: the DO drops it when
 	// has_more is false, which is the one fact it needs the counts for.
 	let status = 0;
+	/** The page or the error, for what a sampled gather measured of it (gather-telemetry.ts). */
+	let outcome: unknown;
 	try {
 		const res = await engine.scryfallSearchPage(
 			{
@@ -793,8 +796,10 @@ export async function cardsSearchHandler(
 			CARDS_CACHE,
 		);
 		status = res.status;
+		outcome = res;
 		return res;
 	} catch (err) {
+		outcome = err;
 		const res = engineFailure(err, pretty, q);
 		status = res.status;
 		return res;
@@ -818,7 +823,7 @@ export async function cardsSearchHandler(
 			listPartitions?: string | null;
 		};
 		console.log(
-			`cards/search: shape=${userShape} unique=${unique} order=${orderby} dir=${direction} page=${page} extras=${includeExtras ? 1 : 0} variations=${includeVariations ? 1 : 0} multilingual=${includeMultilingual ? 1 : 0} pin=${partitioned.pinnedAnswer ? 1 : 0} list=${partitioned.listPartitions ?? "-"} calls=${partitioned.partitionCalls ?? -1} gathered=${partitioned.gatheredPartitions ?? "-"} status=${status}`,
+			`cards/search: shape=${userShape} unique=${unique} order=${orderby} dir=${direction} page=${page} extras=${includeExtras ? 1 : 0} variations=${includeVariations ? 1 : 0} multilingual=${includeMultilingual ? 1 : 0} pin=${partitioned.pinnedAnswer ? 1 : 0} list=${partitioned.listPartitions ?? "-"} calls=${partitioned.partitionCalls ?? -1} gathered=${partitioned.gatheredPartitions ?? "-"} status=${status}${gatherLogSuffix(outcome)}`,
 		);
 	}
 }

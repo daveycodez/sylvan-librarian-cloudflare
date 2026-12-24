@@ -7,6 +7,7 @@
 // answers 503) — never a silent empty result.
 
 import { encodeUtf8, jsonBytesResponse } from "../engine/bytes";
+import { gatherLogSuffix } from "../engine/gather-telemetry";
 import type { Engine, EngineSearchOptions, EngineSerializedResult } from "../engine/types";
 import { EngineUnavailableError } from "../engine/types";
 import type { DirectiveFound, FilterValue } from "../parser";
@@ -286,15 +287,17 @@ export function searchShapeLine(fields: {
 	engine: unknown;
 	totalCards: number | null;
 	status: SearchLineStatus;
+	/** The engine's answer, or what it threw: a sampled gather's measurements are looked up by it. */
+	outcome?: unknown;
 }): string {
-	const { via, shape, opts, out, engine, totalCards, status } = fields;
+	const { via, shape, opts, out, engine, totalCards, status, outcome } = fields;
 	const routed = engine as { partitionCalls?: number; pinnedAnswer?: boolean; listPartitions?: string | null };
 	return (
 		`search: via=${via} shape=${shape} unique=${opts.unique} prefer=${opts.prefer} order=${opts.orderby} ` +
 		`dir=${opts.direction} limit=${opts.limit >= 1_000_000 ? "none" : opts.limit} offset=${opts.offset} ` +
 		`fields=${opts.fields.length} out=${out} pin=${routed.pinnedAnswer ? 1 : 0} ` +
 		`list=${routed.listPartitions ?? "-"} calls=${routed.partitionCalls ?? -1} ` +
-		`total=${totalCards ?? "-"} status=${status}`
+		`total=${totalCards ?? "-"} status=${status}${gatherLogSuffix(outcome)}`
 	);
 }
 
@@ -317,6 +320,7 @@ function logSearchShape(
 	out: ResponseShape,
 	totalCards: number | null,
 	status: SearchLineStatus,
+	outcome?: unknown,
 ): void {
 	console.log(
 		searchShapeLine({
@@ -327,6 +331,7 @@ function logSearchShape(
 			engine: prep.engine,
 			totalCards,
 			status,
+			outcome,
 		}),
 	);
 }
@@ -551,10 +556,10 @@ export async function runSearchParts(
 	try {
 		result = await prep.timer.time("engine_query", () => prep.engine.searchCardsAsJson(prep.engineOpts, shape));
 	} catch (err) {
-		logSearchShape(prep, prep.via, shape, null, failedStatus(err));
+		logSearchShape(prep, prep.via, shape, null, failedStatus(err), err);
 		engineFailure(prep.query, err);
 	}
-	logSearchShape(prep, prep.via, shape, result.totalCards, "ok");
+	logSearchShape(prep, prep.via, shape, result.totalCards, "ok", result);
 	// Upstream's engine_collect span materialized the row list; nothing is
 	// materialized here, but the span still has to appear in the timings tree.
 	prep.timer.time("engine_collect", () => {});

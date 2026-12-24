@@ -4,6 +4,7 @@
 
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { GatherAsk } from "../../src/engine/gather-telemetry";
 import {
 	encodeOracleIndexBuckets,
 	ORACLE_PAIR_BYTES,
@@ -110,6 +111,37 @@ describe("GET /cards/search", () => {
 		);
 		expect(failed.length).toBe(1);
 		expect(failed[0]).toMatch(/ pin=0 list=- calls=-1 gathered=- status=5\d\d$/);
+	});
+
+	test("a sampled gather's measurements end the line, and are nowhere in the response", async () => {
+		const measured = (engine: FakeEngine) => {
+			const real = engine.scryfallSearchPage.bind(engine);
+			engine.scryfallSearchPage = async (...args) => {
+				const ask = new GatherAsk();
+				const res = await ask
+					.send(() => real(...args))
+					.catch((err: unknown) => {
+						ask.failed(err);
+						throw err;
+					});
+				ask.answered(res, res, false, "v=1 total=40");
+				return res;
+			};
+			return engine;
+		};
+		let res = new Response();
+		const [line] = await loggedLines("cards/search: ", async () => {
+			res = await testDispatch(makeCtx({ engine: measured(new FakeEngine()) }), "/cards/search?q=elf");
+			return res;
+		});
+		expect(line).toMatch(/ status=200 gather\[rpc=\d+ ask=\d+ sends=1 neighbour=0 moved=0 v=1 total=40\]$/);
+		expect(JSON.stringify([...res.headers]) + (await res.text())).not.toContain("total=40");
+
+		const failing = measured(Object.assign(new FakeEngine(), { searchError: new Error("boom") }));
+		const [failed] = await loggedLines("cards/search: ", () =>
+			testDispatch(makeCtx({ engine: failing }), "/cards/search?q=bolt"),
+		);
+		expect(failed).toMatch(/ status=5\d\d gather\[rpc=- ask=\d+ sends=1 neighbour=0 moved=0 failed\]$/);
 	});
 
 	test("answers a Scryfall List object with the cards spliced in", async () => {
