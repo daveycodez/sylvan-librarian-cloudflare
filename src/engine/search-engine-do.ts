@@ -1186,12 +1186,16 @@ export class SearchEngine extends DurableObject<Env> {
 			);
 			const acquireMs = call.ok ? acquireMsOf(call.value) : 0;
 			const { hedge } = call;
-			// Cooling: the neighbour answered for this region's sibling, which was later still — two in
-			// a row and its calls go to the neighbour at the cooling floor (SiblingMemory.cooling).
-			if (hedging !== null && hedge?.cross?.won) memory.rescued(partition, Date.now());
-			// x100: the gather went around partition `partition` — evidence for the nightly's judge
-			// (engine-health.ts), one row, sampled past a day's budget.
-			if (hedge?.won === "hedge") noteHealth(this.ctx.storage, { around: partition });
+			// Neither is learnt from a call nobody was waiting for by then (HedgeEvidence.end): the one that
+			// replaced it teaches the same thing, and one late sibling must not count twice.
+			if (!evidence.keys.over) {
+				// Cooling: the neighbour answered for this region's sibling, which was later still — two in
+				// a row and its calls go to the neighbour at the cooling floor (SiblingMemory.cooling).
+				if (hedging !== null && hedge?.cross?.won) memory.rescued(partition, Date.now());
+				// x100: the gather went around partition `partition` — evidence for the nightly's judge
+				// (engine-health.ts), one row, sampled past a day's budget.
+				if (hedge?.won === "hedge") noteHealth(this.ctx.storage, { around: partition });
+			}
 			if (hedge) console.warn(siblingHedgeLine(this.label, partition, method, { ms: call.ms, hedge }, acquireMs));
 			trace.push({ partition, method, ms: call.ms, acquireMs, failed: !call.ok, ...(hedge ? { hedge } : {}) });
 			if (!call.ok) throw call.error;
@@ -1248,7 +1252,7 @@ export class SearchEngine extends DurableObject<Env> {
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
 									: pinned.refuse(reply, ownBuild()),
 							),
-							heard: (reply) => evidence.noteBuild(reply),
+							heard: (reply) => pinned.note(reply),
 						},
 					);
 				},
@@ -1362,9 +1366,9 @@ export class SearchEngine extends DurableObject<Env> {
 		const inflight = this.inFlightGathers - 1;
 		const limiter = new SiblingLimiter(this.siblingLoad);
 		let group: GroupCall | null = null;
-		const split = () => {
-			const evidence = new GatherEvidence(width - 1);
-			return splitClients(
+		const evidence = new GatherEvidence(width - 1);
+		const split = () =>
+			splitClients(
 				this.partitionClients(width, trace, null, limiter, evidence),
 				plan.grouped,
 				(opts, inlineRows, shaping) => {
@@ -1388,11 +1392,12 @@ export class SearchEngine extends DurableObject<Env> {
 					if (entry.ok && entry.timing?.hedge?.cross?.won) evidence.keysFromNeighbour.add(entry.partition);
 				},
 			);
-		};
 		const clients = arm === "split" ? split() : this.partitionClients(width, trace, null, limiter);
 		return {
 			clients,
 			end: (answered) => {
+				// A failed gather's grouped siblings are not to be asked directly once the group is closed.
+				if (!answered) evidence.supersede();
 				group?.close();
 				// The trial's own result, for split and control alike. Only enrolled gathers log it.
 				console.log(

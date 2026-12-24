@@ -62,12 +62,14 @@ const WORKER = `
 import { SearchEngine as Real } from "./search-engine-do";
 import { bench } from "./store";
 import { resetGatherHealthForTests } from "./gather-health";
-import { HedgeEvidence, resetSiblingMemoryForTests } from "./sibling-hedge";
+import { HedgeEvidence, PhaseBuild, resetSiblingMemoryForTests } from "./sibling-hedge";
 let naive = false, lostSelf = false, lines = [];
 console.log = console.warn = (line) => lines.push(String(line));
 // "naive": each half judges its late calls by itself alone, as the cold split's do.
-const link = HedgeEvidence.prototype.link;
-HedgeEvidence.prototype.link = function (peer) { if (!naive) link.call(this, peer); };
+for (const { prototype } of [HedgeEvidence, PhaseBuild]) {
+	const link = prototype.link;
+	prototype.link = function (peer) { if (!naive) link.call(this, peer); };
+}
 const issued = Object.getOwnPropertyDescriptor(HedgeEvidence.prototype, "issued").get;
 Object.defineProperty(HedgeEvidence.prototype, "issued", { get() { return naive ? this.sent : issued.call(this); } });
 export class SearchEngine extends Real {

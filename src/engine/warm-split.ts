@@ -10,9 +10,9 @@
  * own (HedgePhase), and half of them must have answered before one is hedged. Four stuck calls of
  * eleven are hedged by an ordinary gather; when all four land in the group of six, the group has two
  * answers, never reaches three, and waits the stall out: 241ms against 47 in the lab's synthetic
- * case, 3.2s against 0.5s with production's stall and floor. So here BOTH invocations read and write
- * one record of the gather (GatherEvidence): the answers so far, how many calls are open and late
- * (three late together go straight to the neighbour), the build the answers name, and which partitions the neighbour region answered for, which phase 2 needs.
+ * case, 3.2s against 0.5s with production's stall and floor. So here each invocation is judged by
+ * BOTH halves' evidence (GatherEvidence): the answers so far, how many calls are open and late (three
+ * late together go straight to the neighbour), and the build the answers name.
  *
  * HOW IT IS SHARED. The second invocation runs in the same object, so everything is handed over in
  * memory: the coordinator leaves a ticket on the object's GroupDesk and sends only its id. Each half
@@ -24,8 +24,9 @@
  * it asks nobody. The call is a fetch, not an RPC, because a fetch can be ABORTED: the coordinator's
  * other five calls may be stuck too, and a call merely ignored would hold the sixth slot, leaving
  * none for the siblings now to be asked directly. A group that started but lost its connection has
- * GROUP_ARRIVAL_MS more to publish its replies; then it is cut off from the gather, whose evidence
- * it can no longer change, and its siblings are asked again.
+ * GROUP_ARRIVAL_MS more to publish its replies; then its siblings are asked again and it is cut off:
+ * all it had noted stops counting, and it sends and hedges nothing more. Calls it already had out
+ * finish by themselves, so only those can be asked twice.
  */
 
 import { HedgeEvidence, PhaseBuild } from "./sibling-hedge";
@@ -69,34 +70,29 @@ export function warmSplitPlan(width: number, own: number | undefined, limit = SI
 /** What one gather, or one half of a split one, has learnt from the siblings it asked. */
 export class GatherEvidence {
 	readonly keys: HedgeEvidence;
+	readonly build = new PhaseBuild();
 	/** Partitions whose keys the neighbour region supplied: their rows are asked of it too. */
 	readonly keysFromNeighbour = new Set<number>();
-	private cutOff = false;
 
 	/** `siblings`: how many the whole gather asks, when no one invocation asks them all. */
-	constructor(
-		private readonly siblings?: number,
-		readonly build = new PhaseBuild(),
-	) {
+	constructor(private readonly siblings?: number) {
 		this.keys = new HedgeEvidence(siblings);
 	}
 
-	/** The second half's: judged with this one's, pinned to the same build. Which keys came from the
-	 * neighbour is NOT shared: the coordinator notes it for the replies it accepts. */
+	/** The second half's, linked to this one's. Which keys came from the neighbour is NOT shared: the
+	 * coordinator notes it for the replies it accepts. */
 	half(): GatherEvidence {
-		const other = new GatherEvidence(this.siblings, this.build);
+		const other = new GatherEvidence(this.siblings);
 		this.keys.link(other.keys);
+		this.build.link(other.build);
 		return other;
 	}
 
-	noteBuild(reply: Parameters<PhaseBuild["note"]>[0]): void {
-		if (!this.cutOff) this.build.note(reply);
-	}
-
-	/** This half's gather has stopped waiting for it: nothing it hears from now on counts. */
+	/** Nobody is waiting for this half any more: it asks nothing more, and nothing it has noted, or
+	 * goes on to note, counts for the other. */
 	supersede(): void {
-		this.cutOff = true;
-		this.keys.unlink();
+		this.keys.end();
+		this.build.unlink();
 	}
 }
 
@@ -152,6 +148,7 @@ export class GroupCall {
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private id = "";
 	private readonly abort = new AbortController();
+	private resolve: (reply: SearchKeysGroupReply) => void = () => {};
 
 	constructor(
 		private readonly desk: GroupDesk,
@@ -166,26 +163,19 @@ export class GroupCall {
 		this.id = id;
 		this.outcome = "pending";
 		return new Promise((resolve) => {
+			this.resolve = resolve;
 			let lost = false;
-			const finish = (outcome: GroupOutcome) => {
-				if (this.outcome !== "pending") return;
-				const calls = ticket.calls ?? [];
-				this.outcome = ticket.calls?.length === 0 ? "failed" : outcome;
-				if (calls.length === 0) this.evidence.supersede();
-				this.close();
-				resolve({ calls });
-			};
 			// Looked at by this invocation's own timer; the other one only ever writes the ticket.
 			const look = () => {
-				if (ticket.calls !== null) finish("recovered");
-				else if (!ticket.started) finish("abandoned");
-				else if (lost) finish("failed");
+				if (ticket.calls !== null) this.finish("recovered", ticket.calls);
+				else if (!ticket.started) this.finish("abandoned");
+				else if (lost) this.finish("failed");
 				else this.timer = setTimeout(look, this.arrivalMs);
 			};
 			const gone = () => {
 				if (this.outcome !== "pending") return;
-				if (ticket.calls !== null) finish("recovered");
-				else if (!ticket.started) finish("failed");
+				if (ticket.calls !== null) this.finish("recovered", ticket.calls);
+				else if (!ticket.started) this.finish("failed");
 				else {
 					lost = true;
 					clearTimeout(this.timer);
@@ -193,15 +183,26 @@ export class GroupCall {
 				}
 			};
 			this.timer = setTimeout(look, this.arrivalMs);
-			this.send(id, this.abort.signal).then(() => (ticket.calls === null ? gone() : finish("answered")), gone);
+			this.send(id, this.abort.signal).then(
+				() => (ticket.calls === null ? gone() : this.finish("answered", ticket.calls)),
+				gone,
+			);
 		});
 	}
 
-	/** Leave nothing behind: no ticket, no timer, and no call still holding a slot. */
+	/** The gather is over. A group still pending ends with no calls, and is cut off. */
 	close(): void {
+		this.finish("failed");
+	}
+
+	/** Once, and leaving nothing behind: no ticket, no timer, and no call still holding a slot. */
+	private finish(outcome: GroupOutcome, calls: GroupedKeys[] = []): void {
+		if (this.outcome !== "pending") return;
+		this.outcome = calls.length === 0 && outcome !== "abandoned" ? "failed" : outcome;
+		if (calls.length === 0) this.evidence.supersede();
 		clearTimeout(this.timer);
 		this.desk.withdraw(this.id);
 		this.abort.abort();
-		if (this.outcome === "pending") this.outcome = "failed";
+		this.resolve({ calls });
 	}
 }

@@ -15,7 +15,7 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
-import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
+import { resetSiblingMemoryForTests, setSiblingHedgeForTests, siblingMemoryOf } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
 
 let clock = 5_000_000;
@@ -2120,6 +2120,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			behind: new Set<number>(),
 			reversioned: new Set<number>(),
 			neighbourBuild: "7",
+			neighbourMs: 0,
 			keys: [] as number[],
 			rows: [] as number[],
 			neighbour: [] as string[],
@@ -2199,6 +2200,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		const neighbour = (p: number) => ({
 			async searchKeys(_opts: unknown, inline: number, shaping: { shape: string }) {
 				at.neighbour.push(`keys:${p}`);
+				if (at.neighbourMs > 0) await new Promise((resolve) => setTimeout(resolve, at.neighbourMs));
 				return {
 					packed: packet(p, inline),
 					storeKey: storeKey(p, at.neighbourBuild),
@@ -2443,6 +2445,58 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		};
 		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
 		expect(logged.filter((l) => l.includes("group=failed"))).toHaveLength(1);
+	});
+
+	/** The second invocation starts, and the coordinator's connection to it is lost at once. */
+	const connectionLost = (run: () => Promise<unknown>): Promise<Response> => {
+		run();
+		return Promise.reject(new Error("Network connection lost."));
+	};
+
+	test("a cut-off group's stale answer does not stop the rescue: the build is judged without it", async () => {
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 120, wakingFloorMs: 120, crossAfterMs: 10 });
+		const { at, rescued } = region("100");
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		at.behind.add(10);
+		at.self = connectionLost;
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(logged.filter((l) => l.includes("2 builds"))).toEqual([]);
+	});
+
+	test("a cut-off group hedges nothing: the late sibling is rescued once, by the calls that replaced it", async () => {
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 80, wakingFloorMs: 80, crossAfterMs: 10 });
+		// Sixteen partitions: a group of ten, whose nine answers are a quorum by themselves.
+		const { at, rescued } = region("100", 16);
+		at.stuck.add(6);
+		at.self = connectionLost;
+		expect(await rescued()).toEqual({ page: wholePage(16), before: true });
+		expect(at.neighbour).toEqual(["keys:6"]);
+		// The group's, the one that replaced it, and that one's hedge.
+		expect(at.keys.filter((p) => p === 6)).toHaveLength(3);
+	});
+
+	test("one late sibling counts once, though the cut-off group's hedge was already out and won too", async () => {
+		const { at, rescued } = region("100");
+		at.neighbourMs = 60;
+		at.stuck.add(6);
+		at.self = connectionLost;
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(at.neighbour).toEqual(["keys:6", "keys:6"]);
+		expect(siblingMemoryOf("engine-oc-p0").cooling(6, Date.now())).toBe(false);
+	});
+
+	test("a gather that fails while its group is asking: the group hedges nothing for nobody", async () => {
+		const { at, engine, gather } = region("100");
+		at.failing.add(2);
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		await expect(gather()).rejects.toThrow("query failed");
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(at.neighbour).toEqual([]);
+		for (const p of GROUP) expect(at.keys.filter((k) => k === p).length).toBeLessThanOrEqual(1);
+		expect(engine.groupDesk.size).toBe(0);
+		at.release();
 	});
 
 	test("the trial line counts the gathers running when it began, not those its own speed left behind", async () => {

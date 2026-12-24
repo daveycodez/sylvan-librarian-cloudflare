@@ -136,24 +136,104 @@ describe("evidence of a gather's two halves", () => {
 		const half = whole.half();
 		whole.keys.noteAnswer(5);
 		half.keys.noteAnswer(7);
-		half.noteBuild(reply("7"));
+		whole.build.note(reply("7"));
+		half.build.note(reply("6"));
 		half.keys.noteUnhedged(1);
 		half.keys.track(new Promise(() => {}));
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect([...half.keys.answers].sort()).toEqual([5, 7]);
 		expect([whole.keys.unhedged, whole.keys.issued, half.keys.issued]).toEqual([1, 11, 11]);
 		expect(whole.keys.free(new SiblingLimiter())).toBe(5);
-		expect(whole.build.refuse(reply("7"), "7")).toBeNull();
+		expect(whole.build.refuse(reply("7"), "7")).toContain("2 builds");
+		expect(half.build.refuse(reply("7"), "7")).toContain("2 builds");
 
 		half.supersede();
 		half.keys.noteAnswer(9);
-		half.noteBuild(reply("8"));
+		half.build.note(reply("8"));
 		half.keysFromNeighbour.add(3);
 		expect(whole.keys.answers).toEqual([5]);
 		expect(whole.keys.unhedged).toBe(0);
 		expect(whole.keys.free(new SiblingLimiter())).toBe(6);
 		expect(whole.build.refuse(reply("7"), "7")).toBeNull();
 		expect(whole.keysFromNeighbour.size).toBe(0);
+	});
+});
+
+describe("a half nobody is waiting for any more", () => {
+	let restore = () => {};
+	beforeEach(() => {
+		restore = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossAfterMs: 5, coolingFloorMs: 5 });
+	});
+	afterEach(() => restore());
+
+	/** Two answers in hand and one call late: who is asked, when nobody waits for it from `cut` on. */
+	async function late(cut: "at once" | "after the first hedge" | "never", cooling = false) {
+		const evidence = new HedgeEvidence();
+		const phase = new HedgePhase(Date.now, evidence);
+		const sent: string[] = [];
+		await Promise.all([phase.run(async () => 1), phase.run(async () => 1)]);
+		let land = (_: number) => {};
+		const call = phase.run(
+			() => {
+				sent.push("here");
+				if (sent.length === 2 && cut === "after the first hedge") evidence.end();
+				return new Promise<number>((resolve) => {
+					if (sent.length === 1) land = resolve;
+				});
+			},
+			undefined,
+			{
+				cooling: () => cooling,
+				cross: () => ({
+					region: "enam",
+					send: () => {
+						sent.push("neighbour");
+						return new Promise<number>(() => {});
+					},
+				}),
+			},
+		);
+		if (cut === "at once") evidence.end();
+		await pause(40);
+		land(7);
+		expect(await call).toMatchObject({ ok: true, value: 7 });
+		return sent;
+	}
+
+	test("its late call is not hedged, cooling or not, and still ends when the original lands", async () => {
+		expect(await late("never")).toEqual(["here", "here", "neighbour"]);
+		expect(await late("at once")).toEqual(["here"]);
+		expect(await late("never", true)).toEqual(["here", "neighbour"]);
+		expect(await late("at once", true)).toEqual(["here"]);
+	});
+
+	test("a neighbour's turn that comes up after the cut is not taken", async () => {
+		expect(await late("after the first hedge")).toEqual(["here", "here"]);
+	});
+
+	test("a call or a hedge still waiting for a slot is not sent", async () => {
+		const evidence = new HedgeEvidence();
+		const phase = new HedgePhase(Date.now, evidence);
+		const limiter = new SiblingLimiter(undefined, 1);
+		await Promise.all([phase.run(async () => 1), phase.run(async () => 1)]);
+		const sent: string[] = [];
+		const land: ((value: number) => void)[] = [];
+		const send = (name: string) => () => {
+			sent.push(name);
+			return new Promise<number>((resolve) => land.push(resolve));
+		};
+		const calls = ["first", "second"].map((name) =>
+			phase.run(send(name), (task) => limiter.run(task), { scheduleHedge: (task) => limiter.run(task, true) }),
+		);
+		// The first call's hedge and the second call, both behind the one slot.
+		await pause(20);
+		expect(limiter.queued).toBe(2);
+		evidence.end();
+		land[0]?.(7);
+		expect(await calls[0]).toMatchObject({ ok: true, value: 7 });
+		expect(await calls[1]).toMatchObject({ ok: false, ms: 0, hedge: null });
+		expect(sent).toEqual(["first"]);
+		expect(limiter.open).toBe(0);
 	});
 });
 
@@ -236,18 +316,16 @@ describe("the group call and its ticket", () => {
 		expect(before.desk.size).toBe(0);
 	});
 
-	test("the gather ending first withdraws the ticket, aborts the call, and leaves no timer", async () => {
-		const { desk, group, seen, ask } = call({ arrives: never, connection: never, arrivalMs: 5 });
-		let answered = false;
-		ask().then(() => {
-			answered = true;
-		});
+	test("the gather ending first ends the group: no calls, no ticket, the call aborted, its half cut off", async () => {
+		const { desk, group, seen, ask, half } = call({ arrives: never, connection: never, arrivalMs: 5 });
+		const reply = ask();
 		expect(desk.size).toBe(1);
 		group.close();
 		expect(desk.size).toBe(0);
 		expect(seen.aborted).toBe(true);
-		await pause(20);
-		expect(answered).toBe(false);
+		expect(half.keys.over).toBe(true);
+		expect(await reply).toEqual({ calls: [] });
+		expect(group.outcome).toBe("failed");
 	});
 
 	test("a ticket is served once, and only by its own id", async () => {

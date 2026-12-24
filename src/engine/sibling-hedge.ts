@@ -383,27 +383,50 @@ export function hedgeNeighbourOf(
  * any other archive refuses the call itself (search-engine-do.ts fetchRows).
  */
 export class PhaseBuild {
-	private readonly builds = new Set<string>();
-	private readonly versions = new Set<number>();
+	private readonly ownBuilds = new Set<string>();
+	private readonly ownVersions = new Set<number>();
+	private peer: PhaseBuild | null = null;
+
+	/** The other half of a split gather's (warm-split.ts): each notes its own answers and is judged by both. */
+	link(peer: PhaseBuild): void {
+		this.peer = peer;
+		peer.peer = this;
+	}
+
+	/** Neither is judged by the other's answers any more, those already noted included. */
+	unlink(): void {
+		if (this.peer) this.peer.peer = null;
+		this.peer = null;
+	}
+
+	private get builds(): ReadonlySet<string> {
+		return this.peer ? new Set([...this.ownBuilds, ...this.peer.ownBuilds]) : this.ownBuilds;
+	}
+
+	private get versions(): ReadonlySet<number> {
+		return this.peer ? new Set([...this.ownVersions, ...this.peer.ownVersions]) : this.ownVersions;
+	}
 
 	/** One of this region's own answers to the phase. */
 	note(reply: { storeKey: string; sortKeyVersion: number }): void {
-		this.builds.add(builtAtOfStoreKey(reply.storeKey));
-		this.versions.add(reply.sortKeyVersion);
+		this.ownBuilds.add(builtAtOfStoreKey(reply.storeKey));
+		this.ownVersions.add(reply.sortKeyVersion);
 	}
 
 	/** Why a neighbour's reply cannot be used, or null when it can. `ownBuild`: this object's loaded built_at. */
 	refuse(reply: { storeKey: string; sortKeyVersion: number }, ownBuild: string | undefined): string | null {
-		const [pinned, ...others] = [...this.builds];
+		const builds = this.builds;
+		const versions = this.versions;
+		const [pinned, ...others] = [...builds];
 		if (pinned === undefined || others.length > 0) {
-			return `this region's answers name ${this.builds.size} builds`;
+			return `this region's answers name ${builds.size} builds`;
 		}
 		if (ownBuild !== undefined && ownBuild !== pinned)
 			return `this object holds build ${ownBuild} and its siblings ${pinned}`;
 		const build = builtAtOfStoreKey(reply.storeKey);
 		if (build !== pinned) return `build ${build} where ${pinned} is pinned`;
-		if (this.versions.size !== 1 || !this.versions.has(reply.sortKeyVersion)) {
-			return `sort-key version ${reply.sortKeyVersion} where ${[...this.versions].join(",")} is pinned`;
+		if (versions.size !== 1 || !versions.has(reply.sortKeyVersion)) {
+			return `sort-key version ${reply.sortKeyVersion} where ${[...versions].join(",")} is pinned`;
 		}
 		return null;
 	}
@@ -495,6 +518,9 @@ export interface HedgeOptions<T> {
 /** What a hedge's turn in the limiter rejects with when the call had already landed. Never surfaces. */
 class HedgeNotSentError extends Error {}
 
+/** What a call rejects with when nobody was waiting for it by the time its slot came up. */
+class CallNotWantedError extends Error {}
+
 /**
  * What a phase's calls are judged against. A gather split over two invocations of one object links
  * the two halves' evidence (warm-split.ts): each writes its own and reads both. Plain data; each
@@ -506,6 +532,7 @@ export class HedgeEvidence {
 	private sending = 0;
 	private sent = 0;
 	private peer: HedgeEvidence | null = null;
+	private ended = false;
 
 	/** `siblings`: how many the whole gather asks, when no one phase issues all of its calls. A call
 	 * asked again is then not counted again. */
@@ -516,9 +543,16 @@ export class HedgeEvidence {
 		peer.peer = this;
 	}
 
-	unlink(): void {
+	/** Nobody is waiting for these calls any more: none is sent or hedged from now on, and the other
+	 * half is no longer judged by them. Calls already out finish by themselves. */
+	end(): void {
+		this.ended = true;
 		if (this.peer) this.peer.peer = null;
 		this.peer = null;
+	}
+
+	get over(): boolean {
+		return this.ended;
 	}
 
 	/** How long each un-hedged call that has answered took. */
@@ -651,7 +685,7 @@ export class HedgePhase {
 			) => {
 				call.out += 1;
 				scheduleHedge(() => {
-					if (call.landed || call.settled) return Promise.reject(new HedgeNotSentError());
+					if (call.landed || call.settled || this.evidence.over) return Promise.reject(new HedgeNotSentError());
 					const firedAtMs = sinceSent();
 					call.note ??= { firedAtMs, won: "neither", originalMs: null, ...seen };
 					if (target)
@@ -693,7 +727,7 @@ export class HedgePhase {
 
 			const consider = () => {
 				timer = undefined;
-				if (call.settled || call.landed || call.asked) return;
+				if (call.settled || call.landed || call.asked || this.evidence.over) return;
 				if (options.cooling?.() && tuning.crossRegion) {
 					// A cooling sibling: the neighbour alone, once its answer can be judged — it stands in
 					// only for the build the phase's other answers name, so one of them must be in hand.
@@ -759,6 +793,8 @@ export class HedgePhase {
 
 			schedule(() => {
 				call.sentAt = this.now();
+				if (this.evidence.over)
+					return Promise.reject(new CallNotWantedError("the gather stopped waiting for this call"));
 				this.evidence.noteUnhedged(1);
 				if (tuning.enabled || tuning.crossRegion) {
 					const cooled = tuning.crossRegion && (options.cooling?.() ?? false);

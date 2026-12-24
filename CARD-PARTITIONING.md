@@ -262,20 +262,20 @@ Eligible: a warm coordinator asking every partition for a page at offset 0, at a
 
 **Recovery is judged over the whole gather.** Splitting naively breaks it: a late call is hedged only once half its fellows have answered, and four stalls that land together in the group of six leave it with two answers, so nothing is hedged. Both invocations run in the same object, so each reads the other's evidence in memory: the answers so far, the calls open and late, and the build those answers name. The coordinator also notes which partitions the neighbour region answered for, and phase 2 asks the neighbour for those rows.
 
-**When the group call itself goes wrong.** A single-use ticket hands the work over. A group that has not started within 50 ms has its ticket withdrawn and its call aborted, which gives its slot back (five stuck siblings and a stuck group call would otherwise fill all six), and its siblings are asked directly. If it lands later, it asks nobody. A group that started but lost its connection has 50 ms more to leave its replies; after that it is cut off from the gather and its siblings are asked again, so in that case alone some are asked twice.
+**When the group call itself goes wrong.** A single-use ticket hands the work over. A group that has not started within 50 ms has its ticket withdrawn and its call aborted, which gives its slot back (five stuck siblings and a stuck group call would otherwise fill all six), and its siblings are asked directly. If it lands later, it asks nobody. A group that started but lost its connection has 50 ms more to leave its replies; after that its siblings are asked again and it is cut off: nothing it noted counts any more, and it sends and hedges nothing more. Calls it already had out finish by themselves, so in that case alone some siblings are asked twice.
 
 **Local numbers, not production ones.** `bun scripts/bench-warm-split.ts` runs the real `SearchEngine` class in workerd over loopback RPC, with made-up rows of realistic size and synthetic delays (December 23, 2026, 12 partitions):
 
 | Case | Unsplit | Naive split | Split |
 |---|---:|---:|---:|
-| No delay, median | 2.5 ms | – | 2.6 ms |
-| 15 ms timer in every sibling, median | 35.0 ms | – | 18.8 ms |
-| 15 ms timer, eight gathers at once, median | 42.7 ms | – | 30.0 ms |
-| No delay, eight gathers at once, median | 13.0 ms | – | 13.8 ms |
-| Four siblings stalled 3.2 s, all in the group | 521–524 ms | 3,203 ms | 515–516 ms |
-| Four stalled, two in each half | 514–519 ms | 660–662 ms | 509–510 ms |
-| Six stalled (past the hedge's quorum) | 3,208–3,209 ms | 3,202–3,203 ms | 3,202 ms |
-| Five direct siblings stalled; in the split arms the group call too | 532–537 ms | 532–535 ms | 533 ms |
+| No delay, median | 2.6 ms | – | 2.8 ms |
+| 15 ms timer in every sibling, median | 34.6 ms | – | 18.5 ms |
+| 15 ms timer, eight gathers at once, median | 43.2 ms | – | 30.8 ms |
+| No delay, eight gathers at once, median | 13.8 ms | – | 14.4 ms |
+| Four siblings stalled 3.2 s, all in the group | 521–525 ms | 3,202 ms | 514–516 ms |
+| Four stalled, two in each half | 515–518 ms | 659 ms | 509 ms |
+| Six stalled (past the hedge's quorum) | 3,208 ms | 3,202–3,203 ms | 3,202–3,203 ms |
+| Five direct siblings stalled; in the split arms the group call too | 533–538 ms | 532 ms | 532 ms |
 
 **To evaluate.** Set `WARM_SPLIT_EXPERIMENT` to a whole percentage of eligible gathers, starting at `"10"`. Half of the enrolled gathers split and half are controls, chosen at random per gather, so both arms see the same traffic. In `wrangler.jsonc`'s `"vars"` it reaches both accounts on the next push; set in one Worker's dashboard it reaches that account only, until the next deploy removes it. Each enrolled gather logs one line:
 
