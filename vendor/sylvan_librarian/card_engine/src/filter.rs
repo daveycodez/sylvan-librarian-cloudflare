@@ -3941,20 +3941,23 @@ impl FilterExpr {
     /// so answering with the FIRST is a sound (superset) narrowing either way. `lang:any`
     /// requires nothing.
     pub(crate) fn required_lang_value(&self) -> Option<&str> {
-        fn leaf(f: &FilterExpr) -> Option<&str> {
-            match f {
-                FilterExpr::LangMatch { value, any: false, .. } => Some(value.as_str()),
-                _ => None,
-            }
+        match self.required_lang()? {
+            FilterExpr::LangMatch { value, .. } => Some(value.as_str()),
+            _ => None,
         }
+    }
+
+    /// [`Self::required_lang_value`]'s leaf itself, for a caller that has a row to ask it about.
+    pub(crate) fn required_lang(&self) -> Option<&FilterExpr> {
         // THROUGH NESTED Ands (LOCAL PATCH, Cloudflare port): the router sends `AND(<the user's
         // tree>, NOT is:extra, NOT is:variation)`, so `lang:ja t:goblin` arrives with its language
         // one And down — where a direct-conjunct test never saw it, every `lang:` search verified
         // the whole corpus instead of the language's cards, and `graft_printed_text` read `Rhilex
         // lang:en` as unpinned. A conjunct of a conjunct still constrains every match.
         match self {
-            FilterExpr::And(children) => children.iter().find_map(FilterExpr::required_lang_value),
-            other => leaf(other),
+            FilterExpr::And(children) => children.iter().find_map(FilterExpr::required_lang),
+            leaf @ FilterExpr::LangMatch { any: false, .. } => Some(leaf),
+            _ => None,
         }
     }
 

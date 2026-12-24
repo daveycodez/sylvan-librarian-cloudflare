@@ -13572,9 +13572,17 @@ fn apart_matches(
         None => (0..index.rows.len() as u32).collect(),
     };
 
+    // A language the filter pins is asked before the rest and outside their rotation, so a row in
+    // another one never reaches a regex, as it never does in `run_query_widened`. One integer
+    // compare; without it, `ft:/…/ lang:ko` spends its backtrack budget on Japanese rows here.
+    let lang = full.required_lang();
+
     let mut consider = |at: Option<usize>, vpid: u32, cid: u32, conjuncts: &mut Vec<&FilterExpr>| {
         let p = printing_at(data, vpid);
         let card = &data.cards[cid as usize];
+        if lang.is_some_and(|l| !l.matches(card, p, &data.strings)) {
+            return;
+        }
         let rejected = conjuncts
             .iter()
             .position(|c| !FilterExpr::residual_matches(card, p, &data.strings, std::slice::from_ref(c), false));
@@ -20297,11 +20305,16 @@ fn widened_rows(data: &Archived<CardData>, cid: usize) -> impl Iterator<Item = (
 /// the gathered plan uses. `set_rank`/`artist_rank` are assigned over the canonical+annex union
 /// at build time, so every sort key is comparable across the two spaces.
 ///
-/// Candidate cards: a language pinned as a top-level conjunct (`lang:ja …`) narrows to the cards
-/// owning a printing in that language — both lang indexes projected to card space, ~62k rows'
-/// cards for `lang:ja` at corpus scale instead of the corpus. Anything else (bare
-/// `include_multilingual`, `lang:` under Or/Not, `lang:any`) verifies every card, which is the
-/// full-scan cost class the routed path's GatheredScan already accepts as its floor.
+/// Candidate ROWS: a language pinned as a top-level conjunct (`lang:ja …`) visits that language's
+/// printings and nothing else — its two posting lists, merged card by card. Until 2026-12-23 the
+/// postings chose only the CARDS and every language of each was then verified, so `o:draw lang:ko`
+/// ran its text scan over 291,003 rows to reach the 15,382 Korean ones (2026-09-24 corpus). The
+/// full filter still decides every row; what a row in another language would have been asked, it
+/// can only have answered no. Which also means a regex never spends its backtrack budget on one:
+/// `ft:/…/ lang:ko` could be refused over a Japanese text where `lang:ko ft:/…/` answered.
+/// Anything else (bare `include_multilingual`, `lang:` under Or/Not, `lang:any`) verifies every
+/// row of every card, which is the full-scan cost class the routed path's GatheredScan already
+/// accepts as its floor.
 ///
 /// Mode semantics (verified against the live Scryfall API):
 /// - `unique=cards`: one row per card — the best MATCHING row by the request's prefer across
@@ -20316,33 +20329,77 @@ fn run_query_widened<'a>(
     params: &QueryParams,
     filter: &FilterExpr,
 ) -> (usize, Vec<(&'a AOracleCard, &'a APrinting)>) {
-    let candidates: Vec<u32> = match filter.required_lang_value() {
-        Some(value) => {
-            let mut cards: Vec<u32> = Vec::new();
-            if let Some(pids) = data.indexes.langs.ids_of(value) {
-                cards.extend(pids.iter().map(|&p| u32::from(data.indexes.printing_to_card[p as usize])));
+    let mut walk = WidenedWalk {
+        data,
+        params,
+        filter,
+        sel: GatherSelect::new(params.page_offset, params.limit),
+        group_best: vec![None; ARTWORK_GROUP_WORDS * 64],
+        touched: Vec::new(),
+    };
+    match filter.required_lang_value() {
+        // Both posting lists ascend and both spaces are grouped by card in card order, so the two
+        // merge by card with nothing collected and nothing sorted: a card's canonical rows, then
+        // its annex rows, each in store order — `widened_rows`' order with the other languages
+        // left out.
+        Some(lang) => {
+            let n = data.printings.len() as u32;
+            let mut canonical = data.indexes.langs.iter_ids(lang).peekable();
+            let mut foreign = data.indexes.foreign_langs.iter_ids(lang).peekable();
+            loop {
+                let of_canonical = canonical.peek().map(|&p| u32::from(data.indexes.printing_to_card[p as usize]));
+                let of_foreign = foreign.peek().map(|&f| u32::from(data.indexes.foreign_to_card[f as usize]));
+                let Some(cid) = of_canonical.into_iter().chain(of_foreign).min() else { break };
+                let canonical_end = u32::from(data.offsets[cid as usize + 1]);
+                let foreign_end = u32::from(data.foreign_offsets[cid as usize + 1]);
+                walk.card(
+                    cid,
+                    std::iter::from_fn(|| {
+                        if let Some(p) = canonical.next_if(|&p| p < canonical_end) {
+                            return Some((p, &data.printings[p as usize]));
+                        }
+                        foreign.next_if(|&f| f < foreign_end).map(|f| (n + f, &data.foreign[f as usize]))
+                    }),
+                );
             }
-            if let Some(fids) = data.indexes.foreign_langs.ids_of(value) {
-                cards.extend(fids.iter().map(|&f| u32::from(data.indexes.foreign_to_card[f as usize])));
-            }
-            cards.sort_unstable();
-            cards.dedup();
-            cards
         }
-        None => (0..data.cards.len() as u32).collect(),
-    };
+        None => {
+            for cid in 0..data.cards.len() as u32 {
+                walk.card(cid, widened_rows(data, cid as usize));
+            }
+        }
+    }
+    let (total, page) = walk.sel.finish(params.page_offset, params.limit);
+    (
+        total,
+        page.into_iter().map(|(cid, vpid)| (&data.cards[cid as usize], printing_at(data, vpid))).collect(),
+    )
+}
 
-    let residual: [&FilterExpr; 1] = [filter];
-    let matches = |card: &AOracleCard, p: &APrinting| {
-        FilterExpr::residual_matches(card, p, &data.strings, &residual, false)
-    };
-    let mut sel = GatherSelect::new(params.page_offset, params.limit);
+/// `run_query_widened`'s selection, one card at a time.
+struct WidenedWalk<'a, 'q> {
+    data: &'a Archived<CardData>,
+    params: &'q QueryParams,
+    filter: &'q FilterExpr,
+    sel: GatherSelect,
     // Artwork scratch, reused across cards: group ids are bounded by the same
     // ARTWORK_GROUP_WORDS invariant the canonical walk relies on — asserted over the
     // canonical+annex UNION at build time (assign_foreign_artwork_groups).
-    let mut group_best: Vec<Option<(u32, f64)>> = vec![None; ARTWORK_GROUP_WORDS * 64];
-    let mut touched: Vec<usize> = Vec::new();
-    for &cid in &candidates {
+    group_best: Vec<Option<(u32, f64)>>,
+    touched: Vec<usize>,
+}
+
+impl<'a> WidenedWalk<'a, '_> {
+    /// Verify `rows` — card `cid`'s, as `widened_rows` orders them, less any the caller knows
+    /// cannot match — and select what the mode keeps of them. Reads `rows` to its end, which the
+    /// pinned caller's cursors rely on. Generic so the unpinned walk compiles to the plain loop
+    /// over both ranges it always was.
+    fn card(&mut self, cid: u32, rows: impl Iterator<Item = (u32, &'a APrinting)>) {
+        let WidenedWalk { data, params, filter, sel, group_best, touched } = self;
+        let data: &'a Archived<CardData> = data;
+        let matches = |card: &AOracleCard, p: &APrinting| {
+            FilterExpr::residual_matches(card, p, &data.strings, &[*filter], false)
+        };
         let card = &data.cards[cid as usize];
         let before = sel.buf().len();
         match params.mode {
@@ -20351,7 +20408,7 @@ fn run_query_widened<'a>(
                 // exactly what the stored order encodes: the best canonical row, then the best
                 // annex row only when no canonical row matched (or genuinely outscores).
                 let mut best: Option<(u32, f64)> = None;
-                for (vpid, p) in widened_rows(data, cid as usize) {
+                for (vpid, p) in rows {
                     if !matches(card, p) {
                         continue;
                     }
@@ -20377,7 +20434,7 @@ fn run_query_widened<'a>(
                 }
             }
             Mode::Printing => {
-                for (vpid, p) in widened_rows(data, cid as usize) {
+                for (vpid, p) in rows {
                     if matches(card, p) {
                         sel.buf().push((sort_key_bits(card, p, params.sort_col, params.descending), cid, vpid));
                     }
@@ -20385,7 +20442,7 @@ fn run_query_widened<'a>(
             }
             Mode::Artwork => {
                 touched.clear();
-                for (vpid, p) in widened_rows(data, cid as usize) {
+                for (vpid, p) in rows {
                     if !matches(card, p) {
                         continue;
                     }
@@ -20400,7 +20457,7 @@ fn run_query_widened<'a>(
                         Some(_) => {}
                     }
                 }
-                for &gid in &touched {
+                for &gid in touched.iter() {
                     if let Some((vpid, _)) = group_best[gid].take() {
                         let p = printing_at(data, vpid);
                         sel.buf().push((sort_key_bits(card, p, params.sort_col, params.descending), cid, vpid));
@@ -20410,11 +20467,6 @@ fn run_query_widened<'a>(
         }
         sel.absorb(before);
     }
-    let (total, page) = sel.finish(params.page_offset, params.limit);
-    (
-        total,
-        page.into_iter().map(|(cid, vpid)| (&data.cards[cid as usize], printing_at(data, vpid))).collect(),
-    )
 }
 
 fn run_query_routed<'a>(

@@ -5526,6 +5526,200 @@ mod tests {
         assert_eq!(printed_rows(&store, &o("schadenspunkte"), true).0, 1, "include_multilingual");
     }
 
+    // ─── A pinned language visits its own printings (LOCAL PATCH, Cloudflare port) ───────────
+
+    fn or_of(operands: Vec<Value>) -> Value {
+        json!({ "node_type": "OrNode", "kwargs": { "operands": operands } })
+    }
+
+    /// 180 cards in up to five languages, and how many rows each language has. What the pinned walk
+    /// has to get right is in it: languages of both posting shapes (`ko` is under 1/32 of either
+    /// space, a list; `en` and `ja` are bitmaps), cards whose CANONICAL row is not English and whose
+    /// annex holds more of the same language at the same prefer score, tied sort keys throughout, artworks shared inside a card and
+    /// across two, and printings with no artwork at all.
+    fn many_language_store() -> (BufferStore, HashMap<&'static str, usize>) {
+        let mut rows = Vec::new();
+        let mut counts: HashMap<&'static str, usize> = HashMap::new();
+        for i in 0..180usize {
+            let mut push = |lang: &'static str, k: usize, canonical: bool| {
+                let id = format!("{i:03}-{lang}-{k}");
+                // Copies three apart tie, which is a canonical row and an annex one.
+                let mut row = annex_row(&format!("Card {i:03}"), &format!("oracle-{i:03}"), &id, lang, ((i + k) % 3) as f64 * 10.0);
+                row["is_canonical"] = json!(canonical);
+                row["oracle_text"] = json!(if i % 3 == 0 { "Draw a card." } else { "Do a thing." });
+                row["type_line"] = json!(if i % 4 == 0 { "Creature" } else { "Instant" });
+                row["card_types"] = json!([if i % 4 == 0 { "Creature" } else { "Instant" }]);
+                row["card_set_code"] = json!(["aaa", "bbb", "ccc"][(i + k) % 3]);
+                row["edhrec_rank"] = json!(i / 6);
+                row["price_usd"] = if (i + k).is_multiple_of(4) { Value::Null } else { json!(((i + k) % 6) as f64) };
+                row["released_at"] = json!(format!("20{:02}-01-01", 10 + (i + k) % 5));
+                row["flavor_text"] = json!(if k.is_multiple_of(2) { "Dawn." } else { "Dusk." });
+                row["illustration_id"] = match (i, k) {
+                    (_, 1) if i % 9 == 0 => Value::Null,
+                    // One artwork on two cards, which the builder's tag says.
+                    (_, 0) if i % 30 < 2 => {
+                        row["card_is_tags"] = json!({"art_shared": true});
+                        json!(format!("shared-{}", i / 30))
+                    }
+                    _ => json!(format!("art-{i}-{}", k % 2)),
+                };
+                if lang != "en" && k.is_multiple_of(2) {
+                    row["printed_text"] = json!(format!("Ziehe {lang}."));
+                }
+                *counts.entry(lang).or_default() += 1;
+                rows.push(row);
+            };
+            let own = if i == 50 { "ko" } else if i % 10 == 0 { "ja" } else { "en" };
+            for k in 0..1 + i % 3 {
+                push(own, k, true);
+            }
+            let ja = usize::from(own == "ja" || i % 2 == 1) * 2;
+            let ko = usize::from(own == "ko" || i % 60 == 7) * 2;
+            for (lang, copies) in [("ja", ja), ("de", i % 3), ("fr", i % 5 / 3), ("ko", ko)] {
+                for k in 0..copies {
+                    push(lang, k + 3, false);
+                }
+            }
+        }
+        (build_store(&rows).1, counts)
+    }
+
+    /// The pinned walk against THE FULL WALK OF THE SAME QUERY, over every mode, prefer, order,
+    /// direction and page: `lang:x` beside `(lang:x or lang:zz)`, which matches the same rows — no
+    /// printing is `zz` — and pins nothing, so it verifies every row of every card.
+    #[test]
+    fn a_pinned_language_answers_as_the_full_walk_does() {
+        let (store, counts) = many_language_store();
+        let d = store.data();
+        assert!(d.indexes.foreign_langs.is_dense("ja") && d.indexes.langs.is_dense("ja"), "ja: bitmaps in both spaces");
+        assert!(!d.indexes.foreign_langs.is_dense("ko") && !d.indexes.langs.is_dense("ko"), "ko: lists");
+        assert!(d.indexes.foreign_langs.ids_of("ko").is_some() && d.indexes.langs.ids_of("ko").is_some(), "ko: in both spaces");
+
+        let text = |attr: &str, orig: &str, v: &str| term(attr, orig, value("StringValueNode", v));
+        let filters: Vec<(&str, bool, Option<Value>)> = vec![
+            ("(bare)", false, None),
+            ("o:draw", true, Some(text("oracle_text", "o", "draw"))),
+            ("o:ziehe", true, Some(text("oracle_text", "o", "ziehe"))),
+            ("-o:ziehe", true, Some(not_of(text("oracle_text", "o", "ziehe")))),
+            ("o:draw or o:ziehe", true, Some(or_of(vec![text("oracle_text", "o", "draw"), text("oracle_text", "o", "ziehe")]))),
+            ("ft:dusk", false, Some(text("flavor_text", "ft", "dusk"))),
+            ("-lang:ja", false, Some(not_of(lang_filter("ja")))),
+            ("lang:ja or ft:dawn", false, Some(or_of(vec![lang_filter("ja"), text("flavor_text", "ft", "dawn")]))),
+        ];
+        let (mut compared, mut nonempty) = (0, 0);
+        for lang in ["en", "ja", "de", "fr", "ko", "xx"] {
+            for (name, reads_text, leaf) in &filters {
+                // `lang:en` keeps a text term off the printed text and an Or does not say `lang:en`
+                // (`graft_printed_text`), so for `en` those two are different queries.
+                if lang == "en" && *reads_text {
+                    continue;
+                }
+                let with = |language: Value, first: bool| match leaf {
+                    None => and_of(vec![and_of(vec![language])]),
+                    Some(l) if first => and_of(vec![and_of(vec![language, l.clone()])]),
+                    Some(l) => and_of(vec![and_of(vec![l.clone(), language])]),
+                };
+                let full = with(or_of(vec![lang_filter(lang), lang_filter("zz")]), false);
+                for unique in ["card", "printing", "artwork"] {
+                    for prefer in ["default", "oldest", "usd_low", "atypical"] {
+                        for (orderby, direction) in [("edhrec", "asc"), ("name", "desc"), ("usd", "asc"), ("released", "desc"), ("set", "asc")] {
+                            for (limit, offset) in [(1000, 0), (7, 0), (7, 11)] {
+                                let opts = QueryOptions {
+                                    prefer: prefer.to_owned(),
+                                    orderby: orderby.to_owned(),
+                                    direction: direction.to_owned(),
+                                    limit,
+                                    offset,
+                                    ..opts_with(unique, false)
+                                };
+                                let want = store.query_keys(&full, &opts, 0).expect("full walk");
+                                nonempty += usize::from(!want.keys.is_empty());
+                                for first in [false, true] {
+                                    let got = store.query_keys(&with(lang_filter(lang), first), &opts, 0).expect("pinned");
+                                    let at = format!("{name} lang:{lang} first={first} {unique} {prefer} {orderby} {direction} {limit}+{offset}");
+                                    assert_eq!(got.total, want.total, "{at}: total");
+                                    assert_eq!(got.keys, want.keys, "{at}: rows and order");
+                                    assert_eq!(got.artless, want.artless, "{at}: the art-less row");
+                                    assert_eq!(got.shared, want.shared, "{at}: the shared artworks");
+                                    assert!(got.widened);
+                                    compared += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000 && nonempty > compared / 4, "{nonempty} of {compared} had rows");
+
+        // And both against the rows as they were written, so the two walks cannot be wrong together.
+        let total = |tree: Value| store.query_value(&tree, &opts_with("printing", false)).expect("count").total;
+        let all: usize = counts.values().sum();
+        for lang in ["en", "ja", "de", "fr", "ko"] {
+            assert_eq!(total(lang_filter(lang)), counts[lang], "lang:{lang}");
+            assert_eq!(total(not_of(lang_filter(lang))), all - counts[lang], "-lang:{lang}");
+        }
+        assert_eq!(total(lang_filter("any")), all, "lang:any pins nothing");
+        assert_eq!(total(or_of(vec![lang_filter("fr"), lang_filter("de")])), counts["fr"] + counts["de"]);
+        assert_eq!(total(and_of(vec![lang_filter("fr"), lang_filter("de")])), 0, "two languages at once");
+        assert_eq!(total(and_of(vec![lang_filter("any"), lang_filter("ko")])), counts["ko"]);
+    }
+
+    /// A regex under a pinned language spends its backtrack budget on that language's rows only.
+    ///
+    /// The Japanese flavor text exhausts it, so a walk that asks a Japanese row the regex is
+    /// refused: `ft:/…/ lang:de` was, where `lang:de ft:/…/` — the same query — answered, its
+    /// language rejecting the row first. In every mode, and for the printings `unique=art` keeps
+    /// apart from its run (no artwork; an artwork two cards share), which are asked separately.
+    #[test]
+    fn a_pinned_language_spends_no_regex_budget_on_the_others() {
+        let ft = || term("flavor_text", "ft", value("RegexValueNode", "((?=a)a+)+(?!b)b|blume"));
+        let routed = |children: Vec<Value>| and_of(vec![and_of(children), not_of(term("card_set_code", "set", value("StringValueNode", "zzz")))]);
+        for kind in ["plain", "artless", "shared"] {
+            let mut rows = Vec::new();
+            for card in ["one", "two"] {
+                let mut push = |lang: &str, k: usize, flavor: &str| {
+                    let mut row = annex_row(&format!("Card {card}"), &format!("oracle-{card}"), &format!("{card}-{lang}-{k}"), lang, 100.0 - k as f64);
+                    row["is_canonical"] = json!(lang == "en");
+                    row["flavor_text"] = json!(flavor);
+                    match kind {
+                        "artless" => row["illustration_id"] = Value::Null,
+                        "shared" => {
+                            row["illustration_id"] = json!("one-artwork");
+                            row["card_is_tags"] = json!({"art_shared": true});
+                        }
+                        _ => {}
+                    }
+                    rows.push(row);
+                };
+                push("en", 0, "A flower.");
+                for k in 1..4 {
+                    push("ja", k, &format!("{}b", "a".repeat(60)));
+                    push("de", k, "Eine Blume.");
+                }
+            }
+            let store = build_store(&rows).1;
+            for (unique, want) in [("card", 2), ("printing", 6), ("artwork", if kind == "plain" { 6 } else { 1 })] {
+                let run = |tree: Value| store.query_value(&tree, &opts_with(unique, false));
+                for tree in [routed(vec![ft(), lang_filter("de")]), routed(vec![lang_filter("de"), ft()])] {
+                    let out = run(tree).unwrap_or_else(|e| panic!("{kind} {unique}: refused over another language: {}", e.msg));
+                    assert_eq!(out.total, want, "{kind} {unique}");
+                    assert!(out.rows.iter().all(|r| r["lang"] == json!("de")), "{kind} {unique}: {:?}", out.rows);
+                }
+                // The budget is still held where the Japanese rows ARE the query's.
+                for tree in [
+                    routed(vec![ft(), lang_filter("ja")]),
+                    routed(vec![ft(), lang_filter("any")]),
+                    routed(vec![ft(), or_of(vec![lang_filter("de"), lang_filter("zz")])]),
+                    routed(vec![ft(), not_of(lang_filter("en"))]),
+                ] {
+                    let err = run(tree).expect_err("a Japanese row exhausts the budget");
+                    assert_eq!(err.kind, EngineErrorKind::UnsupportedRegex, "{kind} {unique}: {}", err.msg);
+                }
+            }
+        }
+    }
+
     /// `!"…"` reads a CANONICAL printing's printed name with no language at all — `!"Rhilex the
     /// Accursed"` is om1/66 (Agent Venom) on api.scryfall.com — while a bare word still does not
     /// (`Rhilex` is 404 there), and the card's own name answers as before.
