@@ -287,16 +287,8 @@ describe("dispatch", () => {
 			/await answerInTime\(\s*\{ method: request\.method, key: resolved\.key, scryfallSurface \},\s*\(stages\) =>\s+entry\.handler\(/,
 		);
 		expect(source).toMatch(
-			/stages\s*\.track\("manifest", \(\) => resolveEngine\(request, env, ctx, engineSource, manifestOfRequest\)\)\s*\.then\(\(e\) => stages\.watch\(e\)\)/,
+			/stages\s*\.track\("manifest", \(\) => resolveEngine\(request, env, ctx, engineSource\)\)\s*\.then\(\(e\) => stages\.watch\(e\)\)/,
 		);
 		expect(source).toMatch(/stages\.track\("tag-aliases", \(\) =>/);
-	});
-
-	test("the engine and the alias map take their build from one manifest per request", () => {
-		// What that buys is tests/routes/tag-alias-reads.test.ts; this holds dispatch to using it.
-		expect(source.match(/pinnedManifest\(env,/g)?.length).toBe(1);
-		expect(source).not.toContain("livePartitionedManifest");
-		expect(source).toContain("const manifest = await manifestOfRequest();");
-		expect(source).toMatch(/manifestOfRequest\(\)\.then\(\(manifest\) => liveTagAliases\(env, manifest\)\)/);
 	});
 });

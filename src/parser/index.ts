@@ -135,10 +135,10 @@ export function parseScryfallQueryWithDirectives(
 /** A parsed query whose tag spellings are still to be resolved, and everything else it carried. */
 export interface DeferredTagParse {
 	/**
-	 * The engine-wire tree. `loadTagAliases` is called at most once, and only for a query with a tag
-	 * term in it; what it rejects with, this rejects with. There is deliberately no way to read the
-	 * tree without offering the tables: one written without them answers an alias spelling with
-	 * nothing, silently.
+	 * The engine-wire tree. Each call asks `loadTagAliases` once for a query with a tag term in it and
+	 * not at all for any other; what it rejects with, this rejects with. There is deliberately no way
+	 * to read the tree without offering the tables: one written without them answers an alias spelling
+	 * with nothing, silently.
 	 */
 	resolveTree(loadTagAliases: () => Promise<TagAliasTables>): Promise<FilterTree>;
 	directives: readonly DirectiveFound[];

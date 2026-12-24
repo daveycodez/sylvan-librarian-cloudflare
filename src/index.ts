@@ -8,7 +8,12 @@ import { runPurgeRequest } from "./cache-purge-request";
 import { engineName, placeEngineStub } from "./engine/engine-namespace";
 import { sampleGather } from "./engine/gather-telemetry";
 import { oracleTagPartitionsSoon } from "./engine/oracle-tag-partitions";
-import { liveRoutingFilter, PartitionedEngine, pinnedManifest, routingFilterSoon } from "./engine/partitioned-engine";
+import {
+	livePartitionedManifest,
+	liveRoutingFilter,
+	PartitionedEngine,
+	routingFilterSoon,
+} from "./engine/partitioned-engine";
 import { effectiveRegion, generationOf, hedgeRegionFor, routableRegions } from "./engine/placement-policy";
 import { PlacementProbe } from "./engine/placement-probe";
 import { regionHint } from "./engine/region";
@@ -18,7 +23,7 @@ import { SearchEngine } from "./engine/search-engine-do";
 import { effectiveShardCap, markShardReady, pickShard, takeWarmTarget, unmarkPending } from "./engine/shard-controller";
 import { readManifest } from "./engine/store-kv";
 import { liveTagAliases } from "./engine/tag-aliases";
-import type { Engine, Env, StoreManifest } from "./engine/types";
+import type { Engine, Env } from "./engine/types";
 import { EngineUnavailableError } from "./engine/types";
 import { manifestPoolShardCap } from "./import-budget";
 import { ImportCoordinator } from "./import-coordinator";
@@ -72,16 +77,15 @@ async function resolveEngine(
 	env: Env,
 	ctx: ExecutionContext,
 	source: { tag: string; store?: string },
-	manifestOfRequest: () => Promise<StoreManifest>,
 ): Promise<Engine> {
 	// The manifest comes FIRST (memoised per isolate, so this costs no extra read): it carries g1's
 	// placement block, and the region an engine request goes to is the hint AFTER its alias — sam's
 	// users reach enam's warm objects while Cloudflare cannot host sam, and their own fresh
 	// generation once it can. Everything below — the shard controller's key, the object names, the
 	// locationHint — takes the effective region and its generation, so a name and its hint still
-	// cannot disagree. `pinnedManifest` throws the loud 503 when there is no usable
+	// cannot disagree. `livePartitionedManifest` throws the loud 503 when there is no usable
 	// manifest; see the partitioned-serving note below.
-	const manifest = await manifestOfRequest();
+	const manifest = await livePartitionedManifest(env, (p) => ctx.waitUntil(p));
 	const hint = regionHint(request);
 	const region = effectiveRegion(hint, manifest.placement);
 	const aliased = region !== hint;
@@ -115,7 +119,7 @@ async function resolveEngine(
 	// THE ONLY SERVING PATH. The store is N partitioned archives, so every route
 	// resolves through the per-route fan-out table in PartitionedEngine; there is
 	// no single-archive path left to fall back to and no flag selecting between
-	// them. `pinnedManifest` throws the loud 503 when the manifest is
+	// them. `livePartitionedManifest` throws the loud 503 when the manifest is
 	// absent or unusable, which is the honest answer — nothing published a store
 	// this deployment can read.
 	//
@@ -338,7 +342,6 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, record:
 	// Every await from here on is tracked, so a slow request's line can say where its time went.
 	const stages = new RequestStages();
 	record.stages = stages;
-	const manifestOfRequest = pinnedManifest(env, (p) => ctx.waitUntil(p));
 
 	try {
 		// Per-IP rate limit on engine-computing routes only; requests carrying
@@ -365,12 +368,14 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, record:
 						env,
 						getEngine: () =>
 							stages
-								.track("manifest", () => resolveEngine(request, env, ctx, engineSource, manifestOfRequest))
+								.track("manifest", () => resolveEngine(request, env, ctx, engineSource))
 								.then((e) => stages.watch(e)),
-						// The same manifest the engine is pinned to, so the parse resolves aliases against
-						// the build that will answer it.
+						// The same manifest the engine is pinned to (isolate-cached for 60s), so the parse
+						// resolves aliases against the build that will answer it.
 						tagAliases: () =>
-							stages.track("tag-aliases", () => manifestOfRequest().then((manifest) => liveTagAliases(env, manifest))),
+							stages.track("tag-aliases", () =>
+								livePartitionedManifest(env).then((manifest) => liveTagAliases(env, manifest)),
+							),
 						// The KV-only routes' reads (catalog, sets, rulings, the oracle index) as stages too.
 						track: (label, work) => stages.track(label, work),
 						request,
