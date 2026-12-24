@@ -23002,6 +23002,62 @@ fn map_build_filter_err_engine(err: String) -> EngineError {
     }
 }
 
+/// What the printings of one language carry of the texts a regex is run over WHILE BINDING (LOCAL
+/// PATCH, Cloudflare port): the artists, the cards (whose type lines are resolved once a line), and
+/// the cards of which it holds a reversible printing (whose own text `bind_divergent_text` reads).
+///
+/// THE BINDERS SCAN A STORE'S WHOLE VOCABULARY, and under a pinned language most of it is on no
+/// printing the query can answer with. For a linear regex that is only wasted time. A backtracking
+/// one can exhaust its budget there and refuse the query: `lang:de artist:/…/` over the artist of
+/// an English printing, `t:/…/` and `o:/…/` over a card with no German one. So a leaf bound with a
+/// reach answers for the pinned language's rows ONLY, which are the only rows the widened driver
+/// and `apart_matches` ever ask it about. Built for a pinned language beside a backtracking regex
+/// and nothing else: every other query binds exactly as it did.
+pub(crate) struct LangReach {
+    cards: Vec<u64>,
+    artists: Vec<u64>,
+    own_text: Vec<u64>,
+}
+
+impl LangReach {
+    fn build(data: &Archived<CardData>, lang: &str) -> Self {
+        let n = data.printings.len() as u32;
+        let words = |len: usize| vec![0u64; len.div_ceil(64)];
+        let set = |bits: &mut Vec<u64>, i: usize| bits[i / 64] |= 1 << (i % 64);
+        let mut reach =
+            LangReach { cards: words(data.cards.len()), artists: words(data.artist_vocab.len()), own_text: words(data.cards.len()) };
+        for vpid in data.indexes.langs.iter_ids(lang).chain(data.indexes.foreign_langs.iter_ids(lang).map(|f| n + f)) {
+            let (cid, p) = (card_of_vpid(data, vpid) as usize, printing_at(data, vpid));
+            set(&mut reach.cards, cid);
+            let artist = u16::from(p.card_artist_vid);
+            if artist != ARTIST_NONE {
+                set(&mut reach.artists, artist as usize);
+            }
+            if divergent_of(&data.cards[cid], p).is_some() {
+                set(&mut reach.own_text, cid);
+            }
+        }
+        reach
+    }
+
+    fn holds(bits: &[u64], i: usize) -> bool {
+        bits[i / 64] >> (i % 64) & 1 != 0
+    }
+
+    pub(crate) fn has_card(&self, cid: u32) -> bool {
+        Self::holds(&self.cards, cid as usize)
+    }
+
+    pub(crate) fn has_artist(&self, vid: usize) -> bool {
+        Self::holds(&self.artists, vid)
+    }
+
+    /// Whether the language has a printing that prints the card's OTHER name and faces.
+    pub(crate) fn has_own_text(&self, cid: u32) -> bool {
+        Self::holds(&self.own_text, cid as usize)
+    }
+}
+
 fn bind_and_split_filter_value(
     json_val: &Value,
     unique: &str,
@@ -23055,11 +23111,16 @@ fn bind_and_split_filter_value(
             filter_expr.graft_canonical_printed_exact(&|needle| printed.iter().any(|f| filter::exact_name_matches(f, needle)));
         }
     }
-    filter_expr.bind_with(&data.coll_vocab, &data.coll_vocab_sorted, &data.artist_vocab, &data.artist_vocab_collated, &data.artist_entities, &data.mana_vocab, flavor_index, &data.strings);
+    // A pinned language's regexes are asked of what its own printings carry, here as in the walk.
+    let reach = match filter_expr.required_lang_value() {
+        Some(lang) if filter_expr.has_backtracking_regex() => Some(LangReach::build(data, lang)),
+        _ => None,
+    };
+    filter_expr.bind_with(&data.coll_vocab, &data.coll_vocab_sorted, &data.artist_vocab, &data.artist_vocab_collated, &data.artist_entities, &data.mana_vocab, flavor_index, &data.strings, reach.as_ref());
     // The second half of binding, split out because `bind` predates the type-line index and is
     // called from a dozen benches and tests that never build one. THE TWO BELONG TOGETHER: every
     // production filter reaches the engine through here.
-    filter_expr.bind_type_lines(&data.indexes.type_lines, &data.strings);
+    filter_expr.bind_type_lines(&data.indexes.type_lines, &data.strings, reach.as_ref());
     // The face-level flavor keys are derived from the archive on first use (`FaceFlavorCache`),
     // and only a `name:` or `!` predicate ever asks for them.
     filter_expr.bind_flavor_names(&data.indexes.flavor_names, &data.indexes.flavor_names_collated, &|| {
@@ -23068,7 +23129,7 @@ fn bind_and_split_filter_value(
     // A reversible printing's own name and rules text, grafted on only where the needle reads
     // differently there than on its card — see `bind_divergent_text`. After the flavor arms, so a
     // flavor-name `Or` around a name leaf stays whole.
-    filter_expr.bind_divergent_text(&data.cards, &data.indexes.name_divergent, &data.strings, &|| face_flavors.divergent(data));
+    filter_expr.bind_divergent_text(&data.cards, &data.indexes.name_divergent, &data.strings, &|| face_flavors.divergent(data), reach.as_ref());
     if let Some(msg) = take_regex_match_failed() {
         return Err(EngineError::unsupported_regex(msg.strip_prefix(REGEX_MATCH_ERR_PREFIX).unwrap_or(&msg)));
     }

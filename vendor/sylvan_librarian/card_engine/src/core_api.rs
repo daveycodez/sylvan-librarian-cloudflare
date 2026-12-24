@@ -5720,6 +5720,118 @@ mod tests {
         }
     }
 
+    /// ...and spends none while BINDING, where `artist:`, `t:`, `name:` and `o:` regexes run over a
+    /// store's whole vocabulary before any row is walked (`LangReach`). Each text below exhausts
+    /// the budget and is on no German printing: the artist of an English one, the type line of a
+    /// card with no German at all, and the name and rules text a reversible English printing
+    /// prints instead of its card's.
+    #[test]
+    fn a_pinned_language_binds_its_regexes_to_its_own_printings() {
+        let evil = format!("{}b", "a".repeat(60));
+        let mut one_en = annex_row("Blume", "oracle-one", "one-en", "en", 200.0);
+        one_en["card_artist"] = json!(evil);
+        one_en["type_line"] = json!("Blume");
+        one_en["oracle_text"] = json!("Blume.");
+        let mut one_de = one_en.clone();
+        one_de["scryfall_id"] = json!("one-de");
+        one_de["illustration_id"] = json!("one-de-art");
+        one_de["is_canonical"] = json!(false);
+        one_de["card_compat_blob"] = json!({"lang": "de"});
+        one_de["card_artist"] = json!("Blume");
+        let mut two_en = annex_row("Zwei", "oracle-two", "two-en", "en", 200.0);
+        two_en["card_artist"] = json!("Blume");
+        two_en["type_line"] = json!(evil);
+        // Card one again, reversible: its own name and faces, on an English row only.
+        let mut own_en = one_en.clone();
+        let face = json!({ "name": evil, "type_line": "Blume", "oracle_text": evil, "colors": ["R"] });
+        own_en["card_name"] = json!(format!("{evil} // {evil}"));
+        own_en["card_name_folded"] = own_en["card_name"].clone();
+        own_en["scryfall_id"] = json!("one-own");
+        own_en["illustration_id"] = json!("one-own-art");
+        own_en["card_layout"] = json!("reversible_card");
+        own_en["card_faces"] = json!([face, face]);
+        own_en["card_artist"] = json!("Blume");
+        own_en["prefer_score"] = json!(10.0);
+        let store = build_store(&[one_en, one_de, two_en, own_en]).1;
+        assert_eq!(store.data().indexes.name_divergent.len(), 1, "the reversible printing prints its own text");
+
+        let pattern = || value("RegexValueNode", "((?=a)a+)+(?!b)b|blume");
+        for (attr, orig) in [("card_artist", "artist"), ("card_types", "t"), ("card_name", "name"), ("oracle_text", "o")] {
+            let leaf = || term(attr, orig, pattern());
+            for unique in ["card", "printing", "artwork"] {
+                let run = |tree: Value| store.query_value(&tree, &opts_with(unique, false));
+                for tree in [and_of(vec![leaf(), lang_filter("de")]), and_of(vec![and_of(vec![lang_filter("de"), leaf()])])] {
+                    let out = run(tree).unwrap_or_else(|e| panic!("{orig} {unique}: refused over another language: {}", e.msg));
+                    assert_eq!((out.total, &out.rows[0]["lang"]), (1, &json!("de")), "{orig} {unique}");
+                }
+                assert_eq!(run(and_of(vec![not_of(leaf()), lang_filter("de")])).expect("negated").total, 0, "-{orig} {unique}");
+                // Where the English printings ARE the query's, or nothing is pinned, it is refused as before.
+                for language in [lang_filter("en"), lang_filter("any"), or_of(vec![lang_filter("de"), lang_filter("zz")])] {
+                    let err = run(and_of(vec![leaf(), language])).expect_err("an English text exhausts the budget");
+                    assert_eq!(err.kind, EngineErrorKind::UnsupportedRegex, "{orig} {unique}: {}", err.msg);
+                }
+            }
+        }
+    }
+
+    /// The pinned walk PAST THE PRUNE: `GatherSelect` keeps every match until a page's worth and
+    /// `GATHER_PRUNE_CHUNK` more have come, then drops what cannot reach the page and counts it all
+    /// the same. 4,600 cards with a Japanese printing each, against the full walk and — since both
+    /// walks select through it — against the page the rows were written to give. The EDHREC ranks
+    /// are scattered over the cards, so rows of the page come after the prune as well as before.
+    #[test]
+    fn a_pinned_language_pages_past_the_prune() {
+        const CARDS: usize = 4_600;
+        // One rank a card: 7,919 shares no factor with 4,600.
+        let rank_of = |i: usize| (i * 7_919) % CARDS;
+        let mut by_rank = vec![0; CARDS];
+        (0..CARDS).for_each(|i| by_rank[rank_of(i)] = i);
+        let mut rows = Vec::with_capacity(CARDS * 3);
+        for i in 0..CARDS {
+            let copies = 1 + usize::from(i % 7 == 0);
+            for k in 0..=copies {
+                let lang = if k == 0 { "en" } else { "ja" };
+                let mut row = annex_row(&format!("Card {i:04}"), &format!("oracle-{i:04}"), &format!("{i:04}-{k}"), lang, 50.0);
+                row["is_canonical"] = json!(k == 0);
+                row["edhrec_rank"] = json!(rank_of(i));
+                rows.push(row);
+            }
+        }
+        let store = build_store(&rows).1;
+        let doubled = CARDS.div_ceil(7);
+        let full = or_of(vec![lang_filter("ja"), lang_filter("zz")]);
+        for (unique, total) in [("card", CARDS), ("printing", CARDS + doubled), ("artwork", CARDS + doubled)] {
+            for (orderby, direction) in [("name", "asc"), ("name", "desc"), ("edhrec", "asc"), ("edhrec", "desc"), ("cmc", "asc")] {
+                for (limit, offset) in [(20, 0), (20, 300), (100, total - 60)] {
+                    let opts = QueryOptions {
+                        orderby: orderby.to_owned(),
+                        direction: direction.to_owned(),
+                        limit,
+                        offset,
+                        fields: Some(vec!["name".to_owned(), "lang".to_owned()]),
+                        ..opts_with(unique, false)
+                    };
+                    let at = format!("{unique} {orderby} {direction} {limit}+{offset}");
+                    let (got, want) = (store.query_keys(&lang_filter("ja"), &opts, 0).expect("pinned"), store.query_keys(&full, &opts, 0).expect("full"));
+                    assert_eq!((got.total, want.total), (total, total), "{at}: every match counted");
+                    assert_eq!(got.keys, want.keys, "{at}");
+                    assert_eq!(got.keys.len(), limit.min(total - offset), "{at}: a whole page");
+                    if offset < 1_000 {
+                        assert!(total > offset + limit + crate::GATHER_PRUNE_CHUNK, "{at}: this page prunes");
+                    }
+                    if unique == "card" && orderby != "cmc" {
+                        let page = store.query_value(&lang_filter("ja"), &opts).expect("page").rows;
+                        for (j, row) in page.iter().enumerate() {
+                            let at_place = if direction == "asc" { offset + j } else { CARDS - 1 - offset - j };
+                            let i = if orderby == "name" { at_place } else { by_rank[at_place] };
+                            assert_eq!((&row["name"], &row["lang"]), (&json!(format!("Card {i:04}")), &json!("ja")), "{at}: row {j}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `!"…"` reads a CANONICAL printing's printed name with no language at all — `!"Rhilex the
     /// Accursed"` is om1/66 (Agent Venom) on api.scryfall.com — while a bare word still does not
     /// (`Rhilex` is 404 there), and the card's own name answers as before.

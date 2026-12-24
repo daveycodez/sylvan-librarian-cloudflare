@@ -4,7 +4,7 @@ use serde_json::Value;
 use super::regex_compat::{
     CompiledRegex, QUERY_REGEX_FLAGS, REGEX_COMPILE_ERR_PREFIX, SELF_REF_SENTINEL, SELF_REF_THIS_PHRASES, SelfRefScope,
 };
-use super::{AOracleCard, APrinting, AStrings, ManaCost, str_at, mana_lane, lane_add, lane_get, lanes_ge, LANES8_HI, mana_pip_counts, mana_cmc, mana_bare_generic, color_list_to_mask, card_type_str_to_bit, trigram_candidates, trigram_min_posting, ARTIST_NONE, NONE_STR, FlavorIndex, NameBigramIndex, NO_TYPE_LINE_INDEX, FaceFlavorNames, PrintedNameIndex, OracleTextIndex, SortedTrigramIndex, TypeLineIndex, flavor_fingerprint, flavor_match_sets};
+use super::{AOracleCard, APrinting, AStrings, ManaCost, str_at, mana_lane, lane_add, lane_get, lanes_ge, LANES8_HI, mana_pip_counts, mana_cmc, mana_bare_generic, color_list_to_mask, card_type_str_to_bit, trigram_candidates, trigram_min_posting, ARTIST_NONE, NONE_STR, FlavorIndex, NameBigramIndex, NO_TYPE_LINE_INDEX, FaceFlavorNames, PrintedNameIndex, LangReach, OracleTextIndex, SortedTrigramIndex, TypeLineIndex, flavor_fingerprint, flavor_match_sets};
 use super::legality::{LEGALITY_LEGAL, LEGALITY_BANNED, LEGALITY_RESTRICTED, format_shift};
 
 /// Compile a query regex for public search.
@@ -2943,7 +2943,7 @@ impl FilterExpr {
         flavor: &rkyv::Archived<FlavorIndex>,
         strings: &AStrings,
     ) {
-        self.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, Some(flavor), strings);
+        self.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, Some(flavor), strings, None);
     }
 
     /// LOCAL PATCH (Cloudflare port): `bind`, with the flavor index OPTIONAL.
@@ -2977,14 +2977,17 @@ impl FilterExpr {
         // `None` leaves every flavor-text predicate unbound — see above.
         flavor: Option<&rkyv::Archived<FlavorIndex>>,
         strings: &AStrings,
+        // What the pinned language's printings carry, when a regex here could exhaust its budget on
+        // the rest — see `LangReach`.
+        reach: Option<&LangReach>,
     ) {
         match self {
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 for c in children {
-                    c.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings);
+                    c.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings, reach);
                 }
             }
-            FilterExpr::Not(inner) => inner.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings),
+            FilterExpr::Not(inner) => inner.bind_with(vocab, sorted_ids, artist_vocab, artist_vocab_collated, artist_entities, mana_vocab, flavor, strings, reach),
             // UNCONDITIONAL, unlike the other bind arms: the weights are read off the CARD's
             // hybrids, not the query's, so `m:{2}` against a twobrid card needs them even though
             // the query carries no hybrid symbol at all. Gating this on `!hybrids.is_empty()` —
@@ -3084,7 +3087,12 @@ impl FilterExpr {
                 *self = FilterExpr::ArtistMatch { ids };
             }
             FilterExpr::TextRegex { field: TextField::ArtistLower, regex } => {
-                let ids = artist_match_ids(artist_vocab, |s| regex.is_match(s));
+                let ids = artist_vocab
+                    .iter()
+                    .enumerate()
+                    .filter(|(vid, s)| reach.is_none_or(|r| r.has_artist(*vid)) && regex.is_match(s.as_str()))
+                    .map(|(vid, _)| vid as u16)
+                    .collect();
                 *self = FilterExpr::ArtistMatch { ids };
             }
             FilterExpr::TextContains { field: TextSearchField::FlavorTextLower, word } if flavor.is_some() => {
@@ -3394,6 +3402,7 @@ impl FilterExpr {
         divergent: &[rkyv::Archived<u32>],
         strings: &AStrings,
         readings: &dyn Fn() -> &'a crate::DivergentReadings,
+        reach: Option<&LangReach>,
     ) {
         if divergent.is_empty() {
             return;
@@ -3405,12 +3414,12 @@ impl FilterExpr {
         let reading = match self {
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 for c in children.iter_mut() {
-                    c.bind_divergent_text(cards, divergent, strings, readings);
+                    c.bind_divergent_text(cards, divergent, strings, readings, reach);
                 }
                 return;
             }
             FilterExpr::Not(inner) => {
-                inner.bind_divergent_text(cards, divergent, strings, readings);
+                inner.bind_divergent_text(cards, divergent, strings, readings, reach);
                 return;
             }
             FilterExpr::TextContains {
@@ -3466,6 +3475,10 @@ impl FilterExpr {
         let mut lose: Vec<(u32, u32)> = Vec::new();
         for i in if all { (0..readings.items.len()).collect::<Vec<_>>() } else { only } {
             let (cid, own) = (u32::from(divergent[i]), &readings.items[i]);
+            // A reading only this card's other languages print decides no row of the pinned one.
+            if reach.is_some_and(|r| !r.has_own_text(cid)) {
+                continue;
+            }
             let card = &cards[cid as usize];
             let card_text = |field| match text_search_field_value(card, None, strings, field) {
                 StrVal::Known(s) => Some(s),
@@ -3520,7 +3533,7 @@ impl FilterExpr {
         *self = if gain.is_empty() { tree } else { FilterExpr::Or(vec![tree, set(&gain)]) };
     }
 
-    pub(crate) fn bind_type_lines(&mut self, idx: &rkyv::Archived<TypeLineIndex>, strings: &AStrings) {
+    pub(crate) fn bind_type_lines(&mut self, idx: &rkyv::Archived<TypeLineIndex>, strings: &AStrings, reach: Option<&LangReach>) {
         // MEASUREMENT ESCAPE HATCH, the same shape as CARD_ENGINE_MAX_NARROW_FRACTION and there
         // for the same reason: the gate's ratios only mean something if the unnarrowed state can
         // be measured too. With this set, `t:` keeps its (correct) substring semantics and falls
@@ -3532,10 +3545,10 @@ impl FilterExpr {
         match self {
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 for c in children.iter_mut() {
-                    c.bind_type_lines(idx, strings);
+                    c.bind_type_lines(idx, strings, reach);
                 }
             }
-            FilterExpr::Not(inner) => inner.bind_type_lines(idx, strings),
+            FilterExpr::Not(inner) => inner.bind_type_lines(idx, strings, reach),
             FilterExpr::TypeLineContains { .. } | FilterExpr::TextRegex { field: TextField::TypeLine, .. } => {
                 // The literal scans the index's lowercased copies with a SIMD `memmem`; a user's
                 // own `t:/…/` runs against the original line, where its pattern's own case
@@ -3573,9 +3586,14 @@ impl FilterExpr {
                             idx.lower.get(d).is_some_and(|l| type_word_match(l.as_bytes(), &finder, needle.len()))
                         })
                     }
-                    FilterExpr::TextRegex { regex, .. } => {
-                        scan(idx, |_, gid| str_at(strings, gid).is_some_and(|s| regex.is_match(s)))
-                    }
+                    FilterExpr::TextRegex { regex, .. } => scan(idx, |d, gid| {
+                        // A line no card of the pinned language prints is not asked — see `LangReach`.
+                        let reached = reach.is_none_or(|r| {
+                            let (lo, hi) = (u32::from(idx.offsets[d]) as usize, u32::from(idx.offsets[d + 1]) as usize);
+                            idx.card_indices[lo..hi].iter().any(|c| r.has_card(u32::from(*c)))
+                        });
+                        reached && str_at(strings, gid).is_some_and(|s| regex.is_match(s))
+                    }),
                     _ => unreachable!("guarded by the match arm above"),
                 };
                 *self = FilterExpr::TypeLineMatch { gids, line_ids };
@@ -3958,6 +3976,17 @@ impl FilterExpr {
             FilterExpr::And(children) => children.iter().find_map(FilterExpr::required_lang),
             leaf @ FilterExpr::LangMatch { any: false, .. } => Some(leaf),
             _ => None,
+        }
+    }
+
+    /// Whether any regex in this tree runs on the backtracking engine, the only one that can be
+    /// refused — what makes a `LangReach` worth building.
+    pub(crate) fn has_backtracking_regex(&self) -> bool {
+        match self {
+            FilterExpr::And(children) | FilterExpr::Or(children) => children.iter().any(FilterExpr::has_backtracking_regex),
+            FilterExpr::Not(inner) => inner.has_backtracking_regex(),
+            FilterExpr::TextRegex { regex, .. } => regex.is_backtracking(),
+            _ => false,
         }
     }
 
