@@ -7,7 +7,7 @@
 #      not fail, it is simply not run. scripts/rust-test-parity.ts lists what those jobs' own
 #      commands select and what the whole workspace holds, and fails on any difference.
 #
-# Not on pull requests: it takes about 20 minutes. One job, because the second step wants the
+# Not on pull requests: it takes about 16 minutes. One job, because the second step wants the
 # binaries the first one built. No cache, which would only push ci.yml's entries out.
 #
 # A red scheduled run mails the workflow's owner, as canary.yml's does.
@@ -15,7 +15,6 @@ name: rust-nightly
 on:
   schedule: [{ cron: "37 8 * * *" }]
   workflow_dispatch:
-  pull_request: # TEMPORARY: proves this workflow on its own PR; removed before merge
 permissions: { contents: read }
 jobs:
   full-suite:
