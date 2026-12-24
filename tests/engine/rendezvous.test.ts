@@ -1304,10 +1304,11 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 	const write = (rowJson: string, baseUrl: string) => wasm.use((g) => g.scryfall_card_from_row(rowJson, baseUrl));
 
 	/** A coordinator `engine-oc-p0` over CSV_TEST_ROWS, dealt round-robin; `loaded` is its own store. */
-	function region({ loaded = true, fail = null as string | null } = {}) {
+	function region({ loaded = true, fail = null as string | null, empty = false } = {}) {
 		const asked: Ask[] = [];
 		const events: string[] = [];
-		const held = (p: number) => CSV_TEST_ROWS.map((row, at) => ({ row, at })).filter(({ at }) => at % N === p);
+		const matched = empty ? [] : CSV_TEST_ROWS;
+		const held = (p: number) => matched.map((row, at) => ({ row, at })).filter(({ at }) => at % N === p);
 		const frame = (p: number, vpid: number, fields: readonly string[], shaping: { shape: string; baseUrl: string }) => {
 			const json = projectRow((held(p)[vpid] as { row: Record<string, unknown> }).row, fields);
 			return new TextEncoder().encode(shaping.shape === "cards" ? write(json, shaping.baseUrl) : json);
@@ -1450,13 +1451,21 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 
 	test("every gathered page names the build it is of when asked, an empty one above all", async () => {
 		// A tag asked in another build's spelling matches nothing: the 404 is the reply that must say so.
-		for (const envelope of [{}, { csv: true }, { pageOffset: 90 }, { csv: true, pageOffset: 90 }]) {
+		for (const [envelope, empty, status] of [
+			[{}, false, 200],
+			[{ csv: true }, false, 200],
+			[{ pageOffset: 90 }, false, 422],
+			[{ csv: true, pageOffset: 90 }, false, 422],
+			[{}, true, 404],
+			[{ csv: true }, true, 404],
+		] as const) {
 			// Only when asked: a router that predates the header would pass it on to the client.
-			expect((await region().page(envelope)).headers.get("x-answered-build")).toBeNull();
-			const res = await region().page(envelope, { nameBuild: true });
-			expect({ envelope, status: res.status, build: res.headers.get("x-answered-build") }).toEqual({
+			expect((await region({ empty }).page(envelope)).headers.get("x-answered-build")).toBeNull();
+			const res = await region({ empty }).page(envelope, { nameBuild: true });
+			expect({ envelope, empty, status: res.status, build: res.headers.get("x-answered-build") }).toEqual({
 				envelope,
-				status: envelope.pageOffset === undefined ? 200 : 422,
+				empty,
+				status,
 				build: "7",
 			});
 		}

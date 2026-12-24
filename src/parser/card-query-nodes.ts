@@ -263,7 +263,7 @@ export function tagAliasProbe(): { tables: TagAliasTables; consulted(): boolean 
  * alias or alias target answers its tag; anything else is the slug as typed, which keeps a plain
  * slug, and a typo, behaving as before.
  *
- * The folded alias index is derived from the alias map on first use, so it ships nothing. Folding
+ * The folded spellings are derived from the alias map on first use, so they ship nothing. Folding
  * every slug would mean shipping every slug (~460KB on every cold isolate's first search), so a slug
  * with no alias and no collision still needs its real spelling: `otag:mana-rock` always works,
  * `otag:manarock` only because Scryfall lists it.
@@ -285,32 +285,49 @@ function foldTag(slug: string): string {
 	return slug.replaceAll("-", "");
 }
 
-/** Folded spelling -> canonical slug, per alias map. */
-const foldedIndexes = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+/** An alias map's spellings with their hyphens removed: every alias, then every target, in entry order. */
+interface FoldedAliases {
+	/** `targets.length` folded aliases, then as many folded targets. */
+	readonly spellings: readonly string[];
+	/** The tag of `spellings[i]` is `targets[i % targets.length]`. */
+	readonly targets: readonly string[];
+}
+
+const foldedAliases = new WeakMap<ReadonlyMap<string, string>, FoldedAliases>();
 
 /**
- * The punctuation-blind alias lookup, for a value that missed the alias map exactly: an index of
- * every alias key AND every alias target, folded. A folded spelling two tags share is a fold group
- * and was answered before this runs; it is left out here rather than guessed at.
+ * Folded as ONE string and searched in place. An isolate does this for its first tag search and again
+ * for the build a publish brings, inside a request that has 10ms of CPU: a Map filled entry by entry
+ * took ~1.1ms of it, this ~0.2ms, and a lookup costs ~1.5us (Node, local, 2026-12-24).
+ */
+function foldAliases(aliases: ReadonlyMap<string, string>): FoldedAliases {
+	const targets = [...aliases.values()];
+	const raw = [...aliases.keys(), ...targets];
+	const folded = raw.join("\n").replace(/-/g, "").split("\n");
+	// A spelling with a line break in it would shift every one after it.
+	return { spellings: folded.length === raw.length ? folded : raw.map(foldTag), targets };
+}
+
+/**
+ * The punctuation-blind alias lookup, for a value that missed the alias map exactly: over every alias
+ * key AND every alias target, folded. A folded spelling two tags share is a fold group and was
+ * answered before this runs; it is left out here rather than guessed at.
  */
 function foldTagAlias(slug: string, aliases: ReadonlyMap<string, string>): string | undefined {
-	let index = foldedIndexes.get(aliases);
-	if (index === undefined) {
-		const built = new Map<string, string | null>();
-		const add = (key: string, target: string) => {
-			const prior = built.get(key);
-			built.set(key, prior === undefined || prior === target ? target : null);
-		};
-		for (const [alias, target] of aliases) {
-			add(foldTag(alias), target);
-			add(foldTag(target), target);
-		}
-		const targets = new Map<string, string>();
-		for (const [k, v] of built) if (v !== null) targets.set(k, v);
-		index = targets;
-		foldedIndexes.set(aliases, index);
+	let folded = foldedAliases.get(aliases);
+	if (folded === undefined) {
+		folded = foldAliases(aliases);
+		foldedAliases.set(aliases, folded);
 	}
-	return index.get(foldTag(slug));
+	const { spellings, targets } = folded;
+	const wanted = foldTag(slug);
+	let found: string | undefined;
+	for (let i = spellings.indexOf(wanted); i !== -1; i = spellings.indexOf(wanted, i + 1)) {
+		const target = targets[i % targets.length];
+		if (found !== undefined && found !== target) return undefined;
+		found = target;
+	}
+	return found;
 }
 
 /** get_oracle_tags_comparison_object(...).keys() — several slugs mean ANY of them (see toJson). */

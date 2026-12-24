@@ -1033,8 +1033,10 @@ The complete list of intentional differences:
   objects are on different builds for a few minutes, in either order, so a reply
   names the build that answered; when that is not the build the aliases came
   from *and* its map spells the query differently, the search is asked once more
-  (`src/routes/tag-trees.ts`), and answers 503 rather than a wrong page if the
-  builds move again under it. Upstream keeps its design — 10MB of JSONB does
+  (`src/routes/tag-trees.ts`), and answers 503 if that second answer cannot be
+  shown to be in its own build's spelling. A first answer from a build whose map
+  cannot be read, or from an object that names no build, is served as it came,
+  so a renamed tag can still match nothing then. Upstream keeps its design — 10MB of JSONB does
   not bite on Postgres, and its parser has no seam to resolve through; the
   corrected cost is recorded in that PR.
 - HTML minification is off (upstream's own default).

@@ -4,11 +4,11 @@ import type { NameHint } from "./routing-filter";
 // Routes depend only on this interface; tests may inject a fake.
 
 /**
- * The filter tree a tag search would have been sent to build `builtAt` with, as canonical JSON, or
- * null when it is the tree already sent (or that build's alias map cannot be read). See
- * EngineSearchOptions.treeForBuild.
+ * The filter tree a tag search has on build `builtAt`, as canonical JSON: `sent`, the tree it was
+ * asked with, when that is already the right one. NULL when it cannot be told, because that build's
+ * alias map cannot be read. See EngineSearchOptions.treeForBuild.
  */
-export type TreeForBuild = (builtAt: string) => Promise<string | null>;
+export type TreeForBuild = (builtAt: string, sent: string) => Promise<string | null>;
 
 /** Options accepted by the engine search, mirroring upstream's pyo3 query() surface. */
 export interface EngineSearchOptions {

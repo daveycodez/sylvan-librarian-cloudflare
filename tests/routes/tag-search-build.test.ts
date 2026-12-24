@@ -65,6 +65,8 @@ const manifestOf = (builtAt: string) =>
  * repeating); null is an object of a deploy that does not name its build. */
 function region(router: string, ...objects: (string | null)[]) {
 	const calls: { call: string; tree: string; opts: Record<string, unknown> }[] = [];
+	/** The builds whose map was asked for, undefined being the router's own. */
+	const mapsAsked: (string | undefined)[] = [];
 	let cancelled = 0;
 	let sparse = false;
 	const answer = (call: string, opts: Record<string, unknown>) => {
@@ -125,11 +127,13 @@ function region(router: string, ...objects: (string | null)[]) {
 	const env = { STORE_KV: kv } as unknown as Env;
 	const ctx: RouteContext = {
 		...makeCtx({ engine: engine as never }),
-		tagAliases: (builtAt) =>
-			tagAliasesOf(env, builtAt === undefined ? manifest : { format_version: 5, built_at: builtAt }),
+		tagAliases: (builtAt) => {
+			mapsAsked.push(builtAt);
+			return tagAliasesOf(env, builtAt === undefined ? manifest : { format_version: 5, built_at: builtAt });
+		},
 	};
 	const get = (url: string) => testDispatch(ctx, url);
-	return { get, calls, engine, cancelled: () => cancelled, drawsNothing: () => (sparse = true) };
+	return { get, calls, engine, mapsAsked, cancelled: () => cancelled, drawsNothing: () => (sparse = true) };
 }
 
 /** How many cards a surface's reply shows, from its own body. */
@@ -196,7 +200,7 @@ for (const [name, url] of SURFACES) {
 			expect(calls.length).toBe(1);
 		});
 
-		test("the builds move again under the second ask: a 503 nothing caches, never the empty page", async () => {
+		test("the builds move again under the second ask: a 503 no cache reuses, never the empty page", async () => {
 			for (const [router, first] of [
 				[OLD, NEW],
 				[NEW, OLD],
@@ -204,8 +208,22 @@ for (const [name, url] of SURFACES) {
 				const { get, calls } = region(router, first, router);
 				const res = await get(url("otag:reanimate-copy"));
 				expect(calls.length).toBe(2);
-				expect(res.headers.get("cache-control") ?? "").not.toMatch(/max-age=[1-9]/);
 				expect(res.status).toBe(503);
+				expect(res.headers.get("cache-control")).toBe("no-cache");
+			}
+		});
+
+		test("a second answer that cannot be checked is refused too: the tag is known to be spelled two ways", async () => {
+			// An object of the deploy before, which names no build; and a third build whose map does not read.
+			kv.failOn.add(tagAliasesKey(5, "3000"));
+			SLUG["3000"] = SLUG[OLD] as string;
+			for (const second of [null, "3000"]) {
+				const { get, calls, cancelled } = region(OLD, NEW, second);
+				const res = await get(url("otag:reanimate-copy"));
+				expect({ second, status: res.status, calls: calls.length }).toEqual({ second, status: 503, calls: 2 });
+				expect(res.headers.get("cache-control")).toBe("no-cache");
+				// Both streamed pages are let go of, not only the first.
+				if (name.startsWith("/cards/search")) expect(cancelled()).toBe(2);
 			}
 		});
 
@@ -228,6 +246,27 @@ for (const [name, url] of SURFACES) {
 	});
 }
 
+test("the answering build's unreadable map is read once a request, however many searches that makes", async () => {
+	kv.failOn.add(tagAliasesKey(5, NEW));
+	const { get, calls, drawsNothing } = region(OLD, NEW);
+	drawsNothing();
+	const url = "/cards/random?q=art%3Aflames";
+	expect((await get(url)).status).toBe(200);
+	expect(calls.map((c) => c.call)).toEqual(["random", "gather", "gather"]);
+	expect(kv.reads).toEqual([tagAliasesKey(5, OLD), tagAliasesKey(5, NEW)]);
+	// The next request asks again: a fault is not remembered past the one that met it.
+	await get(url);
+	expect(kv.reads.slice(2)).toEqual([tagAliasesKey(5, NEW)]);
+});
+
+test("a rare random draw whose every step meets another build is each asked twice, and no more", async () => {
+	const { get, calls, drawsNothing } = region(OLD, NEW, NEW, OLD, OLD, NEW, NEW);
+	drawsNothing();
+	expect((await get("/cards/random?q=otag%3Areanimate-copy")).status).toBe(200);
+	expect(calls.map((c) => c.call)).toEqual(["random", "random", "gather", "gather", "gather", "gather"]);
+	expect(kv.reads.toSorted()).toEqual([tagAliasesKey(5, OLD), tagAliasesKey(5, NEW)]);
+});
+
 test("a search pinned to one partition is asked again of that partition, not gathered", async () => {
 	const { get, calls, engine } = region(OLD, NEW);
 	const res = await get(`/cards/search?q=${encodeURIComponent(`oracleid:${ORACLE_ID} otag:reanimate-copy`)}`);
@@ -235,6 +274,14 @@ test("a search pinned to one partition is asked again of that partition, not gat
 	expect(calls.map((c) => c.call)).toEqual(["pinned", "pinned"]);
 	expect(engine.pinnedAnswer).toBe(true);
 	expect(engine.partitionCalls).toBe(2);
+});
+
+test("an answer from the build the query was spelled for is not spelled again to find that out", async () => {
+	for (const [, url] of SURFACES) {
+		const { get, mapsAsked } = region(NEW, NEW);
+		await get(url("otag:reanimate-copy"));
+		expect(mapsAsked).toEqual([undefined]);
+	}
 });
 
 test("the page that is not used is cancelled, and the log names both builds", async () => {

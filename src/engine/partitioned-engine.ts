@@ -1018,12 +1018,13 @@ export class PartitionedEngine implements Engine {
 	/**
 	 * Ask with `sent`, and hold the answer to the build it came from: when that build's aliases write
 	 * ANOTHER tree, ask once more with that one. It costs one more search, for a tag whose spelling
-	 * moved in a publish the router and the objects have not both heard of. An answer whose build is
-	 * not named, or whose map cannot be read, stands as it came.
+	 * moved in a publish the router and the objects have not both heard of. A first answer whose build
+	 * is not named, or whose map cannot be read, stands as it came: nothing says it is wrong.
 	 *
-	 * The second answer is held to the same rule, because the objects may change builds between the
-	 * two asks. If it fails, the answer is known to be wrong, and an empty page would be cached for
-	 * hours: a 503 is not, and the caller's next try is likely to find the publish settled.
+	 * The second answer must be SHOWN right, because by then the tag is known to be spelled two ways
+	 * and the objects may change builds between the two asks. Another build's spelling, an object that
+	 * names no build and an unreadable map all end in a 503: an empty page would be cached for hours,
+	 * and the caller's next try is likely to find the publish settled.
 	 */
 	private async askInItsSpelling<T extends object>(
 		treeForBuild: TreeForBuild,
@@ -1034,15 +1035,17 @@ export class PartitionedEngine implements Engine {
 		for (let retried = false; ; retried = true) {
 			const answer = await ask(tree);
 			const build = answeredBuildOf(answer);
-			const theirs = build === null ? null : await treeForBuild(build);
-			if (theirs === null || theirs === tree) return answer;
+			const theirs = build === null ? null : await treeForBuild(build, tree);
+			if (theirs === tree || (theirs === null && !retried)) return answer;
 			// The page that is not used: its stream would otherwise hold the object's pipe open.
 			if (answer instanceof Response) answer.body?.cancel().catch(() => {});
 			console.warn(
-				`tag search answered from build ${build}, whose aliases differ from the ones it was asked with ` +
-					`(router on ${this.storeBuild}); ${retried ? "giving up after two builds" : "asking once more"}`,
+				`tag search answered from build ${build ?? "(not named)"}, whose aliases ` +
+					`${theirs === null ? "cannot be read" : "differ from the ones it was asked with"} ` +
+					`(router on ${this.storeBuild}); ${retried ? "giving up after two asks" : "asking once more"}`,
 			);
-			if (retried) throw new EngineUnavailableError("The card store is being refreshed, please try again.");
+			if (retried || theirs === null)
+				throw new EngineUnavailableError("The card store is being refreshed, please try again.");
 			tree = theirs;
 		}
 	}

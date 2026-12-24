@@ -30,8 +30,16 @@ export async function resolveTags(
 ): Promise<ResolvedTags> {
 	/** The build the query is spelled for now; null when it has no tag term. */
 	let spelledFor: string | null = null;
+	/** The builds whose map this request could not read: a search in several steps meets one repeatedly,
+	 * and asks for its map once. The next request tries again. */
+	const unreadable = new Set<string>();
+	const aliasesOf = async (build?: string) => {
+		const { builtAt, tables } = await ctx.tagAliases(build);
+		if (tables === EMPTY_TAG_ALIASES) unreadable.add(builtAt);
+		return { builtAt, tables };
+	};
 	const tree = await parsed.resolveTree(async () => {
-		const { builtAt, tables } = await ctx.tagAliases();
+		const { builtAt, tables } = await aliasesOf();
 		spelledFor = builtAt;
 		return tables;
 	});
@@ -41,10 +49,10 @@ export async function resolveTags(
 			spelledFor === null
 				? {}
 				: {
-						treeForBuild: async (builtAt) => {
-							// By build, before any read: tables that could not be read are not asked for twice.
-							if (builtAt === spelledFor) return null;
-							const { tables } = await ctx.tagAliases(builtAt);
+						treeForBuild: async (builtAt, sent) => {
+							if (builtAt === spelledFor) return sent;
+							if (unreadable.has(builtAt)) return null;
+							const { tables } = await aliasesOf(builtAt);
 							if (tables === EMPTY_TAG_ALIASES) return null;
 							const theirs = await write(await parsed.resolveTree(async () => tables));
 							spelledFor = builtAt;

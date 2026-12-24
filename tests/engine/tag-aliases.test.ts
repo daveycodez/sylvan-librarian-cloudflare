@@ -269,6 +269,20 @@ describe("the isolate loader", () => {
 		void second;
 	});
 
+	test("a read given up on that finds no map late does not take away the one its successor found", async () => {
+		setAliasJoinForTests(20);
+		const { env, reads, release } = plannedKv(["late", "ok"]);
+		const first = liveTagAliases(env, manifestOf("1000"));
+		const second = await liveTagAliases(env, manifestOf("1000"));
+		expect(second.oracle.get("reanimate-copy")).toBe("copy-from-graveyard");
+		// The first read's answer is from before the map was published.
+		(env.STORE_KV as unknown as FakeKV).values.clear();
+		release();
+		expect(await first).toBe(second);
+		expect(await liveTagAliases(env, manifestOf("1000"))).toBe(second);
+		expect(reads()).toBe(2);
+	});
+
 	test("a manifest without a built_at gets the empty tables without touching KV", async () => {
 		const kv = new FakeKV();
 		kv.failOn.add("anything");

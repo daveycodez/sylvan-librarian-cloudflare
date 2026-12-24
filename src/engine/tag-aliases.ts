@@ -80,12 +80,12 @@ export function parseTagAliasTables(json: string): TagAliasTables {
 		const map = (parsed as Record<string, unknown>)[name];
 		if (!map || typeof map !== "object" || Array.isArray(map))
 			throw new Error(`tag aliases: "${name}" is not an object`);
-		const out = new Map<string, string>();
-		for (const [alias, slug] of Object.entries(map as Record<string, unknown>)) {
-			if (typeof slug !== "string") throw new Error(`tag aliases: ${name}.${alias} is not a string`);
-			out.set(alias, slug);
-		}
-		return out;
+		// The Map is built from the entries whole: filled one by one, two maps took twice the CPU of a
+		// request that has 10ms of it.
+		const entries = Object.entries(map as Record<string, unknown>);
+		const bad = entries.find((entry) => typeof entry[1] !== "string");
+		if (bad !== undefined) throw new Error(`tag aliases: ${name}.${bad[0]} is not a string`);
+		return new Map(entries as [string, string][]);
 	};
 	// The fold groups (TagData::oracle_fold_groups) arrived after the maps did, so a map published
 	// before them parses with NONE, which keeps the punctuation-blind fallback off for that build
@@ -251,6 +251,9 @@ export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 		try {
 			const tables = await readTagAliases(env, manifest);
 			if (tables === null) {
+				// A read given up on may settle after its successor found the map: a published map stays.
+				const published = aliasCache.get(builtAt);
+				if (published?.missAt === null) return published.tables;
 				console.warn(
 					`tag aliases for build ${builtAt} are not published (${tagAliasesKeyFor(manifest)}); ` +
 						"alias spellings (otag:reanimate-copy for copy-from-graveyard) match nothing until a publisher writes them",
