@@ -745,6 +745,11 @@ export interface GatherShaping extends RowShaping {
 	/** Set on a gather that asks its siblings for LZ4 replies, and what undoes one (reply-lz4.ts). It
 	 * never leaves this object: runTwoPhase asks with `accept`. */
 	decodeLz4?: (frame: Uint8Array) => Uint8Array;
+	/** The one build the caller can use a page from: a gather over partitions chosen by that build's
+	 * index. Phase 1 answered from any other comes back as an empty page naming that build
+	 * (`GatheredPage.builtAt`), with no reply decoded and no phase 2, for the caller to throw away.
+	 * Read here, never sent. */
+	onlyBuild?: string;
 }
 
 /** Row JSON in, row JSON out: the shaping /search's row and columnar transports run in. */
@@ -795,7 +800,8 @@ export function tolerateUnknownShape(client: PartitionClient, shape: RowShape): 
 			}
 			const reply = await client.searchKeys(opts, inlineRows, ROWS_SHAPING);
 			return {
-				packed: reply.packed,
+				// Asked for plain bytes: a reply that names an encoding is refused, not passed on unnamed.
+				packed: decodeReply(reply, undefined, undefined),
 				storeKey: reply.storeKey,
 				sortKeyVersion: reply.sortKeyVersion,
 				...(reply.acquireMs === undefined ? {} : { acquireMs: reply.acquireMs }),
@@ -926,7 +932,7 @@ export async function runTwoPhase(
 	gatherShaping: GatherShaping,
 	sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<GatheredPage> {
-	const { decodeLz4, ...shaping } = gatherShaping;
+	const { decodeLz4, onlyBuild, ...shaping } = gatherShaping;
 	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
 	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
 	const clients = partitionClients.map((c) => tolerateUnknownShape(c, shaping.shape));
@@ -955,7 +961,7 @@ export async function runTwoPhase(
 	if (opts.offset >= DEEP_OFFSET_PROBE) {
 		const probe = await askKeys(clients, { ...opts, offset: 0, limit: 1 }, 0, shaping, sleep);
 		acquireMs = probe.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), 0);
-		const probed = probe.map((r) => decodeKeyPacket(r.packed));
+		const probed = probe.map((r) => decodeKeyPacket(decodeReply(r, undefined, undefined)));
 		// The art-less group's row is in no partition's total, and neither is the row of an
 		// artwork two cards share — see ArtlessCandidate and SharedCandidate.
 		const total =
@@ -984,6 +990,11 @@ export async function runTwoPhase(
 	const replies = await askKeys(clients, phase1, budget, asked, sleep);
 
 	acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), acquireMs);
+
+	const builtAt = pinnedBuild(replies);
+	if (onlyBuild !== undefined && builtAt !== onlyBuild) {
+		return { total: 0, slots: [], acquireMs, widened: false, builtAt };
+	}
 
 	// Version gate BEFORE any merge: memcmp across key encodings is meaningless.
 	const version = (replies[0] as SearchKeysReply).sortKeyVersion;
@@ -1034,7 +1045,6 @@ export async function runTwoPhase(
 	const total = packets.reduce((s, p) => s + p.total, 0) + apart;
 	const carried = packets.map((p) => p.inlineRows.length);
 	const { page, byPartition } = selectPage(merged, opts.offset, opts.limit, carried);
-	const builtAt = pinnedBuild(replies);
 	if (page.length === 0) return { total, slots: [], acquireMs, widened, builtAt };
 
 	// The previous build's rows, reshaped: parse, rebuild, encode. Only ever runs

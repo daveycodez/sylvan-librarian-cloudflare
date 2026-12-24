@@ -16,10 +16,12 @@
  * relay as it was sent.
  *
  * WHAT STAYS RAW: this object's own partition, every page but the first, row and column shapes, the
- * deep-page probe, phase 2, a packet outside the bounds, and one a frame would not shrink.
+ * deep-page probe, phase 2, a packet with no rows in it or outside the bounds, and one a frame would
+ * not shrink.
  *
- * WHERE IT IS UNDONE. Once per accepted reply, in runTwoPhase, after the replies agree on a build, a
- * sort-key version and a shape. `reply.packed` keeps the bytes that crossed the wire.
+ * WHERE IT IS UNDONE. Once per accepted reply, in runTwoPhase, after the replies agree on a build (the
+ * caller's, where it can use only one), a sort-key version and a shape. `reply.packed` keeps the
+ * bytes that crossed the wire.
  */
 
 import type { RowShaping, SearchKeysReply } from "./gather";
@@ -34,6 +36,8 @@ export type ReplyEncoding = typeof REPLY_LZ4;
 export const REPLY_LZ4_MIN_RAW = 32 * 1024;
 export const REPLY_LZ4_MAX_RAW = 256 * 1024;
 
+/** Where a key packet counts its inline rows (gather.ts decodeKeyPacket). */
+const KEY_PACKET_INLINE_AT = 12;
 const FRAME_HEADER = 12;
 /** The header bit that says the checksum is xxh3, which every reply's is. */
 const FRAME_XXH3 = 0x8000_0000;
@@ -57,6 +61,8 @@ export function encodeReply(
 ): Pick<SearchKeysReply, "packed" | "encoding"> {
 	if (shaping.accept !== REPLY_LZ4 || shaping.shape !== "cards" || inlineRows <= 0) return { packed };
 	if (packed.byteLength < REPLY_LZ4_MIN_RAW || packed.byteLength > REPLY_LZ4_MAX_RAW) return { packed };
+	// The rows it CARRIES, not the rows asked for: a `unique=art` packet can be all candidates.
+	if (new DataView(packed.buffer, packed.byteOffset).getUint32(KEY_PACKET_INLINE_AT, true) === 0) return { packed };
 	const frame = encode(packed);
 	return frame.byteLength > 0 && frame.byteLength < packed.byteLength
 		? { packed: frame, encoding: REPLY_LZ4 }

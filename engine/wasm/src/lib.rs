@@ -642,9 +642,10 @@ fn lz4_frame_of(bytes: &[u8], index: usize) -> Vec<u8> {
 // One key packet as ONE frame of the cache codec above — same header, same xxh3 bit, same block
 // encoder. What the frame is a frame OF, and whether bytes are a frame at all, is never read from
 // the bytes: the RPC reply names its encoding (`SearchKeysReply.encoding`) and the asker named it
-// first. Both exports are pure (no store) and keep nothing: one packet and one frame are resident
-// per call, about 512KB at the bounds, and freed before the next, so that is the most either can add
-// to an instance's high-water mark however many replies pass through it.
+// first. Both exports are pure (no store) and keep nothing: a packet and a frame are resident per call
+// and freed before the next, so linear memory grows by the largest reply and not by how many there
+// were. Measured on a fresh instance (which holds no freed space to reuse): 640KB at the upper bound,
+// 384KB at 170KB, the largest packet in the 2026-12-23 lab, the same after one call or two hundred.
 
 /// The key packets worth compressing, raw bytes, inclusive. Below, the saving is a few KB; above,
 /// one reply would cost a wasm instance (whose memory never shrinks) more than it is given here.

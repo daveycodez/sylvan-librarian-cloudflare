@@ -1536,7 +1536,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const page = await runTwoPhase(
 			partitions.map((p) => clients[p] as PartitionClient),
 			rest,
-			shaping,
+			{ ...shaping, onlyBuild: list.build },
 		);
 		if (page.builtAt !== list.build) {
 			console.warn(
@@ -1600,7 +1600,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const page = await runTwoPhase(
 			partitions.map((p) => clients[p] as PartitionClient),
 			opts,
-			shaping,
+			{ ...shaping, onlyBuild: builtAt },
 		);
 		if (page.builtAt !== builtAt) {
 			console.warn(

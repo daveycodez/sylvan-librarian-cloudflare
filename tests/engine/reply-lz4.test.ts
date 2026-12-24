@@ -37,6 +37,7 @@ const encode = (packet: Uint8Array) => engine.use((g) => (g as unknown as Lz4Glu
 const decode = (frame: Uint8Array) => engine.use((g) => (g as unknown as Lz4Glue).reply_lz4_decode(frame));
 
 const ASK: RowShaping = { shape: "cards", baseUrl: "https://x", accept: REPLY_LZ4 };
+/** Repetitive bytes whose key-packet header counts inline rows, as a card reply's does. */
 const text = (len: number) => Uint8Array.from({ length: len }, (_, i) => i % 251);
 const noise = (len: number) => {
 	let state = 0x9e3779b9;
@@ -100,6 +101,22 @@ describe("what a partition sends", () => {
 			expect(sent).toEqual({ packed });
 			expect(sent.packed).toBe(packed);
 		}
+	});
+
+	test("the packet itself when it carries no row, however many were asked for", () => {
+		// `unique=art`: every match an artwork two cards share, so all candidates and no entries.
+		const packed = encodeKeyPacket({
+			total: 0,
+			entries: [],
+			shared: Array.from({ length: 600 }, (_, i) => ({
+				art: new Uint8Array(16).fill(i),
+				rank: new Uint8Array(20),
+				key: new Uint8Array(20),
+				vpid: i,
+			})),
+		});
+		expect(packed.byteLength).toBeGreaterThan(REPLY_LZ4_MIN_RAW);
+		expect(encodeReply(packed, 30, ASK, encode)).toEqual({ packed });
 	});
 
 	test("the packet itself when a frame would be no smaller", () => {
@@ -413,6 +430,40 @@ describe("replies are checked before any of them is decoded", () => {
 			expect(got.message).toMatch(message);
 			expect(got.decoded).toEqual([]);
 		}
+	});
+
+	test("the one build the caller can use: any other is reported, with nothing decoded or fetched", async () => {
+		const { clients, asks, rowAsks } = fleet([{}, {}, {}]);
+		const { decoded, shaping } = lz4();
+		const other = await runTwoPhase(clients, OPTS, { ...shaping, onlyBuild: "99" }, noWait);
+		expect(other).toMatchObject({ total: 0, slots: [], builtAt: "100" });
+		expect(decoded).toEqual([]);
+		expect(rowAsks).toEqual([]);
+		for (const a of asks) expect(a.shaping).toEqual(ASK);
+		expect(await pageOf(clients, { ...shaping, onlyBuild: "100" })).toEqual(await pageOf(clients, RAW));
+	});
+
+	test("an encoded reply to an ask that wanted plain bytes: the deep probe, and the rows asked of an older build", async () => {
+		const label = (client: PartitionClient): PartitionClient => ({
+			...client,
+			searchKeys: async (...args) => ({ ...(await client.searchKeys(...args)), encoding: "unknown-v2" as never }),
+		});
+		const probed = fleet([{}]).clients.map(label);
+		await expect(runTwoPhase(probed, { ...OPTS, offset: 20_000 }, lz4().shaping, noWait)).rejects.toThrow(
+			/encoded as unknown-v2, which was not asked for/,
+		);
+		const [plain] = fleet([{}]).clients as [PartitionClient];
+		const labelled = label(plain);
+		const refuses: PartitionClient = {
+			...labelled,
+			searchKeys: async (opts, inline, shaping) => {
+				if (shaping.shape !== "rows") throw new Error(`unknown row shape "${shaping.shape}": expected "rows"`);
+				return labelled.searchKeys(opts, inline, shaping);
+			},
+		};
+		await expect(runTwoPhase([refuses], OPTS, { ...RAW, shape: "columns" }, noWait)).rejects.toThrow(
+			/encoded as unknown-v2, which was not asked for/,
+		);
 	});
 
 	test("a peer that encodes unasked fails the page rather than being read", async () => {

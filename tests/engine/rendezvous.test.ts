@@ -2320,6 +2320,30 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 		expect(off.groups).toEqual([{ shape: "cards", baseUrl: "https://x" }]);
 	});
 
+	test("a list or names gather answered from another build decodes nothing of it, then asks every partition", async () => {
+		namesIndexAnswer = [1, 2];
+		try {
+			const name = JSON.stringify({
+				node_type: "CardBinaryOperatorNode",
+				kwargs: { op: ":", lhs: { node_type: "CardAttributeNode", kwargs: { attribute_name: "card_name" } } },
+			});
+			for (const [cold, chosen] of [
+				// Cold: an object already holding another build than the list's does not try the list.
+				[true, { gatherPartitions: { build: "8", partitions: [1, 2] } }],
+				[false, { filterTreeJson: name, namesBuild: "8" }],
+			] as const) {
+				Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
+				resetSiblingMemoryForTests();
+				const { asks, page } = twelve("on", { cold });
+				expect(await page({ ...OPTS, ...chosen })).toEqual(WHOLE);
+				expect(asks).toHaveLength(2 + WIDTH - 1);
+				expect(lz4Runs).toEqual({ encoded: 2 + WIDTH - 1, decoded: WIDTH - 1 });
+			}
+		} finally {
+			namesIndexAnswer = null;
+		}
+	});
+
 	test("a late sibling's hedge and the neighbour's copy are offered it too, and one answer is decoded", async () => {
 		restoreHedge();
 		restoreHedge = setSiblingHedgeForTests({
