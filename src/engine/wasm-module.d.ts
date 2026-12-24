@@ -51,6 +51,7 @@ declare module "sylvan-engine-wasm" {
 		fuzzy_candidates(name: string, setCode: string, floor: number, k: number): Uint8Array;
 		scryfall_search(filterTreeJson: string, optsJson: string, baseUrl: string): Uint8Array;
 		query_widens(filterTreeJson: string, optsJson: string): boolean;
+		scryfall_card_from_row(rowJson: string, baseUrl: string): string;
 		catalog(): string;
 		random_search(n: number, seed: bigint, filterTreeJson: string, fieldsJson: string): string;
 		/** random_search's draw as a row packet in `shape` ("rows" | "columns"), JavaScript-spelled. */
@@ -277,7 +278,8 @@ declare module "sylvan-engine-wasm" {
 	export function query_widens(filterTreeJson: string, optsJson: string): boolean;
 	/**
 	 * One engine row as a Scryfall card object. Pure — needs no loaded store, which is what lets
-	 * tests/routes/card-object-parity.test.ts diff it against toScryfallCard. Not a request path.
+	 * tests/routes/card-object-parity.test.ts diff it against toScryfallCard. On the request path for
+	 * a gathered CSV page alone (csv-page.ts).
 	 */
 	export function scryfall_card_from_row(rowJson: string, baseUrl: string): string;
 	/** {"card_types": {...}, "card_keywords": {...}} JSON. */
