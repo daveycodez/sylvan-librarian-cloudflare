@@ -86,6 +86,56 @@ describe("include_extras survives the wasm boundary", () => {
 		}
 	});
 
+	test("a name search names the partitions holding its words, from format 2 and format 3", () => {
+		const records = [
+			"0\t1f0\tlightningbolt\tLightning Bolt\t\t\t",
+			"1\t180\tboltbend\tBolt Bend\t\t\t",
+			"2\t1f0\ttitanothrex\tTitanoth Rex\t\t\tgodzillaprimevalchampion:3f",
+		];
+		const v2 = encodeCardNames([new TextEncoder().encode(records.map((r) => `${r}\n`).join(""))]);
+		const word = (value: string) => ({
+			node_type: "CardBinaryOperatorNode",
+			kwargs: {
+				op: ":",
+				lhs: { node_type: "CardAttributeNode", kwargs: { attribute_name: "card_name", original_attribute: "name" } },
+				rhs: { node_type: "CollatedNameValueNode", kwargs: { value } },
+			},
+		});
+		const notExtra = {
+			node_type: "NotNode",
+			kwargs: {
+				operand: {
+					node_type: "CardBinaryOperatorNode",
+					kwargs: {
+						op: ":",
+						lhs: {
+							node_type: "CardAttributeNode",
+							kwargs: { attribute_name: "card_is_tags", original_attribute: "is" },
+						},
+						rhs: ["extra"],
+					},
+				},
+			},
+		};
+		for (const raw of [v2, cardNamesV3(v2, namesCodec())]) {
+			const engine = newEngine();
+			engine.use((g) => g.load_names(gzipSync(raw)));
+			const partitions = (words: string[], extras = false) => {
+				const operands = [...words.map(word), ...(extras ? [] : [notExtra])];
+				const tree = JSON.stringify({ node_type: "AndNode", kwargs: { operands } });
+				return JSON.parse(engine.use((g) => g.names_search_partitions(tree, false))).partitions;
+			};
+			expect(partitions(["bolt"])).toEqual([0]);
+			expect(partitions(["bolt"], true)).toEqual([0, 1]);
+			expect(partitions(["lightning", "bolt"])).toEqual([0]);
+			expect(partitions(["lightning", "rex"])).toEqual([]);
+			expect(partitions(["godzilla"])).toEqual([2]);
+			expect(partitions(["primeval", "rex"])).toEqual([2]);
+			expect(partitions(["t"])).toEqual([0, 2]);
+			expect(partitions(["counterspell"])).toEqual([]);
+		}
+	});
+
 	// The class of failure, not only this instance of it: a regenerated export whose glue was not
 	// regenerated with it. Every export's declared arity is the number of arguments the glue's call to
 	// it passes, so a signature that grew (or shrank) without its glue is a red test the same day.

@@ -46,6 +46,8 @@ use std::io::Read;
 use card_engine::{
     BEST_ART_SERIES, BEST_NO_CONTAINMENT, FuzzyProbe, KEY_SERVED, KEY_SERVED_OUTSIDE_CONTAINMENT, NameQuery, NameRecordView, NamesProbe,
 };
+use memchr::memmem::Finder;
+use sylvan_names_blob::PartitionRun;
 pub use sylvan_names_blob::{NAMES_BLOB_HEADER, NAMES_BLOB_HEADER_V2, NAMES_BLOB_HEADER_V3, NameList};
 
 /// Inflate a gzip blob (as KV and the object's cache hold it) and parse it, whatever its format.
@@ -220,19 +222,58 @@ pub fn search_partitions(
     let bit = query.class_bit(multilingual);
     Some(query.scan(|q| {
         let mut found: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
-        for e in names.entries() {
-            if found.contains(&e.partition) {
-                continue;
-            }
+        let matches = |i: usize| {
+            let e = &names.entries()[i];
             let flavor = if e.flavor_len == 0 { Vec::new() } else { names.flavor_of(e) };
             let view =
                 NameRecordView { collated: names.at_collated(e.collated), lower: names.at_derived(e.lower), classes: e.classes, flavor: &flavor };
-            if q.card_matches(&view, bit) {
-                found.insert(e.partition);
+            q.card_matches(&view, bit)
+        };
+        // The searcher of a word every match must hold, built once for every run. A single letter
+        // is in most names, so stepping through them is cheaper than searching for the next one.
+        let word = q.required_word().filter(|word| word.len() > 1).map(|word| Finder::new(word.as_bytes()));
+        for run in names.runs() {
+            if found.contains(&run.partition) {
+                continue;
+            }
+            let answers = match &word {
+                Some(word) => names_holding(names, run, word).any(matches) || flavor_keys_holding(names, run, word).any(matches),
+                None => run.entries.clone().any(matches),
+            };
+            if answers {
+                found.insert(run.partition);
             }
         }
         found.into_iter().collect()
     }))
+}
+
+/// The records of a run whose COLLATED NAME holds the word, in order, each once — found by
+/// searching the run's stretch of the joined haystack, as `autocomplete` does, rather than name by
+/// name. A collated word is alphanumerics and the names are joined by `\n`, so a hit lies inside
+/// one name.
+fn names_holding<'a>(names: &'a NameList, run: &'a PartitionRun, word: &'a Finder<'a>) -> impl Iterator<Item = usize> + 'a {
+    let end = names.collated_starts().get(run.entries.end).map_or(names.collated().len(), |&s| s as usize);
+    let haystack = &names.collated().as_bytes()[..end];
+    let starts = &names.collated_starts()[..run.entries.end];
+    let mut from = run.entries.start;
+    std::iter::from_fn(move || {
+        let resume = *starts.get(from)? as usize;
+        let at = resume + word.find(&haystack[resume..])?;
+        let i = from + starts[from..].partition_point(|&s| s as usize <= at) - 1;
+        from = i + 1;
+        Some(i)
+    })
+}
+
+/// The records of a run one of whose FLAVOR KEYS holds the word: the other string a bare name word
+/// reads (`Godzilla` is Titanoth Rex). Few records carry one (476 of the 2026-09-24 corpus's 38,761).
+fn flavor_keys_holding<'a>(names: &'a NameList, run: &'a PartitionRun, word: &'a Finder<'a>) -> impl Iterator<Item = usize> + 'a {
+    run.flavored.iter().map(|&i| i as usize).filter(move |&i| {
+        let e = &names.entries()[i];
+        let keys = &names.flavor()[e.flavor_from as usize..(e.flavor_from + e.flavor_len) as usize];
+        keys.iter().any(|&(s, t, _)| word.find(names.at((s, t)).as_bytes()).is_some())
+    })
 }
 
 /// Which partitions `/cards/named?fuzzy=` must ask so that merging their bundles
@@ -1075,6 +1116,195 @@ mod tests {
             }
         }
         assert!(checked > 1000 && empty > 100 && empty < checked - 300, "{checked} checked, {empty} empty");
+    }
+
+    /// `search_partitions` as it was before a word was searched for: every record put to the
+    /// predicate, in order, but for those of a partition already found.
+    fn walk_every_record(names: &NameList, query: &NameQuery) -> Result<Vec<u16>, card_engine::EngineError> {
+        let bit = query.class_bit(false);
+        query.scan(|q| {
+            let mut found = std::collections::BTreeSet::new();
+            for e in names.entries() {
+                let flavor = names.flavor_of(e);
+                let view =
+                    NameRecordView { collated: names.at_collated(e.collated), lower: names.at_derived(e.lower), classes: e.classes, flavor: &flavor };
+                if !found.contains(&e.partition) && q.card_matches(&view, bit) {
+                    found.insert(e.partition);
+                }
+            }
+            found.into_iter().collect()
+        })
+    }
+
+    fn name_query(tree: &Value) -> NameQuery {
+        NameQuery::of(tree).expect("a name-only tree")
+    }
+
+    fn word(w: &str) -> Value {
+        name_leaf("CollatedNameValueNode", w)
+    }
+
+    /// A format-2 blob of `(partition, classes, collated, flavor keys)` records, in the order given.
+    fn blob_of(records: &[(u16, &str, &str, &str)]) -> Vec<u8> {
+        let lines: String = records.iter().map(|(p, bits, name, keys)| format!("{p}\t{bits}0\t{name}\t{name}\t\t\t{keys}\n")).collect();
+        format!("{NAMES_BLOB_HEADER_V2}{lines}").into_bytes()
+    }
+
+    /// THE WORD SEARCH IS THE FULL WALK: every substring of every collated name and flavor key of
+    /// the fixture — one letter to a whole name, so words that occur everywhere, once, and only in a
+    /// flavor key — plus the same words spoiled so that they occur nowhere, under every gate, from a
+    /// format-2 load and a format-3 one.
+    #[test]
+    fn a_word_search_names_what_a_walk_of_every_record_names() {
+        let rows = index_corpus();
+        let mut words = std::collections::BTreeSet::new();
+        let mut flavor_only = 0;
+        for k in [1u32, 3, 7] {
+            let parts = partitions(&rows, k);
+            let v2 = NameList::parse(encode_v2(&parts)).expect("v2 blob");
+            let v3 = index_of(&parts);
+            if k == 1 {
+                let keys = v3.flavor().iter().map(|&(s, t, _)| v3.at((s, t)));
+                for name in (0..v3.len()).map(|i| v3.pair(i).0).chain(keys) {
+                    let ends: Vec<usize> = name.char_indices().map(|(i, _)| i).chain([name.len()]).collect();
+                    for (n, &from) in ends.iter().enumerate() {
+                        for len in [1, 2, 3, 4, 7, ends.len()] {
+                            let to = ends[(n + len).min(ends.len() - 1)];
+                            if from < to {
+                                words.insert(name[from..to].to_owned());
+                                words.insert(format!("{}q0", &name[from..to]));
+                            }
+                        }
+                    }
+                }
+            }
+            for w in &words {
+                for (extra, variation) in [(true, true), (false, true), (true, false), (false, false)] {
+                    let query = name_query(&gated(&word(w), extra, variation));
+                    assert_eq!(query.required_word(), Some(w.as_str()));
+                    let truth = walk_every_record(&v2, &query).expect("no regex");
+                    flavor_only += usize::from(!truth.is_empty() && !v3.collated().contains(w.as_str()));
+                    for names in [&v2, &v3] {
+                        let got = search_partitions(names, &query, false).expect("an index").expect("no regex");
+                        assert_eq!(got, truth, "k={k} format={} extra={extra} variation={variation} {w:?}", names.format());
+                    }
+                }
+            }
+        }
+        assert!(words.len() > 1000 && flavor_only > 100, "{} words, {flavor_only} answered by a flavor key alone", words.len());
+    }
+
+    /// The hits a word search must read past, or must not make, on records laid out by hand.
+    #[test]
+    fn a_word_hit_is_a_candidate_and_not_an_answer() {
+        let records = [
+            // Partition 0: the word in a record the gates leave out, then in one they keep.
+            (0, "18", "boltextra", ""),
+            (0, "1f", "firebolt", ""),
+            // Partition 1: the longest word of an AND, without the other; then both, one of them in
+            // the flavor key; the word twice in one name.
+            (1, "1f", "lightninghelix", ""),
+            (1, "1f", "stormlightninglightning", "zappy:3f"),
+            // Partition 2: a flavor key on a printing the gates leave out, and one split over a seam.
+            (2, "1f", "plainname", "hiddenkey:38"),
+            (2, "1f", "endsinlight", ""),
+            (2, "1f", "ningbeginsthis", ""),
+            // Partition 10 sorts before 2 as text; 0 comes back after it.
+            (10, "1f", "lastone", "crossoverkey:3f,secondkey:3f"),
+            (0, "1f", "straggler", ""),
+            (0, "1f", "タイタノス", "ゴジラ:3f"),
+        ];
+        let v2 = NameList::parse(blob_of(&records)).expect("v2");
+        let v3 = NameList::parse(v2.encode_v3().expect("v3 encodes")).expect("v3");
+        let runs: Vec<_> = v3.runs().iter().map(|r| (r.partition, r.entries.clone(), r.flavored.clone())).collect();
+        assert_eq!(runs, [(0, 0..2, vec![]), (1, 2..4, vec![3]), (2, 4..7, vec![4]), (10, 7..8, vec![7]), (0, 8..10, vec![9])]);
+        let and = |words: &[&str]| node("AndNode", words.iter().map(|w| word(w)).collect());
+        for (tree, gates, expected) in [
+            (word("bolt"), true, vec![0]),
+            (word("boltextra"), true, vec![]),
+            (word("boltextra"), false, vec![0]),
+            (and(&["lightning", "zap"]), true, vec![1]),
+            (and(&["lightning", "helix", "zap"]), true, vec![]),
+            (word("hiddenkey"), true, vec![]),
+            (word("hiddenkey"), false, vec![2]),
+            (word("lightning"), true, vec![1]),
+            (word("lightningbegins"), true, vec![]),
+            (word("light\nning"), true, vec![]),
+            (word("secondkey"), true, vec![10]),
+            (and(&["crossover", "secondkey"]), true, vec![]),
+            (word("straggler"), true, vec![0]),
+            (word("lastone"), true, vec![10]),
+            (word("s"), true, vec![0, 1, 2, 10]),
+            (word("st"), true, vec![0, 1, 2, 10]),
+            (word("タノス"), true, vec![0]),
+            (word("ジラ"), true, vec![0]),
+            (word("ノジ"), true, vec![]),
+            (word("a"), true, vec![0, 1, 2, 10]),
+            (word("zzz"), true, vec![]),
+            (word(""), true, vec![0, 1, 2, 10]),
+        ] {
+            let query = name_query(&gated(&tree, gates, gates));
+            for names in [&v2, &v3] {
+                let got = search_partitions(names, &query, false).expect("an index").expect("no regex");
+                assert_eq!(got, walk_every_record(names, &query).expect("no regex"), "{tree}");
+                assert_eq!(got, expected, "format {} gates {gates} {tree}", names.format());
+            }
+        }
+        let empty = NameList::parse(NAMES_BLOB_HEADER_V2.as_bytes().to_vec()).expect("an empty corpus");
+        assert_eq!(search_partitions(&empty, &name_query(&word("bolt")), false).expect("format 2").expect("no regex"), [0u16; 0]);
+    }
+
+    /// Only a conjunction of bare words has a word to search for. Everything else still puts every
+    /// record of an unanswered partition to the predicate — so a regex beside a word meets the names
+    /// it always met, and one that exhausts the engine's budget on a name WITHOUT the word is still
+    /// refused (the caller then asks every partition).
+    #[test]
+    fn only_a_conjunction_of_words_is_searched_for() {
+        let (literal, regex) = (name_leaf("StringValueNode", "bolt"), name_leaf("RegexValueNode", "^li"));
+        let of = |tree: &Value| name_query(tree).required_word().map(str::to_owned);
+        assert_eq!(of(&word("bolt")).as_deref(), Some("bolt"));
+        assert_eq!(of(&node("AndNode", vec![word("sol"), word("counterspell"), word("ring")])).as_deref(), Some("counterspell"));
+        assert_eq!(of(&gated(&node("AndNode", vec![word("a"), node("AndNode", vec![word("bc")])]), true, true)).as_deref(), Some("bc"));
+        for tree in [
+            word(""),
+            literal.clone(),
+            regex.clone(),
+            node("OrNode", vec![word("bolt"), word("helix")]),
+            node("AndNode", vec![word("lightning"), literal]),
+            node("AndNode", vec![word("lightning"), regex]),
+            node("AndNode", vec![word("lightning"), node("OrNode", vec![word("bolt"), word("helix")])]),
+        ] {
+            assert_eq!(of(&tree), None, "{tree}");
+        }
+
+        let exhausting = format!("{}b", "a".repeat(60));
+        let names = NameList::parse(blob_of(&[(0, "1f", &exhausting, ""), (1, "1f", "lightningbolt", "")])).expect("v2");
+        let costly = name_leaf("RegexValueNode", "((?=a)a+)+(?!b)b");
+        for tree in [costly.clone(), node("AndNode", vec![costly.clone(), word("bolt")])] {
+            let query = name_query(&tree);
+            assert!(walk_every_record(&names, &query).is_err(), "the fixture exhausts the budget: {tree}");
+            assert!(search_partitions(&names, &query, false).expect("format 2").is_err(), "{tree}");
+        }
+        // The next query has its own budget, and a word that rules the name out never spends it.
+        let spared = name_query(&node("AndNode", vec![word("bolt"), costly]));
+        assert_eq!(search_partitions(&names, &spared, false).expect("format 2").expect("within budget"), [0u16; 0]);
+    }
+
+    /// A load, an autocomplete and a fuzzy plan hold what the blob gave them; the runs come with the
+    /// first name search, once, and are a few bytes a partition and a flavored record.
+    #[test]
+    fn only_a_name_search_builds_the_runs() {
+        let names = index_of(&partitions(&index_corpus(), 7));
+        let loaded = names.heap_bytes();
+        autocomplete(&names, "light", 20, false);
+        fuzzy_plan(&names, "lightning bolt", &["lightning".to_owned(), "bolt".to_owned()], 0.55, 0.0, 0.0).expect("format 3");
+        assert_eq!(names.heap_bytes(), loaded);
+        let search = || search_partitions(&names, &name_query(&word("bolt")), false).expect("format 3").expect("no regex");
+        search();
+        let searched = names.heap_bytes();
+        assert!(searched > loaded && searched - loaded < 1024, "{} bytes", searched - loaded);
+        search();
+        assert_eq!(names.heap_bytes(), searched);
     }
 
     /// Anything that reads more than names is not an index question.
