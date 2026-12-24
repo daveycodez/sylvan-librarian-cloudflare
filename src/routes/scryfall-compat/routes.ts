@@ -1277,45 +1277,38 @@ export async function cardsRandomHandler(
 
 		// Two passes, like upstream: count, then take one card at a random offset. A sort over the
 		// whole match set to keep one row would be the alternative, and it is strictly worse.
-		const counted = await engine.scryfallSearch(
-			{
-				filterTreeJson,
-				unique: "card",
-				prefer: "default",
-				orderby: "name",
-				direction: "asc",
-				limit: 1,
-				offset: 0,
-				fields: [],
-				...tagTerms,
-			},
-			baseUrl,
-		);
-		// Scryfall words the random miss differently from the search miss, and says the thing this
-		// route is actually unable to do (measured 2026-08-16 on `/cards/random?q=e:notaset`).
-		if (counted.totalCards === 0) return scryfallJson(notFoundError(RANDOM_NO_MATCH_DETAILS), pretty, RANDOM_CACHE);
-
-		const offset = Math.floor(Math.random() * counted.totalCards);
-		const drawn = await engine.scryfallSearch(
-			{
-				filterTreeJson,
-				unique: "card",
-				prefer: "default",
-				orderby: "name",
-				direction: "asc",
-				limit: 1,
-				offset,
-				fields: [],
-				...tagTerms,
-			},
-			baseUrl,
-		);
-		// The one place this surface genuinely needs the card as an object: /cards/random reshapes a
-		// single card into text or an image redirect. One card, so decoding it costs nothing that
-		// matters -- unlike a 175-card page, which is why the list routes never do this.
-		const cards = JSON.parse(new TextDecoder().decode(drawn.cardsBytes)) as Record<string, unknown>[];
-		const card = cards[0];
-		if (!card) return scryfallJson(notFoundError(RANDOM_NO_MATCH_DETAILS), pretty, RANDOM_CACHE);
+		const oneAt = (offset: number) =>
+			engine.scryfallSearch(
+				{
+					filterTreeJson,
+					unique: "card",
+					prefer: "default",
+					orderby: "name",
+					direction: "asc",
+					limit: 1,
+					offset,
+					fields: [],
+					...tagTerms,
+				},
+				baseUrl,
+			);
+		let { totalCards } = await oneAt(0);
+		let card: Record<string, unknown> | undefined;
+		for (let draws = 0; card === undefined; draws++) {
+			// Scryfall words the random miss differently from the search miss, and says the thing this
+			// route is actually unable to do (measured 2026-08-16 on `/cards/random?q=e:notaset`).
+			if (totalCards === 0) return scryfallJson(notFoundError(RANDOM_NO_MATCH_DETAILS), pretty, RANDOM_CACHE);
+			// A publish between the count and the draw can leave fewer matches than were counted, and the
+			// offset past the last of them. The draw says how many there are now, so it is made once more
+			// within those; missing again is "try again", never "no card matches".
+			if (draws === 2) throw new EngineUnavailableError("The card store is being refreshed, please try again.");
+			const drawn = await oneAt(Math.floor(Math.random() * totalCards));
+			totalCards = drawn.totalCards;
+			// The one place this surface genuinely needs the card as an object: /cards/random reshapes a
+			// single card into text or an image redirect. One card, so decoding it costs nothing that
+			// matters -- unlike a 175-card page, which is why the list routes never do this.
+			card = (JSON.parse(new TextDecoder().decode(drawn.cardsBytes)) as Record<string, unknown>[])[0];
+		}
 		// RANDOM_CACHE carries Scryfall's `no-cache` -- a cached random card is one card forever,
 		// and every draw has to reach the engine.
 		return renderCard(
