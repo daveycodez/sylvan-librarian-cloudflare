@@ -49,50 +49,64 @@ jobs:
       - run: bun run check
       - run: bun test tests
 
+  # Five jobs side by side, because one after another they took 17 minutes. None
+  # needs another's output.
   rust:
+    name: rust (${{ matrix.name }})
     runs-on: ubuntu-latest
-    # The SAME toolchain clippy.sh pins (upstream's), for every cargo step below.
-    # `cargo test` and the wasm link used to run on whatever `stable` the runner
-    # image shipped, so a Rust release could turn this job red or green with no
-    # change to the code. clippy.sh installs the toolchain first; rustup's
-    # proxies honour RUSTUP_TOOLCHAIN, including `rustup target add`.
+    strategy:
+      # A lint failure must not hide a test failure.
+      fail-fast: false
+      matrix:
+        include:
+          # clippy.sh pins its own toolchain (the one upstream CI runs).
+          - name: clippy
+            run: CLIPPY_FORCE=1 scripts/clippy.sh
+          # `cargo test --workspace` in three parts. The last one is everything the
+          # other two are not, so a new crate is tested without being listed here.
+          - name: test engine
+            run: scripts/with-rust.sh cargo test --profile fast-native -p card_engine
+          - name: test builder
+            run: scripts/with-rust.sh cargo test --profile fast-native -p sylvan-store-builder
+          - name: test rest
+            run: >-
+              scripts/with-rust.sh cargo test --profile fast-native --workspace
+              --exclude card_engine --exclude sylvan-store-builder
+          # The nightly importer runs wasm32, not native — a native-only dependency
+          # reaching shared code leaves every job above green while the real
+          # artifact is broken. Same profile and link flags as the gate.
+          - name: wasm
+            run: |
+              scripts/with-rust.sh cargo rustc --release -p sylvan-wasm-import \
+                --target wasm32-unknown-unknown -- -C link-arg=--max-memory=130023424
+              scripts/with-rust.sh cargo check --release -p sylvan-engine-wasm --target wasm32-unknown-unknown
     env:
+      # The SAME toolchain clippy.sh pins (upstream's), for every cargo command here.
+      # `cargo test` and the wasm link used to run on whatever `stable` the runner
+      # image shipped, so a Rust release could turn this job red or green with no
+      # change to the code. rustup's proxies honour RUSTUP_TOOLCHAIN.
       RUSTUP_TOOLCHAIN: "1.97.1"
+      # The tests run in seconds; compiling them is the cost. Under --release each of
+      # the ~50 integration-test binaries got its own fat-LTO link, 14 minutes of it.
+      # These two apply to the fast-native test jobs only: the wasm job builds with
+      # the real [profile.release], and `bun run gate` still runs the tests with
+      # --release. Debug assertions and overflow checks stay off, as in release.
+      CARGO_PROFILE_FAST_NATIVE_LTO: "off"
+      CARGO_PROFILE_FAST_NATIVE_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v4
-      # An exact hit is never saved again, so the key names everything that decides
-      # what the dependencies compile to: the toolchain, the test step's profile
-      # (rename this with it), the profiles in Cargo.toml, and the lockfile. Leave
-      # one out and a change to it finds the old entry, rebuilds every dependency
-      # and throws the result away, on every run from then on.
+      # An exact hit is never saved again, so the key covers everything that decides
+      # what the dependencies compile to: this file (toolchain, profile, commands),
+      # Cargo.toml's profiles and the lockfile.
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-fast-native-${{ hashFiles('Cargo.toml', '**/Cargo.lock') }}
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0 # see the js job's pin comment
-      - run: bun install --frozen-lockfile
-      # clippy.sh pins its own toolchain (the one upstream CI runs); with-rust.sh
-      # installs rustup if the runner image ever drops it.
-      - run: CLIPPY_FORCE=1 scripts/clippy.sh
-      # fast-native is [profile.release] without fat LTO or the single codegen unit
-      # (Cargo.toml): still opt-level 3, debug assertions and overflow checks still
-      # off. Under --release every one of the ~50 integration-test binaries got its
-      # own fat-LTO link, about 14 of this job's 17 minutes, for tests that then run
-      # in seconds. `bun run gate` still runs them with --release.
-      - run: scripts/with-rust.sh cargo test --profile fast-native --workspace
-      # The nightly importer runs wasm32, not native — a native-only dependency
-      # reaching shared code leaves every step above green while the real
-      # artifact is broken. Same link flags as the gate.
-      - run: |
-          scripts/with-rust.sh rustup target add wasm32-unknown-unknown
-          scripts/with-rust.sh cargo rustc --release -p sylvan-wasm-import \
-            --target wasm32-unknown-unknown -- -C link-arg=--max-memory=130023424
-          scripts/with-rust.sh cargo check --release -p sylvan-engine-wasm --target wasm32-unknown-unknown
+          key: rust-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('.github/workflows/ci.yml', 'Cargo.toml', '**/Cargo.lock') }}
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target wasm32-unknown-unknown
+      - run: ${{ matrix.run }}
 
   # After a main push, Workers Builds deploys on its own schedule (a store
   # rebuild can take ~7 minutes). This job polls production until THE PUSHED
