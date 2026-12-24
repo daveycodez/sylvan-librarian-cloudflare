@@ -4,7 +4,7 @@
  *
  * WHAT IS COMPRESSED. A first page of card objects comes back from each sibling as one key packet of
  * 32–256KiB, most of it JSON that repeats itself. In the 2026-12-23 lab (43 queries, twelve
- * partitions, Node) one LZ4 frame a reply took 46.9MB to 14.3MB. The CPU it costs is the sender's
+ * partitions, Node) one LZ4 frame a reply took 46.6MB to 14.3MB. The work it costs is the sender's
  * encode and the coordinator's decode; whether fewer bytes buy that time back between real objects
  * is NOT known, which is why this is a switch and not the default.
  *
@@ -20,8 +20,8 @@
  * not shrink.
  *
  * WHERE IT IS UNDONE. Once per accepted reply, in runTwoPhase, after the replies agree on a build (the
- * caller's, where it can use only one), a sort-key version and a shape. `reply.packed` keeps the
- * bytes that crossed the wire.
+ * caller's, where it can use only one), a sort-key version and a shape, and the caller still wants
+ * them. `reply.packed` keeps the bytes that crossed the wire.
  */
 
 import type { RowShaping, SearchKeysReply } from "./gather";

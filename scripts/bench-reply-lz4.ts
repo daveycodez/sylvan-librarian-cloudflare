@@ -1,5 +1,5 @@
 // What LZ4 on a gather's first-page card replies (src/engine/reply-lz4.ts) saves in bytes and costs
-// in CPU, over a real partitioned store: the committed wasm, the production encode, decode and
+// in compute, over a real partitioned store: the committed wasm, the production encode, decode and
 // two-phase merge, one wasm instance a partition as in production. Also the check that matters more
 // than either number: every page is the raw page, byte for byte.
 //
@@ -12,9 +12,10 @@
 //   bun build scripts/bench-reply-lz4.ts --target=node --outfile "$LAB/bench.mjs"
 //   node "$LAB/bench.mjs" "$LAB"
 //
-// WHAT IT CANNOT SAY: anything about the network, workerd's own serialization or queueing. Senders
-// run one after another here and at once in production, so `sender` is CPU billed across objects, not
-// time a searcher waits. The A/B in .env.example (SEARCH_REPLY_LZ4) is what answers the rest.
+// WHAT IT CANNOT SAY: anything about the network, workerd's own serialization or queueing, or about
+// billing. The timers are elapsed time (performance.now) around synchronous work on this machine.
+// Senders run one after another here and at once in production, so `sender` is work summed across
+// objects, not time a searcher waits. The A/B in .env.example (SEARCH_REPLY_LZ4) is what answers the rest.
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";

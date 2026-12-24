@@ -2152,7 +2152,10 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 	type Shaping = Parameters<typeof encodeReply>[2];
 
 	/** The coordinator engine-oc-p0, eleven siblings, and apac-se's copies of them. */
-	function twelve(setting: unknown, { cold = false, old = [] as number[], stuck = -1 } = {}) {
+	function twelve(
+		setting: unknown,
+		{ cold = false, old = [] as number[], stuck = -1, pushed = MANIFEST, damaged = 0 } = {},
+	) {
 		gatherStore = {
 			ownLoad: Promise.resolve(),
 			loaded: !cold,
@@ -2182,6 +2185,8 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 					acquireMs: 0,
 				};
 				encodings.push(reply.encoding);
+				// The declared raw length, off by one: a frame the codec refuses.
+				if (asks.length <= damaged) reply.packed[0] = (reply.packed[0] as number) ^ 1;
 				return reply;
 			},
 			async fetchRows() {
@@ -2215,7 +2220,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 				},
 			},
 		};
-		const live = JSON.stringify(MANIFEST);
+		const live = JSON.stringify(pushed);
 		const storage = {
 			sql: {
 				exec: (query: string) => ({
@@ -2342,6 +2347,34 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 		} finally {
 			namesIndexAnswer = null;
 		}
+	});
+
+	describe("asked at a width the store turns out not to have", () => {
+		const FIVE = { ...MANIFEST, card_count: 5, partition_count: 5, partitions: MANIFEST.partitions.slice(0, 5) };
+
+		test("nothing of that pass is decoded, so a bad frame in it cannot stop the gather at the right width", async () => {
+			for (const damaged of [0, 1]) {
+				Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
+				resetSiblingMemoryForTests();
+				const { asks, page } = twelve("on", { cold: true, pushed: FIVE, damaged });
+				expect(await page()).toEqual(WHOLE);
+				expect(asks).toHaveLength(4 + WIDTH - 1);
+				expect(lz4Runs).toEqual({ encoded: 4 + WIDTH - 1, decoded: WIDTH - 1 });
+			}
+		});
+
+		test("a store that is back at the first width by the next look is gathered again, not answered empty", async () => {
+			const { asks, page } = twelve("on", { cold: true, pushed: FIVE });
+			let looks = 0;
+			Object.defineProperty(gatherStore, "manifest", { get: () => (looks++ === 0 ? MANIFEST : FIVE) });
+			expect((await page()).total).toBe(5);
+			expect(asks).toHaveLength(2 * 4);
+			expect(lz4Runs.decoded).toBe(4);
+		});
+
+		test("at the right width a bad frame still fails the search", async () => {
+			await expect(twelve("on", { damaged: 1 }).page()).rejects.toThrow("reply_lz4_decode");
+		});
 	});
 
 	test("a late sibling's hedge and the neighbour's copy are offered it too, and one answer is decoded", async () => {

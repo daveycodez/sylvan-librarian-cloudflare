@@ -1473,7 +1473,14 @@ export class SearchEngine extends DurableObject<Env> {
 		// Nothing awaits between this and the fan-out below: the growth must land before any
 		// sibling call is issued, not merely before the load (see reserveOwnStore).
 		if (manifest) this.reserveOwnStore(manifest, width);
-		let page = await runTwoPhase(this.fullGatherClients(width, trace, manifest), opts, shaping);
+		let page = await runTwoPhase(this.fullGatherClients(width, trace, manifest), opts, {
+			...shaping,
+			// The check below, early enough that a compressed reply from the wrong width is never decoded.
+			stillWanted: async () => {
+				await this.engine();
+				return currentManifest(this.label)?.partition_count === width;
+			},
+		});
 		// Free when the fan-out included this partition, which it always does at a correct width.
 		await this.engine();
 		const loaded = currentManifest(this.label);
@@ -1487,7 +1494,8 @@ export class SearchEngine extends DurableObject<Env> {
 			);
 		}
 		const loadedWidth = loaded.partition_count as number;
-		if (loadedWidth !== width) {
+		// `discarded` on its own too: the store may have moved back since, and that is still no page.
+		if (page.discarded || loadedWidth !== width) {
 			console.warn(
 				`[${this.label}] gathered across ${width} partitions but loaded a ${loadedWidth}-wide store; re-running`,
 			);

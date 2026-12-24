@@ -750,6 +750,11 @@ export interface GatherShaping extends RowShaping {
 	 * (`GatheredPage.builtAt`), with no reply decoded and no phase 2, for the caller to throw away.
 	 * Read here, never sent. */
 	onlyBuild?: string;
+	/** Asked once by a gather that offered LZ4, when its replies are final and before one is decoded:
+	 * false, and the page comes back `discarded`. For a caller that learns only from its own load
+	 * whether it asked the right partitions (search-engine-do.ts `gatherPasses`): a frame it was going
+	 * to throw away must not be able to fail the gather that replaces it. Read here, never sent. */
+	stillWanted?: () => Promise<boolean>;
 }
 
 /** Row JSON in, row JSON out: the shaping /search's row and columnar transports run in. */
@@ -845,6 +850,8 @@ export interface GatheredPage {
 	 * index's build (search-engine-do.ts `gatherRun`).
 	 */
 	builtAt: string;
+	/** `GatherShaping.stillWanted` said no: nothing was decoded or fetched, and this is not a page. */
+	discarded?: true;
 }
 
 /** Parse the slots a route needs as VALUES — the objects path, and columnar. */
@@ -932,7 +939,7 @@ export async function runTwoPhase(
 	gatherShaping: GatherShaping,
 	sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<GatheredPage> {
-	const { decodeLz4, onlyBuild, ...shaping } = gatherShaping;
+	const { decodeLz4, onlyBuild, stillWanted, ...shaping } = gatherShaping;
 	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
 	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
 	const clients = partitionClients.map((c) => tolerateUnknownShape(c, shaping.shape));
@@ -1026,6 +1033,10 @@ export async function runTwoPhase(
 			`gather: partition(s) ${which.join(",")} answered from a build without row shaping; ` +
 				`reshaping their page rows here (expected only during a rolling deploy)`,
 		);
+	}
+
+	if (accept !== undefined && stillWanted !== undefined && !(await stillWanted())) {
+		return { total: 0, slots: [], acquireMs, widened: false, builtAt, discarded: true };
 	}
 
 	// The replies are final here — one build, one key encoding, the shape asked — so a compressed one
