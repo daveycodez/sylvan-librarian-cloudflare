@@ -5824,11 +5824,10 @@ export class ImportCoordinator extends DurableObject<Env> {
 		const ms = Date.now() - Number(this.metaGet("purge_started_ms") ?? t0);
 		let next = "";
 		if (scope === "retire") {
-			// The upload lease of a run that only met other code: no run replaced it, so nobody else
-			// will give it back.
-			if (this.metaGet("superseded_kind") === "code") await this.releasePublishing();
-			// Terminal, like failRun — but NOT failRun: the publishing marker it releases belongs to the
-			// run that replaced this one. The record goes before the idle phase (see failRun).
+			// Terminal, like failRun — but NOT failRun: the upload lease it gives back is not this run's to
+			// touch. Whoever replaced it may hold the lease, or take it between the read and the delete;
+			// one this run left (it met other code) falls to its next run or a deploy (decideUploadLease),
+			// or expires. The record goes before the idle phase (see failRun).
 			await this.storePut("run", {
 				...(await this.getRun()),
 				state: "superseded",

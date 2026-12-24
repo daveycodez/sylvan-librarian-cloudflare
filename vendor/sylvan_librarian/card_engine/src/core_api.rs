@@ -5588,8 +5588,8 @@ mod tests {
         (build_store(&rows).1, counts)
     }
 
-    /// The pinned walk against THE FULL WALK OF THE SAME QUERY, over every mode, prefer, order,
-    /// direction and page: `lang:x` beside `(lang:x or lang:zz)`, which matches the same rows — no
+    /// The pinned walk against THE FULL WALK OF THE SAME QUERY, in every mode, over five prefers, six
+    /// orders and three pages: `lang:x` beside `(lang:x or lang:zz)`, which matches the same rows — no
     /// printing is `zz` — and pins nothing, so it verifies every row of every card.
     #[test]
     fn a_pinned_language_answers_as_the_full_walk_does() {
@@ -5625,8 +5625,10 @@ mod tests {
                 };
                 let full = with(or_of(vec![lang_filter(lang), lang_filter("zz")]), false);
                 for unique in ["card", "printing", "artwork"] {
-                    for prefer in ["default", "oldest", "usd_low", "atypical"] {
-                        for (orderby, direction) in [("edhrec", "asc"), ("name", "desc"), ("usd", "asc"), ("released", "desc"), ("set", "asc")] {
+                    for prefer in ["default", "oldest", "newest", "usd_low", "atypical"] {
+                        for (orderby, direction) in
+                            [("edhrec", "asc"), ("name", "desc"), ("usd", "asc"), ("released", "desc"), ("set", "asc"), ("artist", "asc")]
+                        {
                             for (limit, offset) in [(1000, 0), (7, 0), (7, 11)] {
                                 let opts = QueryOptions {
                                     prefer: prefer.to_owned(),

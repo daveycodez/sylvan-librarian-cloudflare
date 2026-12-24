@@ -1194,7 +1194,10 @@ for (const [what, startedBy] of [
 		keysOf(kv, g3).join() === uploaded && (await kv.get(storeKv.formatManifestKey())) === live,
 		`it uploads nothing more, and ${g2} is still live`,
 	);
-	check((await kv.get(PUBLISHING_KEY)) === null, "it released the upload lease nobody else would");
+	check(
+		retention.parseUploadLease(String(await kv.get(PUBLISHING_KEY)))?.built_at === g3,
+		"it leaves its upload lease: a deploy could be taking it over at that moment",
+	);
 
 	await Bun.sleep(1_100);
 	const again = await tick();
@@ -1205,7 +1208,10 @@ for (const [what, startedBy] of [
 		a.runState() === "done" && after.built_at !== g3 && after.previous_built_at === g2,
 		`and publishes ${after.built_at}, with ${g2} as its rollback`,
 	);
-	check(keysOf(kv, g3).length === 0, `the abandoned family ${g3} is swept`);
+	check(
+		keysOf(kv, g3).length === 0 && (await kv.get(PUBLISHING_KEY)) === null,
+		`that run took the lease over and gave it back, and the abandoned family ${g3} is swept`,
+	);
 }
 
 server.stop();

@@ -1873,10 +1873,10 @@ pub(crate) enum FilterExpr {
     /// other, so a tree it sits in settles at card level for the 38,555 cards that have nothing to
     /// say and only the named few go to their printings.
     ///
-    /// It never appears in a tree the binder did not graft it onto, and the binder grafts nothing
-    /// unless the needle's answer differs between a card and its own reversible printing — which is
-    /// the seam of a joined name, an anchored regex, or a rules text the reversible printing
-    /// copied from its front face. Every other query's tree is byte-identical to what it was.
+    /// It never appears in a tree the binder did not graft it onto. The binder grafts it where the
+    /// needle's answer differs between a card and its own reversible printing (a joined name's seam,
+    /// an anchored regex, a rules text copied from the front face), and, for a regex under a
+    /// `LangReach`, on every reached card whatever it answers. Every other query's tree is unchanged.
     PrintsOwnIn {
         oracle_ids: Vec<u128>,
         cids: Vec<u32>,

@@ -13451,8 +13451,8 @@ impl ArtlessIndex {
 }
 
 /// The annex's art-less printings as virtual pids — a scan of the annex, so the store keeps the
-/// answer (`BufferStore::foreign_artless`). Only the widened driver, which verifies every row of
-/// both spaces anyway, ever asks.
+/// answer (`BufferStore::foreign_artless`). Only the widened driver asks, for `unique=art`; a pinned
+/// language walks its own rows alone, and pays for this scan once per load of the store.
 pub(crate) fn foreign_artless(data: &Archived<CardData>) -> Vec<u32> {
     let n = data.printings.len() as u32;
     data.foreign.iter().enumerate().filter(|(_, p)| printing_is_artless(p)).map(|(i, _)| n + i as u32).collect()
