@@ -15,12 +15,13 @@ half="${1:-}"
 [[ "$half" == 1 || "$half" == 2 ]] || { echo "usage: $0 1|2 [cargo flags]" >&2; exit 2; }
 shift
 
-# Any other kind of target (a bench, say) is an error rather than a skip: neither half
-# would run it.
+# Any other target (a bench, say, or an example with `test = true`) is an error rather
+# than a skip: neither half would run its tests.
 tests=$(scripts/with-rust.sh cargo metadata --no-deps --format-version 1 \
     | jq -r '.packages[] | select(.name == "sylvan-store-builder").targets[]
         | if .kind == ["test"] then .name
-          elif .kind == ["lib"] or .kind == ["bin"] or .kind == ["example"] then empty
+          elif .kind == ["lib"] or .kind == ["bin"] then empty
+          elif .kind == ["example"] and .test == false then empty
           else error("neither half runs this target: \(.)") end' \
     | sort | awk -v half="$half" 'NR % 2 == half % 2 { print "--test", $0 }')
 # An empty list would leave half 2 green on the unit tests alone.

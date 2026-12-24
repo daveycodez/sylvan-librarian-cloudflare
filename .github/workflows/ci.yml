@@ -99,14 +99,17 @@ jobs:
       - uses: actions/checkout@v4
       # An exact hit is never saved again, so the key covers everything that decides
       # what the dependencies compile to: this file (toolchain, profile, commands),
-      # the manifests (profiles, features) and the lockfile.
+      # the manifests (profiles, features), the wasm32 rustflags and the lockfile.
+      # When one of them changes, restore-keys starts from the job's last entry and
+      # cargo rebuilds only what the change touched, instead of every dependency.
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('.github/workflows/ci.yml', '**/Cargo.toml', '**/Cargo.lock') }}
+          key: rust-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('.github/workflows/ci.yml', '.cargo/config.toml', '**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ matrix.name }}-
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target wasm32-unknown-unknown
       - run: ${{ matrix.run }}
 
