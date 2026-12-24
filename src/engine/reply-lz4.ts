@@ -92,7 +92,10 @@ export function decodeReply(
 	const raw = word - FRAME_XXH3;
 	const block = header.getUint32(4, true);
 	if (raw < REPLY_LZ4_MIN_RAW || raw > REPLY_LZ4_MAX_RAW || size >= raw || block !== size - FRAME_HEADER) {
-		throw new Error(`gather: a ${size}-byte ${encoding} reply declares ${block} bytes of ${word >>> 0} raw`);
+		const sum = word < FRAME_XXH3 ? " and no xxh3 sum" : "";
+		throw new Error(
+			`gather: a ${size}-byte ${encoding} reply declares ${block} bytes of ${word % FRAME_XXH3} raw${sum}`,
+		);
 	}
 	const packet = decode(packed);
 	if (packet.byteLength !== raw) {

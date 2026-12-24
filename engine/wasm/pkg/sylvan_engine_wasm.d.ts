@@ -520,8 +520,8 @@ export function random_search(n: number, seed: bigint, filter_tree_json: string,
 export function random_search_shaped(n: number, seed: bigint, filter_tree_json: string, fields_json: string, shape: string): Uint8Array;
 
 /**
- * The packet a [`reply_lz4_encode`] frame holds. Anything that encoder could not have written is an
- * error, checked before the output is allocated and before a byte is decoded.
+ * The packet a [`reply_lz4_encode`] frame holds, or an error. Bounds, lengths and checksum are checked
+ * before the output is allocated; that the block decodes to the raw length declared, by decoding it.
  */
 export function reply_lz4_decode(frame: Uint8Array): Uint8Array;
 

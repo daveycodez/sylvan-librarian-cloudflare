@@ -180,6 +180,13 @@ describe("what a coordinator refuses", () => {
 		}
 	});
 
+	test("the raw length it names is the one declared, without the checksum bit beside it", () => {
+		const low = attempt({ packed: mutated(0, 0x8000_0000 + REPLY_LZ4_MIN_RAW - 1) }).run;
+		expect(low).toThrow(new RegExp(` of ${REPLY_LZ4_MIN_RAW - 1} raw$`));
+		const unmarked = attempt({ packed: mutated(0, packet.byteLength) }).run;
+		expect(unmarked).toThrow(new RegExp(` of ${packet.byteLength} raw and no xxh3 sum$`));
+	});
+
 	test("a corrupt block or a raw length the block does not decode to, in wasm, which then still works", () => {
 		for (const at of [8, 12, 60, frame.byteLength - 1]) {
 			const packed = frame.slice();

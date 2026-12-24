@@ -1267,8 +1267,8 @@ export function random_search_shaped(n, seed, filter_tree_json, fields_json, sha
 }
 
 /**
- * The packet a [`reply_lz4_encode`] frame holds. Anything that encoder could not have written is an
- * error, checked before the output is allocated and before a byte is decoded.
+ * The packet a [`reply_lz4_encode`] frame holds, or an error. Bounds, lengths and checksum are checked
+ * before the output is allocated; that the block decodes to the raw length declared, by decoding it.
  * @param {Uint8Array} frame
  * @returns {Uint8Array}
  */

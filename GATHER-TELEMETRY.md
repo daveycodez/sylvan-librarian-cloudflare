@@ -68,7 +68,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 
 | Field | Meaning |
 |---|---|
-| `passes` | Runs of the two phases. More than 1 means a page was thrown away for the build it came from; 0 means the names index answered alone. |
+| `passes` | Runs of the two phases. More than 1 means a page was thrown away, for the build it came from or for having asked the wrong number of partitions; 0 means the names index answered alone. |
 | `asked`, `remote` | Partitions in the last run, and those that are other objects |
 | `calls` | Sibling calls the gather wanted |
 | `rpcs` | Sibling RPCs sent for them |
@@ -90,7 +90,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 | `row_calls`, `row_bytes`, `rows_asked` | Follow-up calls, their packets as they arrived, and the rows they were for |
 | `page`, `own_rows` | Rows on the page, and those from the coordinator's own partition |
 | `probe_calls`, `probe_bytes` | The deep probe's |
-| `old`, `old_bytes` | Replies that arrived and were discarded for coming from another build |
+| `old`, `old_bytes` | Replies that arrived and were discarded: from another build, or from a run at the wrong number of partitions |
 
 `page = own_rows + inline_used + rows_asked`. Everything accepted from siblings is `key_bytes + row_bytes + probe_bytes + old_bytes`.
 

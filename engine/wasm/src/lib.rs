@@ -663,8 +663,8 @@ pub fn reply_lz4_encode(packet: &[u8]) -> Vec<u8> {
     if frame.len() > LZ4_FRAME_HEADER && frame.len() < packet.len() { frame } else { Vec::new() }
 }
 
-/// The packet a [`reply_lz4_encode`] frame holds. Anything that encoder could not have written is an
-/// error, checked before the output is allocated and before a byte is decoded.
+/// The packet a [`reply_lz4_encode`] frame holds, or an error. Bounds, lengths and checksum are checked
+/// before the output is allocated; that the block decodes to the raw length declared, by decoding it.
 #[wasm_bindgen]
 pub fn reply_lz4_decode(frame: &[u8]) -> Result<Vec<u8>, JsError> {
     reply_lz4_decode_inner(frame).map_err(|e| JsError::new(&e))
