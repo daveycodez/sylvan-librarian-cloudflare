@@ -115,7 +115,7 @@ import { NAMED_CONTAINMENT_LIMIT, resolveNamedFuzzyStaged, weakWinnerOrContained
 import type { OracleTagPartitions } from "./oracle-tag-partitions";
 import { gatherPartitionOf, partitionOfOracleId } from "./partition";
 import { pinnedExactName, pinnedOracleId, pinnedScryfallId } from "./pinned-oracle";
-import { EngineCallTimeoutError, isTransientEngineFailure, type RemoteEngine } from "./remote-engine";
+import { answeredBuildOf, EngineCallTimeoutError, isTransientEngineFailure, type RemoteEngine } from "./remote-engine";
 import {
 	externalIdKey,
 	illustrationIdKey,
@@ -995,65 +995,59 @@ export class PartitionedEngine implements Engine {
 		return restriction !== null && restriction.partitions.length < this.n ? restriction : null;
 	}
 
-	/**
-	 * One search, and for a tag search (`opts.treeForBuild`) the check that the build which answered is
-	 * the one its aliases came from. When it is another, and that build's map writes ANOTHER tree, the
-	 * search is asked once more with it: one more search, for a tag whose spelling moved in a publish
-	 * the router and the objects have not both heard of. Every other answer stands as it came. Once
-	 * and no more — an answer from a third build is kept.
-	 */
-	private async pinnedOrGathered<T>(
+	/** One search; for one with a tag term, held to the build that answers it (askInItsSpelling). */
+	private pinnedOrGathered<T extends object>(
 		search: EngineSearchOptions,
 		pinned: (owner: RemoteEngine, partitionCount: number, opts: EngineSearchOptions) => Promise<T>,
 		gathered: (coordinator: RemoteEngine, gatherOpts: EngineSearchOptions) => Promise<T>,
 		empty: (answer: T) => boolean,
 	): Promise<T> {
+		const ask = (opts: EngineSearchOptions) =>
+			this.pinnedOrGatheredOnce(opts, (owner, n) => pinned(owner, n, opts), gathered, empty);
 		// Without a tag term there is nothing to check: the search goes straight through.
-		if (search.treeForBuild === undefined) {
-			return this.pinnedOrGatheredOnce(search, (owner, n) => pinned(owner, n, search), gathered, empty);
-		}
+		if (search.treeForBuild === undefined) return ask(search);
 		const { treeForBuild, ...opts } = search;
-		let answeredBuild: string | null = null;
-		const noting = async (engine: RemoteEngine, run: Promise<T>): Promise<T> => {
-			const answer = await run;
-			answeredBuild = engine.answeredBuild;
-			return answer;
-		};
-		const ask = (asked: EngineSearchOptions) =>
-			this.pinnedOrGatheredOnce(
-				asked,
-				(owner, n) => noting(owner, pinned(owner, n, asked)),
-				(coordinator, gatherOpts) => noting(coordinator, gathered(coordinator, gatherOpts)),
-				empty,
-			);
-		const answer = await ask(opts);
-		const tree = await this.treeOfAnswer(treeForBuild, answeredBuild, opts.filterTreeJson);
-		if (tree === null) return answer;
-		// The page that is not used: its stream would otherwise hold the object's pipe open.
-		if (answer instanceof Response) answer.body?.cancel().catch(() => {});
-		this.pinnedAnswer = false;
-		this.listPartitions = null;
-		this.gatheredPartitions = null;
-		return ask({ ...opts, filterTreeJson: tree });
+		return this.askInItsSpelling(treeForBuild, opts.filterTreeJson, (filterTreeJson) => {
+			this.pinnedAnswer = false;
+			this.listPartitions = null;
+			this.gatheredPartitions = null;
+			return ask({ ...opts, filterTreeJson });
+		});
 	}
 
-	/** The tree `answeredBuild`'s aliases write, when it is not `sent`; null when the answer stands. */
-	private async treeOfAnswer(
+	/**
+	 * Ask with `sent`, and hold the answer to the build it came from: when that build's aliases write
+	 * ANOTHER tree, ask once more with that one. It costs one more search, for a tag whose spelling
+	 * moved in a publish the router and the objects have not both heard of. An answer whose build is
+	 * not named, or whose map cannot be read, stands as it came.
+	 *
+	 * The second answer is held to the same rule, because the objects may change builds between the
+	 * two asks. If it fails, the answer is known to be wrong, and an empty page would be cached for
+	 * hours: a 503 is not, and the caller's next try is likely to find the publish settled.
+	 */
+	private async askInItsSpelling<T extends object>(
 		treeForBuild: TreeForBuild,
-		answeredBuild: string | null,
-		sent: string | undefined,
-	): Promise<string | null> {
-		if (answeredBuild === null) return null;
-		const tree = await treeForBuild(answeredBuild);
-		if (tree === null || tree === sent) return null;
-		console.warn(
-			`tag search answered from build ${answeredBuild}, whose aliases differ from the ones it was asked with ` +
-				`(router on ${this.storeBuild}); asking once more`,
-		);
-		return tree;
+		sent: string,
+		ask: (tree: string) => Promise<T>,
+	): Promise<T> {
+		let tree = sent;
+		for (let retried = false; ; retried = true) {
+			const answer = await ask(tree);
+			const build = answeredBuildOf(answer);
+			const theirs = build === null ? null : await treeForBuild(build);
+			if (theirs === null || theirs === tree) return answer;
+			// The page that is not used: its stream would otherwise hold the object's pipe open.
+			if (answer instanceof Response) answer.body?.cancel().catch(() => {});
+			console.warn(
+				`tag search answered from build ${build}, whose aliases differ from the ones it was asked with ` +
+					`(router on ${this.storeBuild}); ${retried ? "giving up after two builds" : "asking once more"}`,
+			);
+			if (retried) throw new EngineUnavailableError("The card store is being refreshed, please try again.");
+			tree = theirs;
+		}
 	}
 
-	private async pinnedOrGatheredOnce<T>(
+	private async pinnedOrGatheredOnce<T extends object>(
 		opts: EngineSearchOptions,
 		pinned: (owner: RemoteEngine, partitionCount: number) => Promise<T>,
 		gathered: (coordinator: RemoteEngine, gatherOpts: EngineSearchOptions) => Promise<T>,
@@ -1366,11 +1360,9 @@ export class PartitionedEngine implements Engine {
 		treeForBuild?: TreeForBuild,
 	): Promise<EngineSerializedResult> {
 		const partition = this.weightedPartition();
-		const engine = this.at(partition);
-		const drawn = await engine.randomCardsAsJson(numCards, fields, shape, filterTreeJson);
-		if (treeForBuild === undefined) return drawn;
-		const tree = await this.treeOfAnswer(treeForBuild, engine.answeredBuild, filterTreeJson);
-		return tree === null ? drawn : this.at(partition).randomCardsAsJson(numCards, fields, shape, tree);
+		const draw = (tree?: string) => this.at(partition).randomCardsAsJson(numCards, fields, shape, tree);
+		if (treeForBuild === undefined || filterTreeJson === undefined) return draw(filterTreeJson);
+		return this.askInItsSpelling(treeForBuild, filterTreeJson, draw);
 	}
 
 	// ── bare-UUID and external ids: ONE RPC when the filter knows the id ────────

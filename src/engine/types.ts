@@ -3,7 +3,6 @@ import type { NameHint } from "./routing-filter";
 // Seam between the HTTP routes (src/routes/) and the wasm engine (src/engine/).
 // Routes depend only on this interface; tests may inject a fake.
 
-/** Options accepted by the engine search, mirroring upstream's pyo3 query() surface. */
 /**
  * The filter tree a tag search would have been sent to build `builtAt` with, as canonical JSON, or
  * null when it is the tree already sent (or that build's alias map cannot be read). See
@@ -11,6 +10,7 @@ import type { NameHint } from "./routing-filter";
  */
 export type TreeForBuild = (builtAt: string) => Promise<string | null>;
 
+/** Options accepted by the engine search, mirroring upstream's pyo3 query() surface. */
 export interface EngineSearchOptions {
 	/**
 	 * Engine-wire filter tree, PRE-SERIALIZED to its canonical JSON string by
@@ -71,8 +71,7 @@ export interface EngineSearchOptions {
 	 * Set by the route on a search with a TAG term, whose tree was written through ONE build's alias
 	 * map (src/engine/tag-aliases.ts). The router and the engine objects learn of a publish at
 	 * different moments, so another build may answer, and a tag that changed its spelling in between
-	 * then matches nothing. PartitionedEngine compares the build that answered and asks once more if
-	 * that build's map writes another tree. NEVER SENT: PartitionedEngine takes it off every call.
+	 * then matches nothing. PartitionedEngine holds each answer to its own build (askInItsSpelling). NEVER SENT: PartitionedEngine takes it off every call.
 	 */
 	treeForBuild?: TreeForBuild;
 	/**

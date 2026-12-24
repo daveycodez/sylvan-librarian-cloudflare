@@ -1238,9 +1238,12 @@ export async function cardsRandomHandler(
 					quietSets: policy.quietSets,
 				},
 			);
-			return canonicalStringify(scryfallNegations(gate.tree) as FilterValue);
+			// Kept, for the count and the draw below: spelled again for the build that answered the
+			// sample, they are not each asked twice over it.
+			filterTreeJson = canonicalStringify(scryfallNegations(gate.tree) as FilterValue);
+			return filterTreeJson;
 		};
-		filterTreeJson = await write(tree);
+		await write(tree);
 		forBuild = tags.forBuild(write);
 	}
 

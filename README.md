@@ -1020,8 +1020,9 @@ The complete list of intentional differences:
   canonical slugs and the parser folds the search term through the build's own
   alias map — one ~70KB KV value per store build, `store:card-aliases-v<fmt>-
   <built_at>.store:0`, published beside the archives by whichever publisher
-  built them and read once per isolate, by the first search that has a tag term
-  (`src/engine/tag-aliases.ts`); a search without one never reads it. Results
+  built them and held by an isolate from its first search that has a tag term,
+  for the last two builds it met (`src/engine/tag-aliases.ts`); a search without
+  one never reads it. Results
   are identical, because the alias key was never more than a duplicate: the
   builder attached alias `a` under exactly the condition it attached slug `s`.
   The map ships *with the store* rather than as committed code because the
@@ -1032,7 +1033,8 @@ The complete list of intentional differences:
   objects are on different builds for a few minutes, in either order, so a reply
   names the build that answered; when that is not the build the aliases came
   from *and* its map spells the query differently, the search is asked once more
-  (`src/routes/tag-trees.ts`). Upstream keeps its design — 10MB of JSONB does
+  (`src/routes/tag-trees.ts`), and answers 503 rather than a wrong page if the
+  builds move again under it. Upstream keeps its design — 10MB of JSONB does
   not bite on Postgres, and its parser has no seam to resolve through; the
   corrected cost is recorded in that PR.
 - HTML minification is off (upstream's own default).

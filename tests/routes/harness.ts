@@ -544,7 +544,7 @@ export function makeCtx(options: CtxOptions = {}): RouteContext {
 			}
 			return engine;
 		},
-		tagAliases: async () => tagAliases,
+		tagAliases: async (builtAt = "0") => ({ builtAt, tables: tagAliases }),
 		request,
 		requestHost,
 		requestScheme,

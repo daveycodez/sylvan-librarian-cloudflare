@@ -179,15 +179,19 @@ export async function writeTagAliases(env: Env, formatVersion: number, builtAt: 
 const aliasCache = new Map<string, { tables: TagAliasTables; missAt: number | null }>();
 const ALIAS_CACHE_BUILDS = 2;
 
-function rememberAliases(builtAt: string, tables: TagAliasTables, missAt: number | null): void {
-	aliasCache.delete(builtAt);
-	aliasCache.set(builtAt, { tables, missAt });
-	for (const oldest of aliasCache.keys()) {
-		if (aliasCache.size <= ALIAS_CACHE_BUILDS) break;
-		aliasCache.delete(oldest);
+/** Set `builtAt`'s entry as the newest, dropping the oldest past ALIAS_CACHE_BUILDS. */
+function keepNewest<V>(byBuild: Map<string, V>, builtAt: string, value: V): void {
+	byBuild.delete(builtAt);
+	byBuild.set(builtAt, value);
+	for (const oldest of byBuild.keys()) {
+		if (byBuild.size <= ALIAS_CACHE_BUILDS) break;
+		byBuild.delete(oldest);
 	}
 }
-let aliasLoad: { builtAt: string; done: Promise<TagAliasTables> } | null = null;
+
+/** The reads in flight, by build, and bounded like the cache: two builds are read side by side around a
+ * publish, and a cancelled request's read never settles to take itself off. */
+const aliasLoads = new Map<string, { done: Promise<TagAliasTables> }>();
 
 /**
  * How long a request waits on an alias read ANOTHER request began before reading for itself
@@ -228,20 +232,21 @@ export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 	if (!builtAt) return EMPTY_TAG_ALIASES;
 	const cached = cachedAliases(builtAt);
 	if (cached !== null) return cached;
-	const shared = aliasLoad;
-	if (shared?.builtAt === builtAt) {
+	const shared = aliasLoads.get(builtAt);
+	if (shared !== undefined) {
 		const joined = await settledWithin(shared.done, ALIAS_JOIN_MS);
 		if (joined !== null) return joined.value;
 		// Someone else may have finished, or taken the slot over, while this request waited.
 		const since = cachedAliases(builtAt);
 		if (since !== null) return since;
-		if (aliasLoad !== shared && aliasLoad?.builtAt === builtAt) return liveTagAliases(env, manifest);
+		const now = aliasLoads.get(builtAt);
+		if (now !== undefined && now !== shared) return liveTagAliases(env, manifest);
 		console.warn(
 			`tag aliases for build ${builtAt}: the read another request began has not settled in ${ALIAS_JOIN_MS}ms ` +
 				"(a cancelled request's reads never do); reading again for this request",
 		);
 	}
-	const load = { builtAt, done: Promise.resolve(EMPTY_TAG_ALIASES) };
+	const load = { done: Promise.resolve(EMPTY_TAG_ALIASES) };
 	load.done = (async (): Promise<TagAliasTables> => {
 		try {
 			const tables = await readTagAliases(env, manifest);
@@ -250,10 +255,10 @@ export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 					`tag aliases for build ${builtAt} are not published (${tagAliasesKeyFor(manifest)}); ` +
 						"alias spellings (otag:reanimate-copy for copy-from-graveyard) match nothing until a publisher writes them",
 				);
-				rememberAliases(builtAt, EMPTY_TAG_ALIASES, Date.now());
+				keepNewest(aliasCache, builtAt, { tables: EMPTY_TAG_ALIASES, missAt: Date.now() });
 				return EMPTY_TAG_ALIASES;
 			}
-			rememberAliases(builtAt, tables, null);
+			keepNewest(aliasCache, builtAt, { tables, missAt: null });
 			console.log(`tag aliases loaded for build ${builtAt}: ${tables.oracle.size} oracle, ${tables.art.size} art`);
 			return tables;
 		} catch (err) {
@@ -261,15 +266,26 @@ export async function liveTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 			return EMPTY_TAG_ALIASES;
 		} finally {
 			// Only its OWN slot: a read that was given up on and settles late must not clear its successor's.
-			if (aliasLoad === load) aliasLoad = null;
+			if (aliasLoads.get(builtAt) === load) aliasLoads.delete(builtAt);
 		}
 	})();
-	aliasLoad = load;
+	keepNewest(aliasLoads, builtAt, load);
 	return load.done;
+}
+
+/** A build's alias tables with the build they are of: EMPTY tables alone cannot say whose they are. */
+export interface BuildTagAliases {
+	builtAt: string;
+	tables: TagAliasTables;
+}
+
+/** `liveTagAliases` for a route (RouteContext.tagAliases). */
+export async function tagAliasesOf(env: Env, manifest: AliasBuild): Promise<BuildTagAliases> {
+	return { builtAt: String(manifest.built_at ?? ""), tables: await liveTagAliases(env, manifest) };
 }
 
 /** Test hook: forget the isolate's cached alias map. */
 export function forgetLiveTagAliases(): void {
 	aliasCache.clear();
-	aliasLoad = null;
+	aliasLoads.clear();
 }

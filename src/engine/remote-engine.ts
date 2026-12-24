@@ -867,6 +867,19 @@ async function pageAttempt(stub: SearchEngineStub, body: string, ms: number): Pr
 /** The store build a streamed page was answered from (Telemetry.answeredBuild). */
 export const ANSWERED_BUILD_HEADER = "x-answered-build";
 
+/** The build each answer came from, beside the answer: one engine object may have several in flight. */
+const answeredBuilds = new WeakMap<object, string>();
+
+function noteAnsweredBuild(answer: object, build: string | null | undefined): void {
+	if (build) answeredBuilds.set(answer, build);
+}
+
+/** The store build a search or random draw was answered from — by whichever region answered it — or
+ * null when the object did not say. For PartitionedEngine's check of a tag search. */
+export function answeredBuildOf(answer: object): string | null {
+	return answeredBuilds.get(answer) ?? null;
+}
+
 /** The streaming transport's riders (search-engine-do.ts), stripped before a response leaves the isolate. */
 export const ENGINE_TELEMETRY_HEADERS = [
 	"x-total-cards",
@@ -890,10 +903,6 @@ export class RemoteEngine implements Engine {
 	/** n15: how many partitions this object's last gathered search page asked (its `x-gathered`
 	 * rider), or null when it did not say. Read by PartitionedEngine for the route's log line. */
 	gatheredPartitions: number | null = null;
-
-	/** The store build this object's last search was answered from — by whichever region answered — or
-	 * null when it did not say. Read by PartitionedEngine for a tag search. */
-	answeredBuild: string | null = null;
 
 	/** get_catalog reads both catalogs; one RPC serves both calls. */
 	private catalogOnce: Promise<{
@@ -989,7 +998,7 @@ export class RemoteEngine implements Engine {
 				})
 			: this.read(method, call));
 		const { acquireMs, load, rate, shards, wideAgoMs, wake, gatherReport, answeredBuild, ...result } = value;
-		this.answeredBuild = answeredBuild || null;
+		noteAnsweredBuild(result, answeredBuild);
 		ask?.answered(value, result, from === "hedge", gatherReport);
 		if (from === "primary") this.feedAutoscaler(rpcStart, { acquireMs, load, rate, shards, wideAgoMs, wake });
 		return result as Omit<T, keyof Telemetry>;
@@ -1158,12 +1167,12 @@ export class RemoteEngine implements Engine {
 		// the route's log line, like the riders never sent on to the client.
 		const gathered = num("x-gathered");
 		this.gatheredPartitions = gathered === undefined || Number.isNaN(gathered) ? null : gathered;
-		this.answeredBuild = res.headers.get(ANSWERED_BUILD_HEADER);
 		// The riders are for THIS isolate, not the client: passed through verbatim they published the
 		// shard controller's load, rate and width signals on every /cards/search — and cached them
 		// at the edge. Body, status and every other header pass through untouched.
 		const out = new Response(res.body, res);
 		for (const name of ENGINE_TELEMETRY_HEADERS) out.headers.delete(name);
+		noteAnsweredBuild(out, res.headers.get(ANSWERED_BUILD_HEADER));
 		ask?.answered(res, out, from === "hedge", res.headers.get(GATHER_REPORT_HEADER));
 		return out;
 	}
@@ -1252,7 +1261,7 @@ export class RemoteEngine implements Engine {
 		const { answeredBuild, ...result } = (
 			await this.read("randomCardsAsJson", (stub) => stub.randomCardsAsJson(numCards, fields, shape, filterTreeJson))
 		).value;
-		this.answeredBuild = answeredBuild || null;
+		noteAnsweredBuild(result, answeredBuild);
 		return result;
 	}
 

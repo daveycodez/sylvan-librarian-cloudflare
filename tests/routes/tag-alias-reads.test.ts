@@ -4,7 +4,7 @@
 // tests/parser/tag-alias-deferral.test.ts.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { forgetLiveTagAliases, liveTagAliases, tagAliasesKey } from "../../src/engine/tag-aliases";
+import { forgetLiveTagAliases, tagAliasesKey, tagAliasesOf } from "../../src/engine/tag-aliases";
 import type { Env, StoreManifest } from "../../src/engine/types";
 import type { RouteContext } from "../../src/routes/registry";
 import { FakeEngine, FakeKV, makeCtx, testDispatch } from "./harness";
@@ -33,7 +33,7 @@ function request(engine = new FakeEngine(), builtAt = BUILT_AT): RouteContext {
 		...makeCtx({ engine }),
 		tagAliases: () => {
 			asked++;
-			return liveTagAliases({ STORE_KV: kv } as unknown as Env, manifest);
+			return tagAliasesOf({ STORE_KV: kv } as unknown as Env, manifest);
 		},
 	};
 }

@@ -8,7 +8,7 @@
 // (EngineSearchOptions.treeForBuild); a search without a tag term carries nothing.
 
 import type { TreeForBuild } from "../engine/types";
-import { EMPTY_TAG_ALIASES, type TagAliasTables } from "../parser";
+import { EMPTY_TAG_ALIASES } from "../parser";
 import type { WireParser } from "./parser-bridge";
 import type { RouteContext } from "./registry";
 
@@ -18,7 +18,8 @@ export interface ResolvedTags {
 	/**
 	 * `EngineSearchOptions.treeForBuild` for this query, to spread into the options: empty for a query
 	 * without a tag term. `write` takes a wire tree the rest of the way to the engine's JSON, exactly
-	 * as the route does for `tree`.
+	 * as the route does for `tree`; once it has, the query counts as spelled for that build, so a route
+	 * with a further search to make keeps what `write` gave.
 	 */
 	forBuild(write: (tree: unknown) => Promise<string>): { treeForBuild?: TreeForBuild };
 }
@@ -27,22 +28,27 @@ export async function resolveTags(
 	ctx: Pick<RouteContext, "tagAliases">,
 	parsed: Pick<ReturnType<WireParser["parseWithDirectives"]>, "resolveTree">,
 ): Promise<ResolvedTags> {
-	let used: TagAliasTables | null = null;
+	/** The build the query is spelled for now; null when it has no tag term. */
+	let spelledFor: string | null = null;
 	const tree = await parsed.resolveTree(async () => {
-		used = await ctx.tagAliases();
-		return used;
+		const { builtAt, tables } = await ctx.tagAliases();
+		spelledFor = builtAt;
+		return tables;
 	});
 	return {
 		tree,
 		forBuild: (write) =>
-			used === null
+			spelledFor === null
 				? {}
 				: {
 						treeForBuild: async (builtAt) => {
-							const theirs = await ctx.tagAliases(builtAt);
-							// The same build's, or a build whose map cannot be read: the answer stands.
-							if (theirs === used || theirs === EMPTY_TAG_ALIASES) return null;
-							return write(await parsed.resolveTree(async () => theirs));
+							// By build, before any read: tables that could not be read are not asked for twice.
+							if (builtAt === spelledFor) return null;
+							const { tables } = await ctx.tagAliases(builtAt);
+							if (tables === EMPTY_TAG_ALIASES) return null;
+							const theirs = await write(await parsed.resolveTree(async () => tables));
+							spelledFor = builtAt;
+							return theirs;
 						},
 					},
 	};

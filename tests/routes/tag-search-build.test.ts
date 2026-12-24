@@ -12,7 +12,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { PartitionedEngine } from "../../src/engine/partitioned-engine";
 import { RemoteEngine } from "../../src/engine/remote-engine";
-import { forgetLiveTagAliases, liveTagAliases, tagAliasesKey } from "../../src/engine/tag-aliases";
+import { forgetLiveTagAliases, tagAliasesKey, tagAliasesOf } from "../../src/engine/tag-aliases";
 import type { Env, StoreManifest } from "../../src/engine/types";
 import type { RouteContext } from "../../src/routes/registry";
 import { FakeKV, FIXTURE_CARDS, makeCtx, testDispatch } from "./harness";
@@ -66,12 +66,14 @@ const manifestOf = (builtAt: string) =>
 function region(router: string, ...objects: (string | null)[]) {
 	const calls: { call: string; tree: string; opts: Record<string, unknown> }[] = [];
 	let cancelled = 0;
+	let sparse = false;
 	const answer = (call: string, opts: Record<string, unknown>) => {
 		const build = objects[Math.min(calls.length, objects.length - 1)] as string | null;
 		const tree = String(opts.filterTreeJson ?? "");
 		// What crosses to the object is data: a function would fail the call in production.
 		structuredClone(opts);
 		calls.push({ call, tree, opts });
+		if (call === "random" && sparse) return { build, cards: [], riders: { answeredBuild: build } };
 		const asked = tree.match(/copy-from-graveyard|reanimate-copy/)?.[0];
 		const cards = asked === undefined || asked === SLUG[build ?? OLD] ? [FIXTURE_CARDS[0]] : [];
 		return { build, cards, riders: build === null ? {} : { answeredBuild: build } };
@@ -124,10 +126,10 @@ function region(router: string, ...objects: (string | null)[]) {
 	const ctx: RouteContext = {
 		...makeCtx({ engine: engine as never }),
 		tagAliases: (builtAt) =>
-			liveTagAliases(env, builtAt === undefined ? manifest : { format_version: 5, built_at: builtAt }),
+			tagAliasesOf(env, builtAt === undefined ? manifest : { format_version: 5, built_at: builtAt }),
 	};
 	const get = (url: string) => testDispatch(ctx, url);
-	return { get, calls, engine, cancelled: () => cancelled };
+	return { get, calls, engine, cancelled: () => cancelled, drawsNothing: () => (sparse = true) };
 }
 
 /** How many cards a surface's reply shows, from its own body. */
@@ -194,11 +196,34 @@ for (const [name, url] of SURFACES) {
 			expect(calls.length).toBe(1);
 		});
 
-		test("once and no more: a second answer from yet another build is kept", async () => {
-			const { get, calls } = region(OLD, NEW, OLD, OLD);
+		test("the builds move again under the second ask: a 503 nothing caches, never the empty page", async () => {
+			for (const [router, first] of [
+				[OLD, NEW],
+				[NEW, OLD],
+			] as const) {
+				const { get, calls } = region(router, first, router);
+				const res = await get(url("otag:reanimate-copy"));
+				expect(calls.length).toBe(2);
+				expect(res.headers.get("cache-control") ?? "").not.toMatch(/max-age=[1-9]/);
+				expect(res.status).toBe(503);
+			}
+		});
+
+		test("a second answer from a third build stands when the tag is spelled the same there", async () => {
+			kv.put(tagAliasesKey(5, "3000"), MAPS[NEW] as string);
+			SLUG["3000"] = SLUG[NEW] as string;
+			const { get, calls } = region(OLD, NEW, "3000");
+			expect(await shown(name, await get(url("otag:reanimate-copy")))).toBe(1);
+			expect(calls.length).toBe(2);
+		});
+
+		test("a map that cannot be read is read once for the build that also answered", async () => {
+			kv.failOn.add(tagAliasesKey(5, OLD));
+			const { get, calls } = region(OLD, OLD);
 			await (await get(url("otag:reanimate-copy"))).text();
+			expect(kv.reads).toEqual([tagAliasesKey(5, OLD)]);
 			const searches = name === "/cards/random" ? calls.filter((c) => c.call === "random") : calls;
-			expect(searches.length).toBe(2);
+			expect(searches.length).toBe(1);
 		});
 	});
 }
@@ -234,4 +259,34 @@ test("the check itself is never sent to an engine object", async () => {
 		await get(url("otag:reanimate-copy"));
 		for (const { opts } of calls) expect(opts).not.toHaveProperty("treeForBuild");
 	}
+});
+
+test("two searches in flight on one engine are each held to their own answer's build", async () => {
+	const { engine } = region(OLD, NEW, OLD);
+	const heard: string[][] = [[], []];
+	const ask = (i: number) =>
+		engine.searchCardsAsJson(
+			{
+				filterTreeJson: "{}",
+				unique: "card",
+				orderby: "name",
+				limit: 1,
+				offset: 0,
+				fields: [],
+				treeForBuild: async (build: string) => {
+					heard[i]?.push(build);
+					return null;
+				},
+			} as never,
+			"rows",
+		);
+	await Promise.all([ask(0), ask(1)]);
+	expect(heard).toEqual([[NEW], [OLD]]);
+});
+
+test("a random draw that falls back to counting keeps the spelling its sample was corrected to", async () => {
+	const { get, calls, drawsNothing } = region(OLD, NEW);
+	drawsNothing();
+	expect((await get("/cards/random?q=otag%3Areanimate-copy")).status).toBe(200);
+	expect(calls.map((c) => c.call)).toEqual(["random", "random", "gather", "gather"]);
 });

@@ -22,7 +22,7 @@ import { runRetiredEngineSweep } from "./engine/retired-engine-sweep";
 import { SearchEngine } from "./engine/search-engine-do";
 import { effectiveShardCap, markShardReady, pickShard, takeWarmTarget, unmarkPending } from "./engine/shard-controller";
 import { ARCHIVE_FORMAT_VERSION, readManifest } from "./engine/store-kv";
-import { liveTagAliases } from "./engine/tag-aliases";
+import { tagAliasesOf } from "./engine/tag-aliases";
 import type { Engine, Env } from "./engine/types";
 import { EngineUnavailableError } from "./engine/types";
 import { manifestPoolShardCap } from "./import-budget";
@@ -370,14 +370,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, record:
 							stages
 								.track("manifest", () => resolveEngine(request, env, ctx, engineSource))
 								.then((e) => stages.watch(e)),
-						// The same manifest the engine is pinned to (isolate-cached for 60s), so the parse
-						// resolves aliases against the build that will answer it.
-						// A tag search asks again for the build that DID answer, when it was another.
+						// Read from the manifest the isolate holds (cached for 60s): nearly always the build that
+						// will answer. A tag search another build answered asks again for THAT build's.
 						tagAliases: (builtAt) =>
 							stages.track("tag-aliases", () =>
 								builtAt === undefined
-									? livePartitionedManifest(env).then((manifest) => liveTagAliases(env, manifest))
-									: liveTagAliases(env, { format_version: ARCHIVE_FORMAT_VERSION, built_at: builtAt }),
+									? livePartitionedManifest(env).then((manifest) => tagAliasesOf(env, manifest))
+									: tagAliasesOf(env, { format_version: ARCHIVE_FORMAT_VERSION, built_at: builtAt }),
 							),
 						// The KV-only routes' reads (catalog, sets, rulings, the oracle index) as stages too.
 						track: (label, work) => stages.track(label, work),

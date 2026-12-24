@@ -171,6 +171,14 @@ describe("the isolate loader", () => {
 		expect(kv.reads.length).toBe(4);
 	});
 
+	test("two builds' first reads side by side: each is shared, neither takes the other's place", async () => {
+		const kv = new FakeKV();
+		for (const build of ["1000", "2000"]) kv.put(tagAliasesKey(5, build), VALUE);
+		const [a, , c] = await Promise.all(["1000", "2000", "1000"].map((b) => liveTagAliases(envOf(kv), manifestOf(b))));
+		expect(kv.reads.length).toBe(2);
+		expect(a).toBe(c as NonNullable<typeof c>);
+	});
+
 	test("a build without a map resolves nothing, and the isolate stops asking", async () => {
 		const kv = new FakeKV();
 		let reads = 0;
