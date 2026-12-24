@@ -56,8 +56,7 @@ async function resetDuringRelease() {
 	const storage = new MeteredStorage();
 	const ctx = { storage, abort: (why?: string) => Promise.reject(new Error(`ctx.abort: ${why}`)) };
 	const env = { STORE_KV: kv, SCRYFALL_API_URL: "http://127.0.0.1:9" };
-	const instance = () =>
-		new (ImportCoordinator as unknown as new (c: unknown, e: unknown) => Coordinator)(ctx, env);
+	const instance = () => new (ImportCoordinator as unknown as new (c: unknown, e: unknown) => Coordinator)(ctx, env);
 	const first = instance();
 	await first.fetch(new Request("https://coordinator/start-import?reason=cron"));
 	// Mid-upload under other code: a family stamped, and its lease held.

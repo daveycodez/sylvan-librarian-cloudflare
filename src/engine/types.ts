@@ -60,6 +60,12 @@ export interface EngineSearchOptions {
 	 * what its caller reported — never from its own record. Carried opaquely like `namesBuild`.
 	 */
 	vouchedBuild?: string;
+	/**
+	 * Measure this gather and report back (gather-telemetry.ts). Set by the ROUTER on the gathered
+	 * searches it samples, and by nothing a client sends. Absent, or on an object that predates it,
+	 * nothing is measured and the reply is the one it always was. Carried opaquely like `namesBuild`.
+	 */
+	measureGather?: boolean;
 }
 
 export interface EngineSearchResult {

@@ -147,7 +147,8 @@ to fall back to. The count is derived by the builder from the corpus it just
 measured — not configured — and every router reads it from the manifest it is
 pinned to, so a fan-out can never straddle two moduli. Read
 [CARD-PARTITIONING.md](CARD-PARTITIONING.md) for the design and
-`src/import-publish.ts` for the sizing rule.
+`src/import-publish.ts` for the sizing rule. To see where a
+fanned-out search spends its time, read [GATHER-TELEMETRY.md](GATHER-TELEMETRY.md).
 
 The corpus is Scryfall's **`all_cards`** dump — every printing in every
 language — not `default_cards`. Non-English printings live in an annex on the

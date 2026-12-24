@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { BUILD_COMMIT } from "../../src/build-info.gen";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
+import { ENGINE_STREAM_PATH } from "../../src/engine/types";
 
 let clock = 5_000_000;
 let nowSpy: ReturnType<typeof spyOn> | null = null;
@@ -96,8 +97,18 @@ const engineContexts: { vouchedBuiltAt?: string }[] = [];
 /** x56: the engine labels the fake isolate holds — the `holds=` of a slow gather's line. */
 let residentLabels: string[] = [];
 
+/** The CSV suite's card writer (store.ts `cardWriterFor`): the committed wasm's, or what it throws. */
+let cardWriter: ((rowJson: string, baseUrl: string) => string) | null = null;
+/** The labels it was asked for. */
+const cardWritersAsked: string[] = [];
+
 // The real store is wasm-backed; the rendezvous does not touch it.
 mock.module("../../src/engine/store", () => ({
+	cardWriterFor: (label: string) => {
+		cardWritersAsked.push(label);
+		if (cardWriter === null) throw new Error("no card writer in this suite");
+		return cardWriter;
+	},
 	residentEngineLabels: () => residentLabels,
 	namesSearchPartitions: async (_env: unknown, _ctx: unknown, _opts: unknown, builtAt: string) => {
 		namesIndexAsked.push(builtAt);
@@ -183,6 +194,11 @@ mock.module("../../src/engine/placement", () => ({
 }));
 
 const { SearchEngine, resetRegionWideForTests } = await import("../../src/engine/search-engine-do");
+const { CSV_ROW_FIELDS } = await import("../../src/engine/csv-page");
+const { CSV_COLUMNS, cardsToCsv } = await import("../../src/routes/scryfall-compat/csv");
+const { CARD_OBJECT_FIELDS } = await import("../../src/routes/scryfall-compat/objects");
+const { CSV_TEST_ROWS, projectRow } = await import("./csv-rows");
+const { newEngine } = await import("./wasm-engine");
 const { encodeKeyPacket, encodeRowPacket } = await import("../../src/engine/gather");
 const { resetGatherHealthForTests } = await import("../../src/engine/gather-health");
 
@@ -538,7 +554,8 @@ describe("a cold gather wakes every partition at once", () => {
 	/** What each sibling `searchKeys` was told the gather's router vouched for (store-vouch.ts). */
 	const siblingVouches: (string | undefined)[] = [];
 
-	function coldGather(siblingAcquireMs: number) {
+	/** `recorded`: whether this object was ever told of a manifest; if not, only its own load names a width. */
+	function coldGather(siblingAcquireMs: number, recorded = true) {
 		let finishOwnLoad = () => {};
 		const events: string[] = [];
 		gatherStore = {
@@ -575,11 +592,13 @@ describe("a cold gather wakes every partition at once", () => {
 				return { rowsBytes: encodeRowPacket([row(1)]), shape: "rows" };
 			},
 		};
+		if (!recorded) finishOwnLoad();
 		const live = JSON.stringify(WIDE);
 		const storage = {
 			sql: {
 				exec(query: string) {
-					if (query.trim().startsWith("SELECT json FROM live_manifest")) return { toArray: () => [{ json: live }] };
+					if (recorded && query.trim().startsWith("SELECT json FROM live_manifest"))
+						return { toArray: () => [{ json: live }] };
 					return { toArray: () => [] };
 				},
 			},
@@ -667,6 +686,16 @@ describe("a cold gather wakes every partition at once", () => {
 		expect(page.acquireMs).toBe(900);
 	});
 
+	test("measured, a load that was the only way to learn the width is in the report, and the page's own is as it was", async () => {
+		const { engine, events } = coldGather(0, false);
+		const sampled = { ...OPTS, measureGather: true };
+		const page = (await engine.gatherSearchAsJson(sampled, "rows")) as { acquireMs: number; gatherReport?: string };
+		// Loaded before anyone was asked, so no reply carries it.
+		expect(events).toEqual(["own:load-start", "own:loaded", "p1:searchKeys"]);
+		expect(page.gatherReport).toMatch(/ prep=900 .* load=900 /);
+		expect(page.acquireMs).toBe(0);
+	});
+
 	describe("a cold coordinator at twelve partitions asks all eleven siblings in one wave (sibling-split.ts)", () => {
 		const WIDTH = 12;
 		const TWELVE = {
@@ -691,6 +720,8 @@ describe("a cold gather wakes every partition at once", () => {
 		 */
 		function twelveWide(coordinatorCold: boolean, patienceMs = 60) {
 			const events: string[] = [];
+			/** What each sibling's fetchRows was called with. */
+			const rowArgs: unknown[][] = [];
 			gatherStore = {
 				ownLoad: Promise.resolve(),
 				loaded: !coordinatorCold,
@@ -728,8 +759,11 @@ describe("a cold gather wakes every partition at once", () => {
 						acquireMs: 0,
 					};
 				},
-				async fetchRows() {
-					return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows" };
+				async fetchRows(...args: unknown[]) {
+					rowArgs.push(args);
+					// Evicted since its keys, says the one that is asked to say.
+					const woke = args[4] === true ? { warm: false, acquireMs: 775 } : {};
+					return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows", ...woke };
 				},
 			});
 			const live = JSON.stringify(TWELVE);
@@ -766,7 +800,7 @@ describe("a cold gather wakes every partition at once", () => {
 				},
 			};
 			engine = new SearchEngine({ waitUntil: () => {}, storage, id: selfId } as never, env as never) as never;
-			return { engine, events, groups, maxOpen: () => maxOpen };
+			return { engine, events, groups, rowArgs, maxOpen: () => maxOpen };
 		}
 
 		const expectedPage = `[${Array.from({ length: 2 }, (_, p) => `{"name":"p${p}"}`).join(",")}]`;
@@ -793,6 +827,104 @@ describe("a cold gather wakes every partition at once", () => {
 			expect(maxOpen()).toBe(6);
 			expect(page.totalCards).toBe(WIDTH);
 			expect(new TextDecoder().decode(page.cardsBytes)).toBe(expectedPage);
+		});
+
+		// gather-telemetry.ts, through the real coordinator: its split, its limiter, its two transports.
+		describe("measured", () => {
+			const SAMPLED = { ...OPTS, measureGather: true };
+			type Measured = { cardsBytes: Uint8Array; gatherReport?: string };
+			const fields = (report: string | null | undefined): Record<string, number> =>
+				Object.fromEntries((report ?? "").split(" ").map((f) => [f.split("=")[0], Number(f.split("=")[1])]));
+			const keyBytes = (inline: number) =>
+				Array.from({ length: WIDTH - 1 }, (_, i) => packet(i + 1, inline).byteLength).reduce((a, b) => a + b, 0);
+
+			test("warm: eleven calls, five of which found no slot, and no relay", async () => {
+				const { engine, groups } = twelveWide(false, 5);
+				const page = (await engine.gatherSearchAsJson(SAMPLED, "rows")) as Measured;
+				expect(new TextDecoder().decode(page.cardsBytes)).toBe(expectedPage);
+				expect(groups).toEqual([]);
+				const report = fields(page.gatherReport);
+				expect(report).toMatchObject({
+					...{ passes: 1, asked: WIDTH, remote: WIDTH - 1, own_warm: 1, unknown: WIDTH - 1 },
+					...{ calls: WIDTH - 1, rpcs: WIDTH - 1, retries: 0, hedges: 0, failed: 0, queued: 5 },
+					...{ key_bytes: keyBytes(1), page: 2, own_rows: 1, inline: WIDTH - 1, inline_used: 1, row_calls: 0 },
+				});
+				expect(report.relay_sends).toBeUndefined();
+			});
+
+			test("cold: the six relayed siblings are counted once, and the relay is one more call beside them", async () => {
+				objectIsWarm = false;
+				try {
+					const { engine, groups } = twelveWide(true);
+					const page = (await engine.gatherSearchAsJson(SAMPLED, "rows")) as Measured;
+					expect(new TextDecoder().decode(page.cardsBytes)).toBe(expectedPage);
+					expect(groups).toEqual([[6, 7, 8, 9, 10, 11]]);
+					const relayed = [6, 7, 8, 9, 10, 11].reduce((sum, p) => sum + packet(p, 1).byteLength, 0);
+					expect(fields(page.gatherReport)).toMatchObject({
+						...{ own_warm: 0, calls: WIDTH - 1, rpcs: WIDTH - 1, queued: 0, failed: 0, key_bytes: keyBytes(1) },
+						...{ relay_sends: 1, relay_replies: 6, relay_bytes: relayed },
+					});
+				} finally {
+					objectIsWarm = true;
+				}
+			});
+
+			test("the streamed page carries the same report in its header, and only when asked", async () => {
+				const { engine } = twelveWide(false, 5);
+				const ask = async (opts: unknown) => {
+					const envelope = { pretty: false, pageOffset: 0, noMatchDetails: "" };
+					const body = JSON.stringify({ call: "cards2", opts, baseUrl: "https://x", envelope });
+					return (engine as unknown as { fetch(r: Request): Promise<Response> }).fetch(
+						new Request(`https://engine${ENGINE_STREAM_PATH}`, { method: "POST", body }),
+					);
+				};
+				const [measured, plain] = [await ask(SAMPLED), await ask(OPTS)];
+				expect(fields(measured.headers.get("x-gather-report"))).toMatchObject({ v: 1, calls: WIDTH - 1 });
+				expect(plain.headers.has("x-gather-report")).toBe(false);
+				expect(await measured.text()).toBe(await plain.text());
+			});
+
+			test("a sibling that had to load again for its rows is cold, and its load is the gather's longest", async () => {
+				const { engine, rowArgs } = twelveWide(false, 5);
+				const page = (await engine.gatherSearchAsJson({ ...SAMPLED, offset: 1 }, "rows")) as Measured & {
+					acquireMs: number;
+				};
+				expect(fields(page.gatherReport)).toMatchObject({ row_calls: 2, cold: 2, unknown: WIDTH - 3, load: 775 });
+				// The autoscaler's rider is phase 1's, as it always was.
+				expect(page.acquireMs).toBe(0);
+				rowArgs.length = 0;
+				await engine.gatherSearchAsJson({ ...OPTS, offset: 1 }, "rows");
+				expect(rowArgs.map((args) => args.length)).toEqual([4, 4]);
+			});
+
+			test("a partition's rows say what its store was before it was loaded, when asked to", async () => {
+				const rows = async (...measure: true[]) => {
+					const { engine } = twelveWide(true);
+					Object.assign(gatherStore as object, { ownLoadMs: 900 });
+					objectIsWarm = false;
+					const own = engine as unknown as { fetchRows(...args: unknown[]): Promise<object> };
+					const key = "card-store-v1-7-p0.store";
+					return own.fetchRows([0], ["name"], key, { shape: "rows", baseUrl: "" }, ...measure);
+				};
+				try {
+					expect(await rows(true)).toMatchObject({ shape: "rows", warm: false, acquireMs: 900 });
+					expect(Object.keys(await rows()).sort()).toEqual(["rowsBytes", "shape"]);
+				} finally {
+					objectIsWarm = true;
+				}
+			});
+
+			test("unmeasured, neither the page nor a sibling's reply nor a relay gains a field", async () => {
+				for (const cold of [false, true]) {
+					const { engine } = twelveWide(cold, 5);
+					expect(await engine.gatherSearchAsJson(OPTS, "rows")).not.toHaveProperty("gatherReport");
+					const shaping = { shape: "rows", baseUrl: "" };
+					const own = engine as unknown as { searchKeys(o: unknown, i: number, s: unknown): Promise<object> };
+					expect(await own.searchKeys(OPTS, 0, shaping)).not.toHaveProperty("warm");
+					expect(await own.searchKeys(SAMPLED, 0, shaping)).toMatchObject({ warm: true });
+					expect(await engine.searchKeysGroup(OPTS, 0, shaping, [6, 7], WIDTH)).not.toHaveProperty("measure");
+				}
+			});
 		});
 	});
 });
@@ -1015,6 +1147,15 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		expect(asked.includes(2)).toBe(true);
 	});
 
+	test("measured, the load spent asking an index that could not say is in the report", async () => {
+		namesIndexAnswer = null;
+		const { engine } = gather();
+		Object.assign(gatherStore as object, { loaded: false, ownLoadMs: 900 });
+		const opts = { ...OPTS, namesBuild: "7", measureGather: true };
+		const page = (await engine.gatherSearchAsJson(opts, "rows")) as { gatherReport?: string };
+		expect(page.gatherReport).toMatch(/ prep=900 .* load=900 /);
+	});
+
 	// y1: a search restricted to a list of cards names its partitions itself (card-restriction.ts).
 	describe("a card-list gather asks only the partitions the router listed (y1)", () => {
 		const LIST_TREE = JSON.stringify({
@@ -1073,6 +1214,255 @@ describe("a name-only gather asks only the partitions its names index names (n15
 				.catch(() => {});
 			expect(asked.includes(0)).toBe(true);
 		});
+	});
+});
+
+describe("a gathered CSV page asks its partitions for the CSV's fields alone (csv-page.ts)", () => {
+	const N = 3;
+	const BASE = "https://x";
+	const MANIFEST = {
+		store_key: "card-store-v1-7.store",
+		store_bytes: 30,
+		built_at: "7",
+		card_count: 3,
+		partition_count: N,
+		format_version: ARCHIVE_FORMAT_VERSION,
+		partitions: [0, 1, 2].map((p) => ({
+			store_key: `card-store-v1-7-p${p}.store`,
+			store_bytes: 10,
+			chunk_count: 1,
+			card_count: 1,
+		})),
+	};
+	interface Ask {
+		p: number;
+		call: "keys" | "rows";
+		shape: string;
+		fields: readonly string[];
+	}
+	type Envelope = { csv?: boolean; pageOffset?: number };
+
+	const wasm = newEngine();
+	const write = (rowJson: string, baseUrl: string) => wasm.use((g) => g.scryfall_card_from_row(rowJson, baseUrl));
+
+	/** A coordinator `engine-oc-p0` over CSV_TEST_ROWS, dealt round-robin; `loaded` is its own store. */
+	function region({ loaded = true, fail = null as string | null } = {}) {
+		const asked: Ask[] = [];
+		const events: string[] = [];
+		const held = (p: number) => CSV_TEST_ROWS.map((row, at) => ({ row, at })).filter(({ at }) => at % N === p);
+		const frame = (p: number, vpid: number, fields: readonly string[], shaping: { shape: string; baseUrl: string }) => {
+			const json = projectRow((held(p)[vpid] as { row: Record<string, unknown> }).row, fields);
+			return new TextEncoder().encode(shaping.shape === "cards" ? write(json, shaping.baseUrl) : json);
+		};
+		type Opts = { offset: number; limit: number; fields: string[] };
+		const keys = (p: number, opts: Opts, inline: number, shaping: { shape: string; baseUrl: string }) => {
+			asked.push({ p, call: "keys", shape: shaping.shape, fields: opts.fields });
+			if (fail !== null) throw new Error(fail);
+			const entries = held(p)
+				.map(({ at }, vpid) => ({ key: new Uint8Array([at]), vpid }))
+				.slice(opts.offset, opts.offset + opts.limit);
+			return encodeKeyPacket({
+				total: held(p).length,
+				entries,
+				inlineRows: entries.slice(0, inline).map((e) => frame(p, e.vpid, opts.fields, shaping)),
+			});
+		};
+		const rows = (p: number, vpids: number[], fields: string[], shaping: { shape: string; baseUrl: string }) => {
+			asked.push({ p, call: "rows", shape: shaping.shape, fields });
+			return encodeRowPacket(vpids.map((v) => frame(p, v, fields, shaping)));
+		};
+		gatherStore = {
+			ownLoad: Promise.resolve(),
+			loaded,
+			ownLoadMs: 0,
+			events,
+			manifest: MANIFEST,
+			ops: {
+				storeKey: "card-store-v1-7-p0.store",
+				sortKeyVersion: () => 1,
+				queryKeys: (opts: Opts, inline: number, shaping: { shape: string; baseUrl: string }) =>
+					keys(0, opts, inline, shaping),
+				fetchRows: (vpids: number[], fields: string[], shaping: { shape: string; baseUrl: string }) =>
+					rows(0, vpids, fields, shaping),
+			},
+		};
+		const sibling = (p: number) => ({
+			async searchKeys(opts: Opts, inline: number, shaping: { shape: string; baseUrl: string }) {
+				return {
+					packed: keys(p, opts, inline, shaping),
+					storeKey: `card-store-v1-7-p${p}.store`,
+					sortKeyVersion: 1,
+					shape: shaping.shape,
+					acquireMs: 0,
+				};
+			},
+			async fetchRows(vpids: number[], fields: string[], _key: string, shaping: { shape: string; baseUrl: string }) {
+				return { rowsBytes: rows(p, vpids, fields, shaping), shape: shaping.shape };
+			},
+		});
+		const live = JSON.stringify(MANIFEST);
+		const storage = {
+			sql: {
+				exec: (query: string) => ({
+					toArray: () => (query.trim().startsWith("SELECT json FROM live_manifest") ? [{ json: live }] : []),
+				}),
+			},
+		};
+		const env = {
+			SEARCH_ENGINE: {
+				idFromName: (name: string) => name,
+				get: (name: string) => sibling(Number(name.slice(name.lastIndexOf("-p") + 2))),
+			},
+		};
+		const engine = new SearchEngine(
+			{ waitUntil: () => {}, storage, id: { name: "engine-oc-p0" } } as never,
+			env as never,
+		) as unknown as { fetch(request: Request): Promise<Response> };
+		const page = (envelope: Envelope, opts: Record<string, unknown> = {}, call = "cards2") =>
+			engine.fetch(
+				new Request("https://engine/engine/payload", {
+					method: "POST",
+					body: JSON.stringify({
+						call,
+						opts: {
+							filterTreeJson: "{}",
+							unique: "printing",
+							prefer: "default",
+							orderby: "name",
+							direction: "asc",
+							limit: 10,
+							offset: envelope.pageOffset ?? 0,
+							fields: [],
+							...opts,
+						},
+						baseUrl: BASE,
+						cache: { "cache-control": "public, max-age=60" },
+						envelope: {
+							pretty: false,
+							pageOffset: 0,
+							noMatchDetails: "nothing matched",
+							beyondEndDetails: "past the end",
+							nextPageUrl: `${BASE}/next`,
+							...envelope,
+						},
+					}),
+				}),
+			);
+		return { page, asked, events };
+	}
+
+	beforeEach(() => {
+		cardWriter = write;
+		cardWritersAsked.length = 0;
+	});
+	afterEach(() => {
+		cardWriter = null;
+		gatherStore = null;
+		resetGatherHealthForTests();
+	});
+
+	for (const [label, pageOffset, hasMore] of [
+		["page 1", 0, "true"],
+		["a page through phase 2", 7, "true"],
+		["the last page", 20, "false"],
+	] as const) {
+		test(`${label}: the CSV of the very cards the JSON page serves, with the CSV headers`, async () => {
+			const { page, asked } = region();
+			const json = (await (await page({ pageOffset })).json()) as { data: Record<string, unknown>[] };
+			// The JSON page is gathered as it always was.
+			expect(new Set(asked.map((a) => a.shape))).toEqual(new Set(["cards"]));
+			expect(asked.every((a) => a.fields.join() === CARD_OBJECT_FIELDS.join())).toBe(true);
+			expect(cardWritersAsked).toEqual([]);
+
+			asked.length = 0;
+			const csv = await page({ csv: true, pageOffset });
+			expect(csv.status).toBe(200);
+			expect(await csv.text()).toBe(cardsToCsv(json.data));
+			expect(new Set(asked.map((a) => a.shape))).toEqual(new Set(["rows"]));
+			expect(asked.every((a) => a.fields.join() === CSV_ROW_FIELDS.join())).toBe(true);
+			expect(cardWritersAsked).toEqual(["engine-oc-p0"]);
+			expect(csv.headers.get("content-type")).toBe("text/csv");
+			expect(csv.headers.get("content-disposition")).toBe('attachment; filename="search.csv"');
+			expect(csv.headers.get("cache-control")).toBe("public, max-age=60");
+			expect(csv.headers.get("x-scryfall-has-more")).toBe(hasMore);
+			expect(csv.headers.get("x-total-cards")).toBe(String(CSV_TEST_ROWS.length));
+			expect(csv.headers.get("x-row-count")).toBe(String(json.data.length));
+		});
+	}
+
+	test("a pinned page is still the object's own whole card objects, asking no partition", async () => {
+		const cards = CSV_TEST_ROWS.map((row) => write(projectRow(row, CARD_OBJECT_FIELDS), BASE));
+		const pinned = fakeEngine as typeof fakeEngine & { scryfallSearch?: unknown };
+		pinned.scryfallSearch = async () => ({
+			totalCards: cards.length,
+			cardsBytes: new TextEncoder().encode(`[${cards.join(",")}]`),
+			rowCount: cards.length,
+		});
+		try {
+			const { page, asked } = region();
+			const csv = await page({ csv: true }, {}, "cards");
+			expect(await csv.text()).toBe(cardsToCsv(cards.map((card) => JSON.parse(card))));
+			expect(asked).toEqual([]);
+			expect(cardWritersAsked).toEqual([]);
+		} finally {
+			delete pinned.scryfallSearch;
+		}
+	});
+
+	test("a page past the end is the JSON 422 either way", async () => {
+		const { page } = region();
+		const [json, csv] = [await page({ pageOffset: 175 }), await page({ csv: true, pageOffset: 175 })];
+		expect(csv.status).toBe(422);
+		expect(csv.headers.get("content-type")).toBe(json.headers.get("content-type"));
+		expect(await csv.text()).toBe(await json.text());
+	});
+
+	test("a sampled gather's report rides the CSV page as it does the JSON one, and only when asked", async () => {
+		const sampled = { measureGather: true };
+		const report = async (csv: boolean, opts = {}) =>
+			(await region().page({ csv }, opts)).headers.get("x-gather-report");
+		const figures = (text: string | null) => Object.fromEntries((text ?? "").split(" ").map((f) => f.split("=")));
+		const [json, csv] = [figures(await report(false, sampled)), figures(await report(true, sampled))];
+		expect(csv).toMatchObject({ v: "1", calls: String(N - 1), rpcs: json.rpcs });
+		expect(Object.keys(csv)).toEqual(Object.keys(json));
+		// The narrow rows are what it measured, not the card objects made of them.
+		expect(Number(csv.key_bytes)).toBeGreaterThan(0);
+		expect(Number(csv.key_bytes)).toBeLessThan(Number(json.key_bytes));
+		expect(await report(true)).toBeNull();
+		expect(await (await region().page({ csv: true }, sampled)).text()).toBe(
+			await (await region().page({ csv: true })).text(),
+		);
+	});
+
+	test("a coordinator outside a card list's partitions writes the page without loading its store", async () => {
+		const { page, asked, events } = region({ loaded: false });
+		const list = { gatherPartitions: { build: "7", partitions: [1, 2] } };
+		const csv = await page({ csv: true }, list);
+		expect(csv.status).toBe(200);
+		expect((await csv.text()).split("\n")[0]).toBe(CSV_COLUMNS.join(","));
+		expect([...new Set(asked.map((a) => a.p))].sort()).toEqual([1, 2]);
+		expect(events).toEqual([]);
+	});
+
+	test("a failed gather and a failed conversion are the 503 a failed JSON gather is", async () => {
+		const realWarn = console.warn;
+		console.warn = () => {};
+		try {
+			const down = region({ fail: "partition is down" });
+			const [json, csv] = [await down.page({}), await down.page({ csv: true })];
+			expect(csv.status).toBe(503);
+			expect(csv.headers.get("x-engine-error")).toBe(json.headers.get("x-engine-error"));
+			expect(await csv.text()).toBe(await json.text());
+
+			cardWriter = () => {
+				throw new Error("row must be a JSON object");
+			};
+			const broken = await region().page({ csv: true });
+			expect(broken.status).toBe(503);
+			expect(await broken.text()).toContain("row must be a JSON object");
+		} finally {
+			console.warn = realWarn;
+		}
 	});
 });
 
@@ -1255,6 +1645,28 @@ describe("a full gather keeps at most six sibling calls outstanding (x44)", () =
 		}
 	});
 
+	test("a measured gather counts the hedge as sent and won, and says nothing of the call that lost", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const { engine, seen } = warmRegion();
+			seen.stuck = 4;
+			const page = (await engine.gatherSearchAsJson({ ...OPTS, measureGather: true }, "rows")) as {
+				gatherReport?: string;
+			};
+			expect(page.gatherReport).toMatch(/ retries=0 hedges=1 hedge_won=1 failed=0 /);
+			expect(page.gatherReport).toMatch(new RegExp(` calls=${N - 1} rpcs=${N} `));
+			// Ten accepted key packets, not the eleven that were sent for.
+			const accepted = Array.from({ length: N }, (_, p) => p).filter((p) => p !== OWN);
+			const bytes = accepted.reduce((sum, p) => sum + keys(p, 1).byteLength, 0);
+			expect(page.gatherReport).toContain(` key_bytes=${bytes} `);
+			await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
+		} finally {
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
+
 	test("two gathers on one coordinator each keep six, and both answer the whole page", async () => {
 		const { engine, seen } = warmRegion();
 		const [a, b] = await Promise.all([
@@ -1311,6 +1723,8 @@ describe("a coordinator whose sibling calls arrive late stops coordinating (x45)
 			build: "7",
 			asked: [] as string[],
 			gets: [] as { name: string; options: unknown }[],
+			/** How long its first fetchRows stays out, the fake clock reading 600ms meanwhile; 0 for not at all. */
+			rowsStuckMs: 0,
 		};
 		const neighbourSibling = (p: number) => ({
 			async searchKeys(_opts: unknown, inline: number, shaping: { shape: string }) {
@@ -1325,6 +1739,11 @@ describe("a coordinator whose sibling calls arrive late stops coordinating (x45)
 			},
 			async fetchRows(_vpids: unknown, _fields: unknown, storeKey: string) {
 				there.asked.push(`rows:${p}`);
+				if (there.rowsStuckMs > 0 && there.asked.filter((a) => a === `rows:${p}`).length === 1) {
+					await new Promise((resolve) => setTimeout(resolve, 1));
+					clock += 600;
+					await new Promise((resolve) => setTimeout(resolve, there.rowsStuckMs));
+				}
 				const held = `card-store-v1-${there.build}-p${p}.store`;
 				if (storeKey !== held)
 					throw new Error(`generation mismatch: rows asked from ${storeKey} but it serves ${held}`);
@@ -1718,6 +2137,19 @@ describe("a coordinator whose sibling calls arrive late stops coordinating (x45)
 			expect(await bytes(await gather(true, paged))).toEqual(healthy);
 			expect(there.asked).toEqual(["keys:2", "rows:2"]);
 			expect([...rowsAsked].sort()).toEqual([1, 3]);
+			await settle(210);
+		});
+
+		test("measured, a second ask of the neighbour's rows is a hedge and not a retry", async () => {
+			const { stuck, there, gather } = coordinator();
+			await bytes(await gather(true));
+			stuck[2] = { ms: 60, hedgeMs: 200 };
+			there.rowsStuckMs = 60;
+			const sampled = { ...OPTS, offset: 1, measureGather: true };
+			const page = await gather(true, sampled);
+			expect(there.asked).toEqual(["keys:2", "rows:2", "rows:2"]);
+			// Three keys and three rows wanted; p2's keys were hedged twice and its rows once; nothing failed.
+			expect(page.headers.get("x-gather-report")).toMatch(/ calls=6 rpcs=9 retries=0 hedges=3 hedge_won=2 failed=0 /);
 			await settle(210);
 		});
 

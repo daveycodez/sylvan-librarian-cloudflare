@@ -6,6 +6,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { BUILD_COMMIT } from "./build-info.gen";
 import { runPurgeRequest } from "./cache-purge-request";
 import { engineName, placeEngineStub } from "./engine/engine-namespace";
+import { sampleGather } from "./engine/gather-telemetry";
 import { oracleTagPartitionsSoon } from "./engine/oracle-tag-partitions";
 import {
 	livePartitionedManifest,
@@ -201,6 +202,8 @@ async function resolveEngine(
 		// An `otag:` search asks only the partitions holding its tag, when the isolate has the build's
 		// oracle-tags blob or the colo can hand it over within ORACLE_TAGS_WAIT_MS; else every partition.
 		() => oracleTagPartitionsSoon(env, manifest, (p) => ctx.waitUntil(p)),
+		// One gather in a hundred reports where its time went, unless the deployment says otherwise.
+		() => sampleGather((env as { GATHER_SAMPLE_RATE?: string }).GATHER_SAMPLE_RATE),
 	);
 }
 
