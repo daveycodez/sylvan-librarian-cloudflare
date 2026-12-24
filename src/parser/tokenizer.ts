@@ -90,19 +90,12 @@ const TYPOGRAPHIC_QUOTES: ReadonlyMap<string, string> = new Map([
 	["”", '"'],
 ]);
 
+/** The keys of TYPOGRAPHIC_QUOTES. */
+const TYPOGRAPHIC_QUOTE = /[‘’“”]/g;
+
 /** Fold the four typographic quotes Scryfall folds; every other character is left alone. */
 export function foldTypographicQuotes(query: string): string {
-	let out = "";
-	let changed = false;
-	for (const ch of query) {
-		const folded = TYPOGRAPHIC_QUOTES.get(ch);
-		if (folded === undefined) out += ch;
-		else {
-			out += folded;
-			changed = true;
-		}
-	}
-	return changed ? out : query;
+	return query.replace(TYPOGRAPHIC_QUOTE, (ch) => TYPOGRAPHIC_QUOTES.get(ch) as string);
 }
 
 /** ASCII identifier start, or any Unicode letter — accented card names, e.g. Éowyn (#649). */

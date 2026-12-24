@@ -119,6 +119,8 @@ const SCRYFALL_REGEX_KEYWORDS: ReadonlySet<string> = new Set([
  * Quotes and escaped regex delimiters are handled by the existing lexer.
  */
 export function exceedsScryfallRegexBudget(query: string): boolean {
+	// No slash, no regex token: most queries need no second pass of the lexer.
+	if (!query.includes("/")) return false;
 	let tokens: Token[];
 	try {
 		tokens = tokenize(foldTypographicQuotes(query), SCRYFALL_LEX);
@@ -332,6 +334,8 @@ function classifyDisplayOption(keyword: string, rawValue: string): LeafVerdict {
  * Inspect tokens so parentheses and directive-looking text in literals remain opaque.
  */
 export function hasNestedScryfallDisplayOption(query: string): boolean {
+	// Nothing is nested without a parenthesis.
+	if (!query.includes("(")) return false;
 	let tokens: Token[];
 	try {
 		tokens = tokenize(foldTypographicQuotes(query), SCRYFALL_LEX);

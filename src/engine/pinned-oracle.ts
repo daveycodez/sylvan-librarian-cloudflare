@@ -14,6 +14,10 @@
  * the attribute (`!=`, `<`) does not name one row set; none of those pin. Two different pinned ids
  * match nothing at all, so the first one found is as right as any. The wire tree is the engine's
  * (`canonicalStringify`), never the parser's AST.
+ *
+ * THE TEXT MUST BE `canonicalStringify`'S, here and in every reader below: each looks for its quoted
+ * node type or attribute name before parsing, and that serializer never escapes one. The same tree
+ * written with `\u` escapes in those names would pin nothing, and gather.
  */
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -21,6 +25,32 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 interface WireNode {
 	node_type?: string;
 	kwargs?: Record<string, unknown>;
+}
+
+/**
+ * The longest tree text `wireTreeOf` keeps between calls. A 1,000-character `/cards/search` list is
+ * ~46,000, ~120KB with its parsed tree; `/search` admits queries several times longer, and one of
+ * those is parsed by each reader rather than held for the isolate's life.
+ */
+export const MAX_KEPT_TREE_CHARS = 65_536;
+
+let lastJson: string | null = null;
+let lastTree: unknown = null;
+
+/**
+ * A wire tree, parsed, keeping the last one: the readers of one request take the same text in turn
+ * (`pinnedExactName`, then card-restriction.ts). Another request may replace it between two of them,
+ * and the second then parses again. READ-ONLY: the next reader is handed the same objects. Throws on
+ * text that is not JSON.
+ */
+export function wireTreeOf(filterTreeJson: string): unknown {
+	if (filterTreeJson === lastJson) return lastTree;
+	const tree: unknown = JSON.parse(filterTreeJson);
+	if (filterTreeJson.length <= MAX_KEPT_TREE_CHARS) {
+		lastJson = filterTreeJson;
+		lastTree = tree;
+	}
+	return tree;
 }
 
 function pinnedIn(node: unknown, attribute = "oracle_id"): string | null {
@@ -48,8 +78,10 @@ function pinnedIn(node: unknown, attribute = "oracle_id"): string | null {
 
 /** The oracle id a filter tree pins the whole query to, lowercased, or null. */
 export function pinnedOracleId(filterTreeJson: string): string | null {
+	// Cheap before the parse, as below: most trees carry no such leaf, and this runs on every search.
+	if (!filterTreeJson.includes('"oracle_id"')) return null;
 	try {
-		return pinnedIn(JSON.parse(filterTreeJson));
+		return pinnedIn(wireTreeOf(filterTreeJson));
 	} catch {
 		return null;
 	}
@@ -74,7 +106,7 @@ export function pinnedScryfallId(filterTreeJson: string): string | null {
 	// Cheap before the parse: most trees carry no such leaf.
 	if (!filterTreeJson.includes('"scryfall_id"')) return null;
 	try {
-		return pinnedIn(JSON.parse(filterTreeJson), "scryfall_id");
+		return pinnedIn(wireTreeOf(filterTreeJson), "scryfall_id");
 	} catch {
 		return null;
 	}
@@ -110,8 +142,10 @@ function exactNameIn(node: unknown): string | null {
 
 /** The collated exact name a filter tree requires of every row, or null. */
 export function pinnedExactName(filterTreeJson: string): string | null {
+	// Cheap before the parse: most trees carry no such leaf.
+	if (!filterTreeJson.includes('"ExactNameNode"')) return null;
 	try {
-		return exactNameIn(JSON.parse(filterTreeJson));
+		return exactNameIn(wireTreeOf(filterTreeJson));
 	} catch {
 		return null;
 	}

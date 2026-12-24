@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pinnedExactName, pinnedOracleId } from "../../src/engine/pinned-oracle";
+import { MAX_KEPT_TREE_CHARS, pinnedExactName, pinnedOracleId, wireTreeOf } from "../../src/engine/pinned-oracle";
 import { canonicalStringify, EMPTY_TAG_ALIASES, parseScryfallQueryWithDirectives } from "../../src/parser";
 import type { FilterValue } from "../../src/parser/nodes";
 import { applyExtrasGate } from "../../src/routes/extras-gate";
@@ -134,5 +134,49 @@ describe('a `!"Name"` query names its one required name (backlog n6)', () => {
 		expect(pinnedExactName(await wire('-!"Opt"'))).toBeNull();
 		expect(pinnedExactName(await wire("t:goblin"))).toBeNull();
 		expect(pinnedExactName("not json")).toBeNull();
+	});
+});
+
+describe("the parsed tree shared by one request's readers", () => {
+	test("is parsed once for the same text, and never answers for another", async () => {
+		const bolt = await wire('!"Lightning Bolt"');
+		const fire = await wire('!"Fireball"');
+		expect(wireTreeOf(bolt)).toBe(wireTreeOf(bolt));
+		for (let i = 0; i < 2; i++) {
+			expect(pinnedExactName(bolt)).toBe("lightningbolt");
+			expect(pinnedExactName(fire)).toBe("fireball");
+			expect(pinnedOracleId(bolt)).toBeNull();
+		}
+		expect(wireTreeOf(fire)).toEqual(JSON.parse(fire));
+	});
+
+	test("text that is not JSON throws, pins nothing, and leaves the last tree alone", async () => {
+		const bolt = await wire('!"Lightning Bolt"');
+		const tree = wireTreeOf(bolt);
+		const broken = '{"ExactNameNode" "oracle_id"';
+		expect(() => wireTreeOf(broken)).toThrow();
+		expect(pinnedExactName(broken)).toBeNull();
+		expect(pinnedOracleId(broken)).toBeNull();
+		expect(wireTreeOf(bolt)).toBe(tree);
+	});
+
+	test("empty text throws, on a fresh isolate as after a tree", async () => {
+		// A module of its own, so nothing has been parsed in it yet.
+		const url = "../../src/engine/pinned-oracle?fresh";
+		const fresh = (await import(url)) as { wireTreeOf: typeof wireTreeOf };
+		expect(() => fresh.wireTreeOf("")).toThrow();
+		fresh.wireTreeOf(await wire('!"Fireball"'));
+		expect(() => fresh.wireTreeOf("")).toThrow();
+	});
+
+	test("a tree past the size limit is answered and not kept", async () => {
+		const bolt = await wire('!"Lightning Bolt"');
+		const kept = wireTreeOf(bolt);
+		const words = Array.from({ length: 600 }, (_, i) => (i + 1296).toString(36)).join(" ");
+		const long = await wire(`!"Fireball" ${words}`);
+		expect(long.length).toBeGreaterThan(MAX_KEPT_TREE_CHARS);
+		expect(pinnedExactName(long)).toBe("fireball");
+		expect(wireTreeOf(long)).not.toBe(wireTreeOf(long));
+		expect(wireTreeOf(bolt)).toBe(kept);
 	});
 });
