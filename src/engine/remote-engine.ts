@@ -2,6 +2,7 @@
 // serving path: isolates parse and RPC here, never loading the store.
 
 import { decodeCollectionPacket } from "./collection-batch";
+import { GATHER_REPORT_HEADER, GatherAsk } from "./gather-telemetry";
 import {
 	adoptShardWidth,
 	currentShardWidth,
@@ -53,6 +54,8 @@ type Telemetry = {
 	/** Burst season: how long ago the region last ran two or more shards (search-engine-do.ts). */
 	wideAgoMs?: number;
 	wake?: EngineWake;
+	/** A measured gather's report (gather-telemetry.ts): for the log, never for the autoscaler. */
+	gatherReport?: string;
 };
 
 /** Structural stub type: the SearchEngine DO's RPC surface. The riders are
@@ -869,7 +872,13 @@ export const ENGINE_TELEMETRY_HEADERS = [
 	"x-shards",
 	"x-wide-ago-ms",
 	"x-gathered",
+	GATHER_REPORT_HEADER,
 ] as const;
+
+/** Times the call to the coordinator of a gather being measured; null for every other call. */
+function askFor(opts: EngineSearchOptions): GatherAsk | null {
+	return opts.measureGather === true ? new GatherAsk() : null;
+}
 
 export class RemoteEngine implements Engine {
 	/** n15: how many partitions this object's last gathered search page asked (its `x-gathered`
@@ -960,10 +969,17 @@ export class RemoteEngine implements Engine {
 	private async searchRpc<T extends object>(
 		method: string,
 		call: (stub: SearchEngineStub, reportedShards: number | undefined) => Promise<T & Telemetry>,
+		ask: GatherAsk | null = null,
 	): Promise<Omit<T, keyof Telemetry>> {
 		const rpcStart = Date.now();
-		const { value, from } = await this.read(method, call);
-		const { acquireMs, load, rate, shards, wideAgoMs, wake, ...result } = value;
+		const { value, from } = await (ask
+			? this.read(method, (stub, shards) => ask.send(() => call(stub, shards))).catch((err) => {
+					ask.failed(err);
+					throw err;
+				})
+			: this.read(method, call));
+		const { acquireMs, load, rate, shards, wideAgoMs, wake, gatherReport, ...result } = value;
+		ask?.answered(value, result, from === "hedge", gatherReport);
 		if (from === "primary") this.feedAutoscaler(rpcStart, { acquireMs, load, rate, shards, wideAgoMs, wake });
 		return result as Omit<T, keyof Telemetry>;
 	}
@@ -1058,6 +1074,15 @@ export class RemoteEngine implements Engine {
 		// never carries the flag, and neither does the last attempt after it.
 		const width = currentShardWidth(this.region);
 		const body = bodyWith(width, call === "cards2" && hedge !== undefined);
+		const ask = askFor(opts);
+		const page = (stub: SearchEngineStub, sent: string) => {
+			const call = () => pageAttempt(stub, sent, ENGINE_CALL_DEADLINE_MS);
+			return ask ? ask.send(call) : call();
+		};
+		const failed = (err: unknown): never => {
+			ask?.failed(err);
+			throw err;
+		};
 		let rpcStart = Date.now();
 		let shed = false;
 		const { value: res, from } = await hedgedCall(
@@ -1067,7 +1092,7 @@ export class RemoteEngine implements Engine {
 				for (let attempt = 0; ; attempt++) {
 					rpcStart = Date.now();
 					try {
-						return await pageAttempt(this.stub, body, ENGINE_CALL_DEADLINE_MS);
+						return await page(this.stub, body);
 					} catch (err) {
 						if (err instanceof EngineShedError) shed = true;
 						if (attempt >= ENGINE_CALL_ATTEMPTS - 1 || !isTransientEngineFailure(err) || abandoned()) throw err;
@@ -1080,7 +1105,7 @@ export class RemoteEngine implements Engine {
 			// A hedged GATHER ("cards2") re-runs the whole gather in the neighbour: its coordinator fans out
 			// to ITS siblings, so one hedge here also covers a sibling that is stuck behind this region's
 			// coordinator — and the answer is one region's complete page, never a mix of two.
-			hedge ? () => pageAttempt(hedge.connect(), bodyWith(undefined), ENGINE_CALL_DEADLINE_MS) : null,
+			hedge ? () => page(hedge.connect(), bodyWith(undefined)) : null,
 			{
 				region: this.region,
 				hedgeRegion: hedge?.region ?? "",
@@ -1094,13 +1119,13 @@ export class RemoteEngine implements Engine {
 		).catch(async (err) => {
 			// The coordinator shed this gather and the neighbour did not answer either: the coordinator
 			// is slow, not dead, so it is asked once more with no leave to refuse. A slow page, not a 500.
-			if (!shed) throw err;
+			if (!shed) return failed(err);
 			console.warn(
 				`[${this.region}] engine shed p${hedge?.partition ?? -1} page-gather: no answer elsewhere (${err}); asking ${this.region} again`,
 			);
 			rpcStart = Date.now();
 			return {
-				value: await pageAttempt(this.stub, bodyWith(width), ENGINE_CALL_DEADLINE_MS),
+				value: await page(this.stub, bodyWith(width)).catch(failed),
 				from: "primary" as const,
 			};
 		});
@@ -1127,6 +1152,7 @@ export class RemoteEngine implements Engine {
 		// at the edge. Body, status and every other header pass through untouched.
 		const out = new Response(res.body, res);
 		for (const name of ENGINE_TELEMETRY_HEADERS) out.headers.delete(name);
+		ask?.answered(res, out, from === "hedge", res.headers.get(GATHER_REPORT_HEADER));
 		return out;
 	}
 
@@ -1155,15 +1181,27 @@ export class RemoteEngine implements Engine {
 	// so the answer is still one region's, on one build.
 
 	gatherSearchAsObjects(opts: EngineSearchOptions): Promise<EngineSearchResult> {
-		return this.searchRpc("gatherSearchAsObjects", (stub, shards) => stub.gatherSearchAsObjects(opts, shards));
+		return this.searchRpc(
+			"gatherSearchAsObjects",
+			(stub, shards) => stub.gatherSearchAsObjects(opts, shards),
+			askFor(opts),
+		);
 	}
 
 	gatherSearchAsJson(opts: EngineSearchOptions, shape: ResultShape): Promise<EngineSerializedResult> {
-		return this.searchRpc("gatherSearchAsJson", (stub, shards) => stub.gatherSearchAsJson(opts, shape, shards));
+		return this.searchRpc(
+			"gatherSearchAsJson",
+			(stub, shards) => stub.gatherSearchAsJson(opts, shape, shards),
+			askFor(opts),
+		);
 	}
 
 	gatherScryfallSearch(opts: EngineSearchOptions, baseUrl: string): Promise<EngineSerializedResult> {
-		return this.searchRpc("gatherScryfallSearch", (stub, shards) => stub.gatherScryfallSearch(opts, baseUrl, shards));
+		return this.searchRpc(
+			"gatherScryfallSearch",
+			(stub, shards) => stub.gatherScryfallSearch(opts, baseUrl, shards),
+			askFor(opts),
+		);
 	}
 
 	private catalog() {
