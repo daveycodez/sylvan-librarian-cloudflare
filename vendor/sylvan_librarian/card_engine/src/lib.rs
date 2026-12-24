@@ -7177,6 +7177,8 @@ pub(crate) struct DivergentReading {
     /// (plain lowercase); empty for a card of more than two faces, which is searched as empty.
     pub(crate) oracle: Vec<String>,
     pub(crate) full_oracle: Vec<String>,
+    /// What a `~` stands for in each of those texts: the names of the face it is on.
+    pub(crate) self_names: Vec<Vec<String>>,
 }
 
 impl DivergentReadings {
@@ -7189,17 +7191,24 @@ impl DivergentReadings {
                 let Some(own) = data.cards[u32::from(*cid) as usize].divergent.first() else { return DivergentReading::default() };
                 let folded = str_at(&data.strings, u32::from(own.card_name_folded_id)).unwrap_or_default();
                 let lower = str_at(&data.strings, u32::from(own.card_name_id)).unwrap_or_default().to_lowercase();
-                let texts = |f: &dyn Fn(&str) -> String| -> Vec<String> {
-                    if own.faces.len() > 2 {
-                        return Vec::new();
-                    }
-                    own.faces.iter().filter_map(|face| str_at(&data.strings, u32::from(face.oracle_text_id)).map(f)).collect()
+                // (name, rules text) of each face that has one.
+                let faces: Vec<(&str, &str)> = if own.faces.len() > 2 {
+                    Vec::new()
+                } else {
+                    let text = |id: u32| str_at(&data.strings, id);
+                    own.faces
+                        .iter()
+                        .filter_map(|face| {
+                            Some((text(u32::from(face.card_name_id)).unwrap_or_default(), text(u32::from(face.oracle_text_id))?))
+                        })
+                        .collect()
                 };
                 DivergentReading {
                     collated: collate_name(folded),
                     lower,
-                    oracle: texts(&|raw| searchable_oracle_text(raw)),
-                    full_oracle: texts(&|raw| raw.to_lowercase()),
+                    oracle: faces.iter().map(|(_, raw)| searchable_oracle_text(raw)).collect(),
+                    full_oracle: faces.iter().map(|(_, raw)| raw.to_lowercase()).collect(),
+                    self_names: faces.iter().map(|(name, _)| filter::self_names_of(&name.to_lowercase())).collect(),
                 }
             })
             .collect();

@@ -5728,6 +5728,7 @@ mod tests {
     #[test]
     fn a_pinned_language_binds_its_regexes_to_its_own_printings() {
         let evil = format!("{}b", "a".repeat(60));
+        let evil_text = format!("{evil}c"); // not the name, which a `~` would stand for
         let mut one_en = annex_row("Blume", "oracle-one", "one-en", "en", 200.0);
         one_en["card_artist"] = json!(evil);
         one_en["type_line"] = json!("Blume");
@@ -5743,7 +5744,7 @@ mod tests {
         two_en["type_line"] = json!(evil);
         // Card one again, reversible: its own name and faces, on an English row only.
         let mut own_en = one_en.clone();
-        let face = json!({ "name": evil, "type_line": "Blume", "oracle_text": evil, "colors": ["R"] });
+        let face = json!({ "name": evil, "type_line": "Blume", "oracle_text": evil_text, "colors": ["R"] });
         own_en["card_name"] = json!(format!("{evil} // {evil}"));
         own_en["card_name_folded"] = own_en["card_name"].clone();
         own_en["scryfall_id"] = json!("one-own");
@@ -5755,15 +5756,15 @@ mod tests {
         let mut rows = vec![one_en.clone(), one_de, two_en, own_en];
         // The other way round: the CARD's name and text are the English printing's, and the one
         // German printing is reversible. In each printing space, one whose own text matches and one
-        // whose does not.
+        // whose does not. All four cards share a name, so nothing but the card itself tells them apart.
         for (i, (own, canonical)) in [("Blume", true), ("Blume", false), ("Zwei", true), ("Zwei", false)].into_iter().enumerate() {
             let mut en = one_en.clone();
-            en["card_name"] = json!(format!("{evil}{i}"));
+            en["card_name"] = json!(evil);
             en["card_name_folded"] = en["card_name"].clone();
             en["oracle_id"] = json!(format!("oracle-own-{i}"));
             en["scryfall_id"] = json!(format!("own-{i}-en"));
             en["illustration_id"] = json!(format!("own-{i}-en-art"));
-            en["oracle_text"] = json!(evil);
+            en["oracle_text"] = json!(evil_text);
             let mut de = en.clone();
             let face = json!({ "name": own, "type_line": "Blume", "oracle_text": own, "colors": ["R"] });
             de["card_name"] = json!(format!("{own} // {own}"));
@@ -5781,10 +5782,20 @@ mod tests {
         let store = build_store(&rows).1;
         assert_eq!(store.data().indexes.name_divergent.len(), 5, "the reversible printings print their own text");
 
-        let pattern = || value("RegexValueNode", "((?=a)a+)+(?!b)b|blume");
         // Of the five German printings, the two reversible ones that say "Zwei" miss by name and text.
-        for (attr, orig, hits) in [("card_artist", "artist", 5), ("card_types", "t", 5), ("card_name", "name", 3), ("oracle_text", "o", 3)] {
-            let leaf = || term(attr, orig, pattern());
+        const COSTLY: &str = "((?=a)a+)+(?!b)b|blume";
+        const COSTLY_SELF: &str = "((?=a)a+)+(?!b)b|^~";
+        for (attr, orig, pattern, hits) in [
+            ("card_artist", "artist", COSTLY, 5),
+            ("card_types", "t", COSTLY, 5),
+            ("card_name", "name", COSTLY, 3),
+            ("oracle_text", "o", COSTLY, 3),
+            ("oracle_text", "fo", COSTLY, 3),
+            // Every German text opens with its own face's name.
+            ("oracle_text", "o", COSTLY_SELF, 5),
+            ("oracle_text", "fo", COSTLY_SELF, 5),
+        ] {
+            let leaf = || term(attr, orig, value("RegexValueNode", pattern));
             for unique in ["card", "printing", "artwork"] {
                 let run = |tree: Value| store.query_value(&tree, &opts_with(unique, false));
                 for tree in [and_of(vec![leaf(), lang_filter("de")]), and_of(vec![and_of(vec![lang_filter("de"), leaf()])])] {
@@ -5798,6 +5809,51 @@ mod tests {
                     let err = run(and_of(vec![leaf(), language])).expect_err("an English text exhausts the budget");
                     assert_eq!(err.kind, EngineErrorKind::UnsupportedRegex, "{orig} {unique}: {}", err.msg);
                 }
+            }
+        }
+    }
+
+    /// A reversible printing's own faces answer `fo:/…/` and a `~` too, as they do `fo:word` and
+    /// `o:/…/`: with no language, with one pinned (where a backtracking pattern is asked of nothing
+    /// else, see `LangReach`), and over the annex. A `~` is the name of the face it is asked of.
+    #[test]
+    fn a_reversible_printing_answers_every_rules_regex_by_its_own_faces() {
+        let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+        plain["oracle_text"] = json!("Core attacks. (Often.)");
+        let mut own = plain.clone();
+        let face = json!({ "name": "Meld", "type_line": "Creature", "oracle_text": "Meld blocks. (Rarely.)", "colors": ["R"] });
+        own["card_name"] = json!("Meld // Meld");
+        own["card_name_folded"] = json!("meld // meld");
+        own["scryfall_id"] = json!("own");
+        own["illustration_id"] = json!("own-art");
+        own["card_layout"] = json!("reversible_card");
+        own["card_faces"] = json!([face, face]);
+        own["prefer_score"] = json!(10.0);
+        let store = build_store(&[plain, own]).1;
+        for (orig, pattern, names) in [
+            ("o", "^~ attacks", vec!["Core"]),
+            ("o", "^~ blocks", vec!["Meld // Meld"]),
+            ("o", "^core|meld", vec!["Core", "Meld // Meld"]),
+            ("fo", "often|always", vec!["Core"]),
+            ("fo", "rarely|never", vec!["Meld // Meld"]),
+            ("fo", "^~ blocks.*rarely", vec!["Meld // Meld"]),
+            ("o", "rarely|often", vec![]),
+        ] {
+            for pattern in [pattern.to_owned(), format!("(?=.)(?:{pattern})")] {
+                let leaf = || term("oracle_text", orig, value("RegexValueNode", &pattern));
+                let run = |tree: Value, multilingual: bool| {
+                    let opts = QueryOptions { fields: Some(vec!["name".to_owned()]), ..opts_with("printing", multilingual) };
+                    let out = store.query_value(&tree, &opts).expect("answered");
+                    out.rows.iter().map(|r| r["name"].as_str().expect("a name").to_owned()).collect::<Vec<_>>()
+                };
+                for (how, got) in [
+                    ("no language", run(leaf(), false)),
+                    ("lang:en", run(and_of(vec![leaf(), lang_filter("en")]), false)),
+                    ("multilingual", run(leaf(), true)),
+                ] {
+                    assert_eq!(got, names, "{orig}:/{pattern}/ {how}");
+                }
+                assert_eq!(run(not_of(leaf()), false).len(), 2 - names.len(), "-{orig}:/{pattern}/");
             }
         }
     }

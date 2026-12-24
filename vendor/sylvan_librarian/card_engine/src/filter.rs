@@ -1190,6 +1190,15 @@ fn regex_matches_face_split(regex: &CompiledRegex, field: TextField, s: &str) ->
     }
 }
 
+/// One face's text, `~` standing for `names` where the pattern has one.
+fn regex_matches_named(regex: &CompiledRegex, text: &str, names: &[String]) -> bool {
+    if !regex.has_self_reference() {
+        return regex.is_match(text);
+    }
+    let needles: Vec<&str> = names.iter().map(String::as_str).collect();
+    regex.is_match(&with_self_reference(text, &needles))
+}
+
 fn regex_matches_faces(
     regex: &CompiledRegex,
     field: TextField,
@@ -1208,8 +1217,7 @@ fn regex_matches_faces(
         if field_joins_faces(field) { s.split(FACE_TEXT_SEPARATOR).collect() } else { vec![s] };
     let per_face = face_self_names(card, strings, segments.len());
     for (segment, names) in segments.iter().zip(per_face.iter()) {
-        let needles: Vec<&str> = names.iter().map(String::as_str).collect();
-        if regex.is_match(&with_self_reference(segment, &needles)) {
+        if regex_matches_named(regex, segment, names) {
             return true;
         }
     }
@@ -1299,7 +1307,7 @@ const SELF_REF_NON_ALIASING_NAMES: &[&str] =
 /// as printed never appears in the text at all — and `!"A-Blood Artist" o:/~/` is 1 on
 /// api.scryfall.com (2026-08-28). It is not a rounding error either: `name:/^a-/ o:/~/` is 138
 /// there, against a corpus-wide `o:/~/` gap of 144 before this line existed.
-fn self_names_of(name_lower: &str) -> Vec<String> {
+pub(crate) fn self_names_of(name_lower: &str) -> Vec<String> {
     if SELF_REF_NON_ALIASING_NAMES.contains(&name_lower) {
         return Vec::new();
     }
@@ -1857,8 +1865,8 @@ pub(crate) enum FilterExpr {
     /// the card, which is right for the other 38,555 cards and for every printing of these 72 but
     /// the reversible one.
     ///
-    /// `name_ids` are the `card_name_id`s of the cards the graft is for, sorted — the same key
-    /// `NameMatch` is addressed by — and `cids` those cards' ids, sorted, for narrowing. A printing
+    /// `oracle_ids` are those of the cards the graft is for, sorted, and `cids` the same cards'
+    /// ids, sorted, for narrowing. Not names: two cards can share one, and answer differently. A printing
     /// is in the set iff its card is named here AND it prints the card's divergent record, which is
     /// `divergent_of`. At CARD level the leaf is PrintingDep for a named card and False for every
     /// other, so a tree it sits in settles at card level for the 38,555 cards that have nothing to
@@ -1869,7 +1877,7 @@ pub(crate) enum FilterExpr {
     /// the seam of a joined name, an anchored regex, or a rules text the reversible printing
     /// copied from its front face. Every other query's tree is byte-identical to what it was.
     PrintsOwnIn {
-        name_ids: Vec<u32>,
+        oracle_ids: Vec<u128>,
         cids: Vec<u32>,
     },
 
@@ -2298,7 +2306,7 @@ pub(crate) fn verify_cost_tier(f: &FilterExpr) -> u32 {
         FilterExpr::LorePrinting { .. } => TEXT_SCAN_NS100,
         // One length read on the card, and a layout compare on the 71 cards that pass it.
         FilterExpr::PrintsOwnFaces => MASK_COMPARE_NS100,
-        // A binary search of at most 72 name ids on the card, and a layout compare on the hits.
+        // A binary search of at most 72 oracle ids on the card, and a layout compare on the hits.
         FilterExpr::PrintsOwnIn { .. } => MASK_COMPARE_NS100,
         // A few field reads on the card and its faces.
         FilterExpr::FaceStatCmpFalse { .. } => MASK_COMPARE_NS100,
@@ -3399,8 +3407,8 @@ impl FilterExpr {
     /// evaluated for a printing that prints its own. That is why the `Not` comes first: the widened
     /// driver evaluates an `And` in the order written, and stops at the first False.
     ///
-    /// Regexes with a `~` are left alone (the alias is a card's own face name, bound per card
-    /// elsewhere), and `o:` on a face-count over two is searched as empty on both sides, as the
+    /// A `~` stands for the names of the face whose text it is asked of, on the printing's faces as
+    /// on the card's (`regex_matches_faces`). And `o:` on a face-count over two is searched as empty on both sides, as the
     /// card's own column is.
     pub(crate) fn bind_divergent_text<'a>(
         &mut self,
@@ -3436,11 +3444,10 @@ impl FilterExpr {
                     | TextSearchField::FullOracleTextLower),
                 word,
             } => Reading::Contains(*field, word.as_str()),
-            FilterExpr::TextRegex { field: field @ (TextField::NameLower | TextField::OracleTextLower), regex }
-                if !regex.has_self_reference() =>
-            {
-                Reading::Regex(*field, regex)
-            }
+            FilterExpr::TextRegex {
+                field: field @ (TextField::NameLower | TextField::OracleTextLower | TextField::FullOracleTextLower),
+                regex,
+            } => Reading::Regex(*field, regex),
             _ => return,
         };
         let readings = readings();
@@ -3478,9 +3485,9 @@ impl FilterExpr {
         }
         // Under a reach, a regex takes the printing's word and never reads the card's (see above).
         let own_only = reach.is_some() && matches!(reading, Reading::Regex(..));
-        // (the card's `card_name_id`, card id) for every card the two readings disagree on.
-        let mut gain: Vec<(u32, u32)> = Vec::new();
-        let mut lose: Vec<(u32, u32)> = Vec::new();
+        // (the card's oracle id, card id) for every card the two readings disagree on.
+        let mut gain: Vec<(u128, u32)> = Vec::new();
+        let mut lose: Vec<(u128, u32)> = Vec::new();
         for i in if all { (0..readings.items.len()).collect::<Vec<_>>() } else { only } {
             let (cid, own) = (u32::from(divergent[i]), &readings.items[i]);
             // A reading only this card's other languages print decides no row of the pinned one.
@@ -3511,13 +3518,18 @@ impl FilterExpr {
                         faces.iter().any(|t| t.contains(word)),
                     )
                 }
-                Reading::Regex(field, regex) => (
-                    card_text(TextSearchField::OracleTextLower)
-                        .is_some_and(|s| own_only || regex_matches_face_split(regex, *field, s)),
-                    own.oracle.iter().any(|t| regex.is_match(t)),
-                ),
+                Reading::Regex(field, regex) => {
+                    let (search, faces) = match field {
+                        TextField::FullOracleTextLower => (TextSearchField::FullOracleTextLower, &own.full_oracle),
+                        _ => (TextSearchField::OracleTextLower, &own.oracle),
+                    };
+                    (
+                        card_text(search).is_some_and(|s| own_only || regex_matches_faces(regex, *field, s, card, strings)),
+                        faces.iter().zip(&own.self_names).any(|(t, names)| regex_matches_named(regex, t, names)),
+                    )
+                }
             };
-            let key = (u32::from(card.card_name_id), cid);
+            let key = (u128::from(card.oracle_id), cid);
             match (card_hit, own_hit) {
                 (false, true) => gain.push(key),
                 (true, false) => lose.push(key),
@@ -3531,13 +3543,12 @@ impl FilterExpr {
         if gain.is_empty() && lose.is_empty() {
             return;
         }
-        let set = |pairs: &[(u32, u32)]| {
-            let mut name_ids: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+        let set = |pairs: &[(u128, u32)]| {
+            let mut oracle_ids: Vec<u128> = pairs.iter().map(|p| p.0).collect();
             let mut cids: Vec<u32> = pairs.iter().map(|p| p.1).collect();
-            name_ids.sort_unstable();
-            name_ids.dedup();
+            oracle_ids.sort_unstable();
             cids.sort_unstable();
-            FilterExpr::PrintsOwnIn { name_ids, cids }
+            FilterExpr::PrintsOwnIn { oracle_ids, cids }
         };
         let mut tree = std::mem::replace(self, FilterExpr::True);
         if !lose.is_empty() {
@@ -4239,8 +4250,8 @@ impl FilterExpr {
                 tri_bool(crate::divergent_of(card, p).is_some())
             }
 
-            FilterExpr::PrintsOwnIn { name_ids, .. } => {
-                if name_ids.binary_search(&u32::from(card.card_name_id)).is_err() {
+            FilterExpr::PrintsOwnIn { oracle_ids, .. } => {
+                if oracle_ids.binary_search(&u128::from(card.oracle_id)).is_err() {
                     return Tri::False;
                 }
                 match printing {

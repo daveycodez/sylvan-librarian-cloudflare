@@ -1,8 +1,8 @@
 {
-	"source_hash": "49a7ef2c06fae916fffe65972dd1c64cecfa0ada52019056cfa21bfd8352c2c6",
+	"source_hash": "b0631da7f520cffc32adac2b34b7999c4a7868304ac82c03a8169060440d7aca",
 	"archive_format_version": 2026101004,
 	"blob_hashes": {
-		"engine/wasm/pkg/sylvan_engine_wasm_bg.wasm": "6a56ab9d235febcee2a9e93f39d3381bc8084d9a8c4721d8d303b69a44995f05",
-		"engine/wasm-import/pkg/sylvan_wasm_import.wasm": "d9cc56e5726ec76702c57d2c063798bf4720bf70b7e712e0932eb0204830ef20"
+		"engine/wasm/pkg/sylvan_engine_wasm_bg.wasm": "f7bd91c631915baccc0a8a8a3e92a137bd1da10dbde4af4188a1b235a44ea2ee",
+		"engine/wasm-import/pkg/sylvan_wasm_import.wasm": "bdd5a2fba666a12b2099a71427e3c4cf6b7d84fd500a22d87b7a6b0e4cec1335"
 	}
 }
