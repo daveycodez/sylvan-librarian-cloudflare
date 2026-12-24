@@ -39,6 +39,7 @@
 
 import type { PartitionClient, RowShaping, SearchKeysReply } from "./gather";
 import type { SiblingCallTiming } from "./gather-health";
+import type { GroupMeasure } from "./gather-telemetry";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
 import type { EngineSearchOptions } from "./types";
 
@@ -79,6 +80,8 @@ export type GroupedKeys =
 /** What searchKeysGroup returns. */
 export interface SearchKeysGroupReply {
 	calls: GroupedKeys[];
+	/** What the second invocation measured of its own calls, when the gather is measured. */
+	measure?: GroupMeasure;
 }
 
 /** One grouped sibling's reply, for a group that need not be waited for whole (warm-split.ts); undefined

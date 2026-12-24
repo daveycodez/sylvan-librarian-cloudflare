@@ -3,6 +3,7 @@
 // engine-error deviation (loud 500 instead of upstream's SQL fallback).
 
 import { describe, expect, test } from "bun:test";
+import { GatherAsk } from "../../src/engine/gather-telemetry";
 import { MAX_QUERY_UTF8_BYTES, QUERY_TOO_LONG_MESSAGE } from "../../src/parser";
 import { paginationCeiling, searchShapeLine } from "../../src/routes/search";
 import { FakeEngine, FakeParseError, installFakeParser, json, makeCtx, testDispatch, useFakeParser } from "./harness";
@@ -387,6 +388,30 @@ describe("search shape line (one per engine search, values-free)", () => {
 			expect.stringMatching(/ total=- status=error$/),
 		]);
 		expect(await capture(() => testDispatch(makeCtx(), "/search?q=PARSE_FAIL(("))).toEqual([]);
+	});
+
+	test("a sampled gather's measurements end the line, answered or failed", async () => {
+		const engine = new FakeEngine();
+		const real = engine.searchCardsAsJson.bind(engine);
+		engine.searchCardsAsJson = async (...args) => {
+			const ask = new GatherAsk();
+			try {
+				const result = await ask.send(() => real(...args));
+				ask.answered(result, result, false, "v=1 total=40");
+				return result;
+			} catch (err) {
+				ask.failed(err);
+				throw err;
+			}
+		};
+		const suffix = (end: string) => new RegExp(` gather\\[rpc=\\S+ ask=\\d+ sends=1 neighbour=0 moved=0 ${end}\\]$`);
+		expect(await capture(() => testDispatch(makeCtx({ engine }), "/search?q=elf"))).toEqual([
+			expect.stringMatching(suffix("v=1 total=40")),
+		]);
+		engine.searchError = new Error("wasm trap");
+		expect(await capture(() => testDispatch(makeCtx({ engine }), "/search?q=elf"))).toEqual([
+			expect.stringMatching(suffix("failed")),
+		]);
 	});
 
 	test("limit=None is spelled none, not the engine's million", () => {

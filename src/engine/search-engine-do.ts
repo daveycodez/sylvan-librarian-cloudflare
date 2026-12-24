@@ -77,6 +77,7 @@ import {
 	type SearchKeysReply,
 } from "./gather";
 import { gatherHealthOf, type SiblingCallTiming, SLOW_GATHER_LOG_MS, slowGatherLine, stallOf } from "./gather-health";
+import { CallTally, GATHER_REPORT_HEADER, GatherMeter } from "./gather-telemetry";
 import { nameReplySettles } from "./name-settle";
 import { probePlacement } from "./placement";
 import { ENGINE_SHED_ERROR, SIBLING_CALL_DEADLINE_MS, siblingCall, withDeadline } from "./remote-engine";
@@ -173,6 +174,8 @@ interface SearchTelemetry {
 	wideAgoMs?: number;
 	/** Present only on a call that found no store loaded here — see EngineWake. */
 	wake?: EngineWake;
+	/** What a measured gather reports of itself (gather-telemetry.ts); absent from every other reply. */
+	gatherReport?: string;
 }
 
 /**
@@ -244,6 +247,11 @@ function vouchedOpts(opts: EngineSearchOptions, reportedShards: unknown): Engine
 	const { vouchedBuild: _theirs, ...plain } = opts;
 	const build = vouchedBuildOf(reportedShards);
 	return build === undefined ? plain : { ...plain, vouchedBuild: build };
+}
+
+/** A measured gather's report as a rider; nothing at all for the rest. */
+function reportOf({ gatherReport }: { gatherReport?: string }): { gatherReport?: string } {
+	return gatherReport === undefined ? {} : { gatherReport };
 }
 
 export class SearchEngine extends DurableObject<Env> {
@@ -521,6 +529,7 @@ export class SearchEngine extends DurableObject<Env> {
 			// n15: how many partitions the gather asked (the names index can make it fewer than N, or
 			// none). For the route's log line; RemoteEngine strips it with the riders.
 			...(result.gathered === undefined ? {} : { "x-gathered": String(result.gathered) }),
+			...(result.gatherReport === undefined ? {} : { [GATHER_REPORT_HEADER]: result.gatherReport }),
 		};
 		const envelope = body.envelope;
 		if (envelope === undefined) {
@@ -1027,6 +1036,8 @@ export class SearchEngine extends DurableObject<Env> {
 		// Date.now() advances only across I/O in Workers, which is what a load spends; a warm
 		// object reports 0.
 		const acquireStart = Date.now();
+		// Asked before the acquisition, which is what makes it an answer (SearchKeysReply.warm).
+		const warm = opts.measureGather === true ? tryGetLoadedEngine(this.label) !== null : undefined;
 		// What the gather's router vouched, passed on by its coordinator (store-vouch.ts).
 		await this.engine(opts.vouchedBuild);
 		const acquireMs = Date.now() - acquireStart;
@@ -1038,6 +1049,7 @@ export class SearchEngine extends DurableObject<Env> {
 			sortKeyVersion: ops.sortKeyVersion(),
 			shape: shaping.shape,
 			acquireMs,
+			...(warm === undefined ? {} : { warm }),
 		};
 	}
 
@@ -1064,9 +1076,20 @@ export class SearchEngine extends DurableObject<Env> {
 	 * so. WITHOUT it — a coordinator still on the previous build — the reply is
 	 * the JSON array of row objects that build parses, and carries no `shape`
 	 * key at all: "present" must mean "framed", exactly.
+	 *
+	 * `measure` comes from a measured gather's coordinator alone: the reply then says what this
+	 * object's store was before the call, and what loading it took (gather-telemetry.ts).
 	 */
-	async fetchRows(vpids: number[], fields: string[], storeKey: string, shaping?: RowShaping): Promise<FetchRowsReply> {
+	async fetchRows(
+		vpids: number[],
+		fields: string[],
+		storeKey: string,
+		shaping?: RowShaping,
+		measure?: boolean,
+	): Promise<FetchRowsReply> {
+		const before = measure === true ? { at: Date.now(), warm: tryGetLoadedEngine(this.label) !== null } : null;
 		await this.engine();
+		const acquired = before === null ? {} : { warm: before.warm, acquireMs: Date.now() - before.at };
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
 		if (ops.storeKey !== storeKey) {
@@ -1075,7 +1098,7 @@ export class SearchEngine extends DurableObject<Env> {
 		if (shaping === undefined) {
 			return { rowsBytes: joinJsonArray(decodeRowPacket(ops.fetchRows(vpids, fields, ROWS_SHAPING))) };
 		}
-		return { rowsBytes: ops.fetchRows(vpids, fields, shaping), shape: shaping.shape };
+		return { rowsBytes: ops.fetchRows(vpids, fields, shaping), shape: shaping.shape, ...acquired };
 	}
 
 	/** One client per partition: this object's own store served locally, every
@@ -1093,9 +1116,15 @@ export class SearchEngine extends DurableObject<Env> {
 		// for both phases of the gather these clients serve (and for a split gather's call to its
 		// own second invocation, which is passed the same one: see fullGatherClients).
 		limiter: SiblingLimiter = new SiblingLimiter(this.siblingLoad),
+		/** Counts these clients' calls when the gather is measured; null and nothing below is. */
+		tally: CallTally | null = null,
 		// What the gather has learnt so far: a warm split links its two invocations' (warm-split.ts).
 		evidence: GatherEvidence = new GatherEvidence(),
 	): PartitionClient[] {
+		const counted = <S, R>(rpc: (stub: S) => Promise<R>) => tally?.counted(rpc) ?? rpc;
+		const sent = <S, R>(rpc: (stub: S) => Promise<R>) => tally?.sent(rpc) ?? rpc;
+		// fetchRows' last argument, which an unmeasured call does not have at all.
+		const measure: [] | [true] = tally ? [true] : [];
 		// x53: a call still out when its phase's other calls have long answered is sent once more —
 		// see sibling-hedge.ts. One phase per method: the calls judged against each other.
 		const phases = { searchKeys: new HedgePhase(Date.now, evidence.keys), fetchRows: new HedgePhase() };
@@ -1110,7 +1139,13 @@ export class SearchEngine extends DurableObject<Env> {
 		};
 		type SiblingStub = {
 			searchKeys(opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping): Promise<SearchKeysReply>;
-			fetchRows(vpids: number[], fields: string[], storeKey: string, shaping: RowShaping): Promise<FetchRowsReply>;
+			fetchRows(
+				vpids: number[],
+				fields: string[],
+				storeKey: string,
+				shaping: RowShaping,
+				measure?: boolean,
+			): Promise<FetchRowsReply>;
 			notifyPublish(manifest?: StoreManifest): Promise<{ swapped: boolean; shards: number }>;
 		};
 		/**
@@ -1168,9 +1203,10 @@ export class SearchEngine extends DurableObject<Env> {
 			acquireMsOf: (reply: R) => number,
 			hedging: { cross: () => CrossTarget<R> | null; heard?: (reply: R) => void } | null,
 		): Promise<R> => {
+			const measured = tally?.call(partition, method);
 			const call = await phases[method].run(
 				send,
-				(task) => limiter.run(task),
+				(task) => limiter.run(task, false, measured?.started),
 				hedging === null
 					? { scheduleHedge: (task) => limiter.run(task, true) }
 					: {
@@ -1195,6 +1231,7 @@ export class SearchEngine extends DurableObject<Env> {
 			if (!call.ok && call.error instanceof CallNotWantedError) throw call.error;
 			const acquireMs = call.ok ? acquireMsOf(call.value) : 0;
 			const { hedge } = call;
+			measured?.settled(call.ok, call.ms, hedge);
 			// Neither is learnt from a call nobody was waiting for by then (HedgeEvidence.end): the one that
 			// replaced it teaches the same thing, and one late sibling must not count twice. (That a sibling
 			// ANSWERED is learnt whenever it does, above: it is as true of a call nobody waits for.)
@@ -1226,10 +1263,11 @@ export class SearchEngine extends DurableObject<Env> {
 				// move bytes it already holds. Asking for none keeps that work off the local path
 				// and leaves those page slots to the (free, local) fetchRows call.
 				return {
+					who: { partition: p, local: true },
 					searchKeys: (opts: EngineSearchOptions, _inlineRows: number, shaping: RowShaping) =>
 						this.searchKeys(opts, 0, shaping),
 					fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) =>
-						this.fetchRows(vpids, fields, storeKey, shaping),
+						this.fetchRows(vpids, fields, storeKey, shaping, ...measure),
 					// The gather's straggler remedy, on this object: the same KV-manifest refresh a
 					// publish notify performs, minus the manifest in hand.
 					refresh: async () => {
@@ -1247,17 +1285,18 @@ export class SearchEngine extends DurableObject<Env> {
 			};
 			const stub = connect();
 			return {
+				who: { partition: p, local: false },
 				searchKeys: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping) => {
 					const keys = (s: SiblingStub) => s.searchKeys(opts, inlineRows, shaping);
 					return timed(
 						p,
 						"searchKeys",
-						() => siblingCall(`partition-${p} searchKeys`, connect, keys, where, () => !evidence.keys.over),
+						() => siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where, () => !evidence.keys.over),
 						(reply) => reply.acquireMs ?? 0,
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
 							// region's answers are pinned to, in the shape asked — see PhaseBuild.
-							cross: neighbourCall(p, `partition-${p} searchKeys`, keys, (reply) =>
+							cross: neighbourCall(p, `partition-${p} searchKeys`, sent(keys), (reply) =>
 								reply.shape !== shaping.shape
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
 									: evidence.refuse(reply, ownBuild()),
@@ -1267,11 +1306,11 @@ export class SearchEngine extends DurableObject<Env> {
 					);
 				},
 				fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) => {
-					const rows = (s: SiblingStub) => s.fetchRows(vpids, fields, storeKey, shaping);
-					const here = () => siblingCall(`partition-${p} fetchRows`, connect, rows, where);
+					const rows = (s: SiblingStub) => s.fetchRows(vpids, fields, storeKey, shaping, ...measure);
+					const here = () => siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where);
 					// `storeKey` is the archive phase 1 pinned, and an object holding any other refuses
 					// the call itself — so the neighbour's rows are that archive's rows or an error.
-					const cross = neighbourCall(p, `partition-${p} fetchRows`, rows, (reply) =>
+					const cross = neighbourCall(p, `partition-${p} fetchRows`, sent(rows), (reply) =>
 						reply.shape === shaping.shape ? null : `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`,
 					);
 					// The keys were the neighbour's because this region's sibling was not answering, so
@@ -1310,9 +1349,14 @@ export class SearchEngine extends DurableObject<Env> {
 	 * second invocation (searchKeysGroup), which has six calls of its own to send them with. That
 	 * call takes a slot of THIS gather's limiter like any sibling call; nothing else changes.
 	 */
-	private fullGatherClients(width: number, trace: SiblingCallTiming[], cold: StoreManifest | null): PartitionClient[] {
+	private fullGatherClients(
+		width: number,
+		trace: SiblingCallTiming[],
+		cold: StoreManifest | null,
+		tally: CallTally | null,
+	): PartitionClient[] {
 		const limiter = new SiblingLimiter(this.siblingLoad);
-		const clients = this.partitionClients(width, trace, cold, limiter);
+		const clients = this.partitionClients(width, trace, cold, limiter, tally);
 		// Only a COLD coordinator splits (`cold` is the manifest it found with no store loaded): it was
 		// idle long enough to be evicted, and every full gather asks every partition, so its siblings
 		// most likely were too. A warm coordinator's memory says little about siblings it has only been
@@ -1340,22 +1384,28 @@ export class SearchEngine extends DurableObject<Env> {
 		return splitClients(
 			clients,
 			plan.grouped,
-			(opts, inlineRows, shaping) =>
-				limiter.run(() =>
-					// The shape and base URL alone: a gather's shaping also carries its `reshape` function,
-					// which a partition never reads (store.ts queryKeys) and an RPC would turn into a stub.
-					siblingCall(`grouped searchKeys (${plan.grouped.join(",")})`, connect, (self) =>
-						self.searchKeysGroup(
-							opts,
-							inlineRows,
-							{ shape: shaping.shape, baseUrl: shaping.baseUrl },
-							plan.grouped,
-							width,
-						),
-					),
-				),
+			(opts, inlineRows, shaping) => {
+				// The shape and base URL alone: a gather's shaping also carries its `reshape` function,
+				// which a partition never reads (store.ts queryKeys) and an RPC would turn into a stub.
+				const group = (self: SelfStub) =>
+					self.searchKeysGroup(
+						opts,
+						inlineRows,
+						{ shape: shaping.shape, baseUrl: shaping.baseUrl },
+						plan.grouped,
+						width,
+					);
+				const relay = tally?.relayCall(group);
+				const reply = limiter.run(
+					() => siblingCall(`grouped searchKeys (${plan.grouped.join(",")})`, connect, relay?.rpc ?? group),
+					false,
+					relay?.started,
+				);
+				return relay ? reply.then(relay.answered) : reply;
+			},
 			(entry) => {
 				if (entry.timing) trace.push(entry.timing);
+				if (entry.ok) tally?.relayed(entry.partition, entry.reply.packed.byteLength);
 			},
 		);
 	}
@@ -1367,6 +1417,7 @@ export class SearchEngine extends DurableObject<Env> {
 	private warmTrial(
 		width: number,
 		trace: SiblingCallTiming[],
+		tally: CallTally | null,
 	): { clients: PartitionClient[]; end: (answered: boolean) => void } | null {
 		const plan = warmSplitPlan(width, parseEngineName(this.label)?.partition);
 		const arm = plan === null ? null : warmSplitArm(this.env);
@@ -1381,24 +1432,30 @@ export class SearchEngine extends DurableObject<Env> {
 		const evidence = new GatherEvidence(width - 1);
 		const split = () =>
 			splitClients(
-				this.partitionClients(width, trace, null, limiter, evidence),
+				this.partitionClients(width, trace, null, limiter, tally, evidence),
 				plan.grouped,
 				(opts, inlineRows, shaping) => {
 					const half = evidence.half();
-					group = new GroupCall(this.groupDesk, half, (ticket, signal) =>
-						limiter.run(() =>
-							withDeadline(
+					group = new GroupCall(this.groupDesk, half, (ticket, signal) => {
+						const ask = async () => {
+							await withDeadline(
 								ownStub(this.env, this.ctx.id).fetch(`https://engine${GROUP_PATH}${ticket}`, {
 									method: "POST",
 									signal,
 								}),
 								SIBLING_CALL_DEADLINE_MS,
 								`grouped searchKeys (${plan.grouped.join(",")})`,
-							),
-						),
-					);
+							);
+							return {};
+						};
+						// Measured, the call is the relay; its siblings' calls are counted by `tally` itself,
+						// which the second invocation shares, so the relay brings back neither counts nor bytes.
+						const relay = tally?.relayCall(ask);
+						const reply = limiter.run(() => (relay ? relay.rpc(null) : ask()), false, relay?.started);
+						return relay ? reply.then(relay.answered) : reply;
+					});
 					return group.entries((publish) =>
-						this.askGroup(opts, inlineRows, shaping, plan.grouped, width, half, publish),
+						this.askGroup(opts, inlineRows, shaping, plan.grouped, width, tally, half, publish),
 					);
 				},
 				(entry) => {
@@ -1406,7 +1463,7 @@ export class SearchEngine extends DurableObject<Env> {
 					if (entry.ok && entry.timing?.hedge?.cross?.won) evidence.keysFromNeighbour.add(entry.partition);
 				},
 			);
-		const clients = arm === "split" ? split() : this.partitionClients(width, trace, null, limiter);
+		const clients = arm === "split" ? split() : this.partitionClients(width, trace, null, limiter, tally);
 		return {
 			clients,
 			end: (answered) => {
@@ -1442,7 +1499,9 @@ export class SearchEngine extends DurableObject<Env> {
 		partitions: number[],
 		width: number,
 	): Promise<SearchKeysGroupReply> {
-		return { calls: await this.askGroup(opts, inlineRows, shaping, partitions, width) };
+		const tally = opts.measureGather === true ? new CallTally() : null;
+		const calls = await this.askGroup(opts, inlineRows, shaping, partitions, width, tally);
+		return { calls, ...(tally ? { measure: tally.groupMeasure() } : {}) };
 	}
 
 	/** Both splits' second half. A warm one's `evidence` is linked to its coordinator's, and `publish`
@@ -1453,6 +1512,7 @@ export class SearchEngine extends DurableObject<Env> {
 		shaping: RowShaping,
 		partitions: number[],
 		width: number,
+		tally: CallTally | null,
 		evidence?: GatherEvidence,
 		publish?: (entry: GroupedKeys) => void,
 	): Promise<GroupedKeys[]> {
@@ -1464,7 +1524,7 @@ export class SearchEngine extends DurableObject<Env> {
 			);
 		}
 		const trace: SiblingCallTiming[] = [];
-		const clients = this.partitionClients(width, trace, manifest, undefined, evidence);
+		const clients = this.partitionClients(width, trace, manifest, undefined, tally, evidence);
 		return Promise.all(
 			partitions.map(async (partition): Promise<GroupedKeys> => {
 				const timing = () => trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;
@@ -1497,13 +1557,15 @@ export class SearchEngine extends DurableObject<Env> {
 	private async gatherRun(
 		listedOpts: EngineSearchOptions,
 		shaping: GatherShaping,
-	): Promise<GatheredPage & { gathered: number }> {
+	): Promise<GatheredPage & { gathered: number; gatherReport?: string }> {
 		const trace: SiblingCallTiming[] = [];
 		const started = Date.now();
+		const meter = listedOpts.measureGather === true ? new GatherMeter(tryGetLoadedEngine(this.label) !== null) : null;
 		if (isolateFirstGatherAt === 0) isolateFirstGatherAt = started;
 		this.inFlightGathers += 1;
 		try {
-			return await this.gatherPasses(listedOpts, shaping, trace);
+			const page = await this.gatherPasses(listedOpts, shaping, trace, meter);
+			return meter ? { ...page, gatherReport: meter.report() } : page;
 		} finally {
 			this.inFlightGathers -= 1;
 			this.noteGather(trace, started);
@@ -1549,22 +1611,24 @@ export class SearchEngine extends DurableObject<Env> {
 		listedOpts: EngineSearchOptions,
 		shaping: GatherShaping,
 		trace: SiblingCallTiming[],
+		meter: GatherMeter | null,
 	): Promise<GatheredPage & { gathered: number }> {
-		const listed = await this.gatherListed(listedOpts, shaping, trace);
+		const listed = await this.gatherListed(listedOpts, shaping, trace, meter);
 		if (listed !== null) return listed;
 		const { gatherPartitions: _, ...opts } = listedOpts;
-		const named = await this.gatherNamed(opts, shaping, trace);
+		const named = await this.gatherNamed(opts, shaping, trace, meter);
 		if (named !== null) return named;
-		const { width, manifest } = await this.gatherWidth();
+		const { width, manifest } = await this.gatherWidth(meter);
 		// Nothing awaits between this and the fan-out below: the growth must land before any
 		// sibling call is issued, not merely before the load (see reserveOwnStore).
 		if (manifest) this.reserveOwnStore(manifest, width);
 		// Warm (`manifest` is null) and page one: in the split trial, when it is on.
-		const trial = manifest === null && opts.offset === 0 ? this.warmTrial(width, trace) : null;
+		const tally = meter?.tally ?? null;
+		const trial = manifest === null && opts.offset === 0 ? this.warmTrial(width, trace, tally) : null;
 		let answered = false;
 		try {
-			const clients = trial?.clients ?? this.fullGatherClients(width, trace, manifest);
-			const page = await this.gatherEvery(clients, width, opts, shaping, trace);
+			const clients = trial?.clients ?? this.fullGatherClients(width, trace, manifest, tally);
+			const page = await this.gatherEvery(clients, width, opts, shaping, trace, meter);
 			answered = true;
 			return page;
 		} finally {
@@ -1579,10 +1643,11 @@ export class SearchEngine extends DurableObject<Env> {
 		opts: EngineSearchOptions,
 		shaping: GatherShaping,
 		trace: SiblingCallTiming[],
+		meter: GatherMeter | null,
 	): Promise<GatheredPage & { gathered: number }> {
-		let page = await runTwoPhase(clients, opts, shaping);
+		let page = await runTwoPhase(clients, opts, shaping, undefined, meter);
 		// Free when the fan-out included this partition, which it always does at a correct width.
-		await this.engine();
+		await this.engineForGather(meter);
 		const loaded = currentManifest(this.label);
 		if (!loaded || !isPartitionedManifest(loaded)) {
 			rethrowForRpc(
@@ -1598,7 +1663,8 @@ export class SearchEngine extends DurableObject<Env> {
 			console.warn(
 				`[${this.label}] gathered across ${width} partitions but loaded a ${loadedWidth}-wide store; re-running`,
 			);
-			const again = await runTwoPhase(this.partitionClients(loadedWidth, trace), opts, shaping);
+			const wider = this.partitionClients(loadedWidth, trace, null, undefined, meter?.tally);
+			const again = await runTwoPhase(wider, opts, shaping, undefined, meter);
 			page = { ...again, acquireMs: Math.max(page.acquireMs, again.acquireMs) };
 			return { ...page, gathered: loadedWidth };
 		}
@@ -1619,6 +1685,7 @@ export class SearchEngine extends DurableObject<Env> {
 		opts: EngineSearchOptions,
 		shaping: GatherShaping,
 		trace: SiblingCallTiming[],
+		meter: GatherMeter | null,
 	): Promise<(GatheredPage & { gathered: number }) | null> {
 		const list = opts.gatherPartitions;
 		if (list === undefined) return null;
@@ -1632,9 +1699,9 @@ export class SearchEngine extends DurableObject<Env> {
 		// would refuse to load): the list means nothing here, so do not spend a round on it.
 		const loaded = currentManifest(this.label);
 		if (loaded && String(loaded.built_at ?? "") !== list.build) return null;
-		const { width, manifest } = await this.gatherWidth();
+		const { width, manifest } = await this.gatherWidth(meter);
 		if ((partitions[partitions.length - 1] as number) >= width) return null;
-		const clients = this.partitionClients(width, trace, manifest);
+		const clients = this.partitionClients(width, trace, manifest, undefined, meter?.tally);
 		// x23, as in gatherRun: a cold coordinator that is one of the listed partitions grows its
 		// memory for its own store BEFORE the fan-out, so no sibling call is still connecting when
 		// the load allocates. Nothing awaits between this and runTwoPhase.
@@ -1644,6 +1711,8 @@ export class SearchEngine extends DurableObject<Env> {
 			partitions.map((p) => clients[p] as PartitionClient),
 			rest,
 			shaping,
+			undefined,
+			meter,
 		);
 		if (page.builtAt !== list.build) {
 			console.warn(
@@ -1678,17 +1747,17 @@ export class SearchEngine extends DurableObject<Env> {
 		opts: EngineSearchOptions,
 		shaping: GatherShaping,
 		trace: SiblingCallTiming[],
+		meter: GatherMeter | null,
 	): Promise<(GatheredPage & { gathered: number }) | null> {
 		const builtAt = opts.namesBuild;
 		// Plainly not a name query: gather at once, never waiting on this object's own store first.
 		if (!builtAt || !mayBeNameOnly(opts.filterTreeJson)) return null;
-		const acquireStart = Date.now();
+		let acquireMs: number;
 		try {
-			await this.engine();
+			acquireMs = await this.engineForGather(meter);
 		} catch {
 			return null;
 		}
-		const acquireMs = Date.now() - acquireStart;
 		const partitions = await namesSearchPartitions(this.env, this.loadContext(), opts, builtAt);
 		const loaded = currentManifest(this.label);
 		const width = loaded && isPartitionedManifest(loaded) ? (loaded.partition_count as number) : 0;
@@ -1703,11 +1772,13 @@ export class SearchEngine extends DurableObject<Env> {
 				gathered: 0,
 			};
 		}
-		const clients = this.partitionClients(width, trace);
+		const clients = this.partitionClients(width, trace, null, undefined, meter?.tally);
 		const page = await runTwoPhase(
 			partitions.map((p) => clients[p] as PartitionClient),
 			opts,
 			shaping,
+			undefined,
+			meter,
 		);
 		if (page.builtAt !== builtAt) {
 			console.warn(
@@ -1719,13 +1790,27 @@ export class SearchEngine extends DurableObject<Env> {
 	}
 
 	/**
+	 * Acquire this object's own store as the coordinator, outside its own searchKeys: how long that
+	 * took. No reply carries such a load, so a measured gather is told of it here.
+	 */
+	private async engineForGather(meter: GatherMeter | null): Promise<number> {
+		const started = Date.now();
+		await this.engine();
+		const ms = Date.now() - started;
+		meter?.loaded(ms);
+		return ms;
+	}
+
+	/**
 	 * The partition count to fan out across, without loading this object's store. See gatherRun
 	 * for the order and for why a wrong answer here is caught rather than trusted.
 	 *
 	 * With it, the manifest that named it when this object's own store is NOT loaded — the record
 	 * its load will start from, and what reserveOwnStore sizes the reservation by. Null when warm.
 	 */
-	private async gatherWidth(): Promise<{ width: number; manifest: StoreManifest | null }> {
+	private async gatherWidth(
+		meter: GatherMeter | null = null,
+	): Promise<{ width: number; manifest: StoreManifest | null }> {
 		const loaded = currentManifest(this.label);
 		if (loaded && isPartitionedManifest(loaded)) return { width: loaded.partition_count as number, manifest: null };
 		const own = parseEngineName(this.label)?.partition;
@@ -1739,7 +1824,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const truth = await readManifest(this.env).catch(() => null);
 		if (truth && manifestServableBy(own, truth)) return { width: truth.partition_count as number, manifest: truth };
 		// Nothing names a width. Load, and let gatherRun's check refuse with the precise reason.
-		await this.engine();
+		await this.engineForGather(meter);
 		const after = currentManifest(this.label);
 		if (after && isPartitionedManifest(after)) return { width: after.partition_count as number, manifest: null };
 		rethrowForRpc(new EngineUnavailableError(`${this.label} cannot gather: no manifest names a partition count`));
@@ -1791,7 +1876,7 @@ export class SearchEngine extends DurableObject<Env> {
 	private async gatherScryfallSearchLocal(
 		opts: EngineSearchOptions,
 		baseUrl: string,
-	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number }> {
+	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number; gatherReport?: string }> {
 		const wide = { ...opts, fields: [...CARD_OBJECT_FIELDS] };
 		const page = await this.gatherRun(wide, {
 			shape: "cards",
@@ -1808,6 +1893,7 @@ export class SearchEngine extends DurableObject<Env> {
 			widened: page.widened,
 			acquireMs: page.acquireMs,
 			gathered: page.gathered,
+			...reportOf(page),
 		};
 	}
 
@@ -1819,7 +1905,12 @@ export class SearchEngine extends DurableObject<Env> {
 		const vouched = vouchedOpts(opts, reportedShards);
 		return this.instrumentedGather(reportedShards, async () => {
 			const page = await this.gatherRun(vouched, ROWS_GATHER);
-			return { totalCards: page.total, cards: parseSlots(page.slots), acquireMs: page.acquireMs };
+			return {
+				totalCards: page.total,
+				cards: parseSlots(page.slots),
+				acquireMs: page.acquireMs,
+				...reportOf(page),
+			};
 		});
 	}
 
@@ -1844,6 +1935,7 @@ export class SearchEngine extends DurableObject<Env> {
 					cardsBytes: assembleColumnar(keys, page.slots),
 					rowCount: page.slots.length,
 					acquireMs: page.acquireMs,
+					...reportOf(page),
 				};
 			}
 			const page = await this.gatherRun(vouched, ROWS_GATHER);
@@ -1852,6 +1944,7 @@ export class SearchEngine extends DurableObject<Env> {
 				cardsBytes: joinJsonArray(page.slots),
 				rowCount: page.slots.length,
 				acquireMs: page.acquireMs,
+				...reportOf(page),
 			};
 		});
 	}
