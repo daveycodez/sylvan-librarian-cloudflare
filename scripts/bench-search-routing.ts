@@ -32,7 +32,11 @@ const NAMES = (
 const names = (count: number, from: number): string[] =>
 	Array.from({ length: count }, (_, i) => NAMES[(i + from) % NAMES.length] as string);
 
-/** The shapes production logs, `k` varying the values so that no request repeats the last. */
+/**
+ * The shapes production logs, `k` varying the values so that no request repeats the last. With no
+ * routing filter to place a name, all but one are full gathers of the 12 partitions; the oracle ids
+ * place themselves, and their lists ask 9 to 12.
+ */
 const SHAPES: Record<string, (k: number) => string> = {
 	"one term": (k) => `t:creature cmc<=${(k % 9) + 3}`,
 	"8 exact names": (k) =>
@@ -75,18 +79,22 @@ async function sample(shape: string): Promise<number[]> {
 	console.log = () => {};
 	const manifest = { partition_count: 12, built_at: "1725534567" } as unknown as StoreManifest;
 	let stubbed = 0;
+	let calls = 0;
 	const stub = {
 		fetch: async (request: Request): Promise<Response> => {
 			const start = cpu();
 			await request.text();
 			const reply = new Response(new Uint8Array(100), { headers: { "x-gathered": "12", "x-acquire-ms": "0" } });
-			stubbed = cpu() - start;
+			stubbed += cpu() - start;
+			calls++;
 			return reply;
 		},
 	};
 	const took: number[] = [];
 	for (let k = 0; k < REQUESTS; k++) {
 		const q = query(k);
+		stubbed = 0;
+		calls = 0;
 		const start = cpu();
 		const engine = new PartitionedEngine(
 			() => new RemoteEngine(stub as never, "wnam", "LAX"),
@@ -101,6 +109,7 @@ async function sample(shape: string): Promise<number[]> {
 		} as unknown as RouteContext;
 		const response = securityHeaders(await cardsSearchHandler(ctx, [], { q }));
 		took.push(cpu() - start - stubbed);
+		if (calls !== 1) throw new Error(`${calls} engine calls for ${q}`);
 		if (response.status !== 200) throw new Error(`${response.status} for ${q}: ${await response.text()}`);
 	}
 	return took;

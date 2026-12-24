@@ -24,7 +24,7 @@ const FNV_PRIME_LOW = 0x1b3;
  * FNV-1a 64 over the ASCII bytes of the lowercase hyphenated oracle_id.
  *
  * In two 32-bit halves, and a BigInt only for the result: `gatherPartitionOf` runs this over a whole
- * filter tree, in the Worker, where a list of thirty cards is up to 16KB of it. As BigInts that was
+ * filter tree, in the Worker, where a list of thirty names is about 16KB of it. As BigInts that was
  * three allocations a character, and the largest single cost of routing such a search
  * (scripts/bench-search-routing.ts).
  */
