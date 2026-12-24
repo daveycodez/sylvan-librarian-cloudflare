@@ -205,6 +205,10 @@ export interface EngineHandle {
 	store_load_lz4_chunk(chunk: Uint8Array): void;
 	finish_store_load_lz4(): void;
 	store_lz4_frame(index: number): Uint8Array;
+	/** A phase-1 key packet as one LZ4 frame, or empty when it should go raw (reply-lz4.ts). */
+	reply_lz4_encode(packet: Uint8Array): Uint8Array;
+	/** The packet such a frame holds; throws on anything the encoder could not have written. */
+	reply_lz4_decode(frame: Uint8Array): Uint8Array;
 	unload_store(): void;
 	/**
 	 * x23: grow linear memory now by what a load of `totalLen` bytes needs, as the spare that load
@@ -317,6 +321,8 @@ export function engineFor(label: string): EngineHandle {
 		store_load_lz4_chunk: wrap("store_load_lz4_chunk"),
 		finish_store_load_lz4: wrap("finish_store_load_lz4"),
 		store_lz4_frame: wrap("store_lz4_frame"),
+		reply_lz4_encode: wrap("reply_lz4_encode"),
+		reply_lz4_decode: wrap("reply_lz4_decode"),
 		unload_store: wrap("unload_store"),
 		reserve_store_buffer: wrap("reserve_store_buffer"),
 		store_loaded: wrap("store_loaded"),

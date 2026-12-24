@@ -520,6 +520,17 @@ export function random_search(n: number, seed: bigint, filter_tree_json: string,
 export function random_search_shaped(n: number, seed: bigint, filter_tree_json: string, fields_json: string, shape: string): Uint8Array;
 
 /**
+ * The packet a [`reply_lz4_encode`] frame holds. Anything that encoder could not have written is an
+ * error, checked before the output is allocated and before a byte is decoded.
+ */
+export function reply_lz4_decode(frame: Uint8Array): Uint8Array;
+
+/**
+ * `packet` as one LZ4 frame, or empty when it should go as it is: out of bounds, or no smaller.
+ */
+export function reply_lz4_encode(packet: Uint8Array): Uint8Array;
+
+/**
  * Grow linear memory NOW by what a load of `total_len` bytes will need, holding the buffer as the
  * spare that load refills — so the load itself grows nothing. Returns whether it allocated.
  *

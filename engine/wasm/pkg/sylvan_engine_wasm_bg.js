@@ -1267,6 +1267,38 @@ export function random_search_shaped(n, seed, filter_tree_json, fields_json, sha
 }
 
 /**
+ * The packet a [`reply_lz4_encode`] frame holds. Anything that encoder could not have written is an
+ * error, checked before the output is allocated and before a byte is decoded.
+ * @param {Uint8Array} frame
+ * @returns {Uint8Array}
+ */
+export function reply_lz4_decode(frame) {
+    const ptr0 = passArray8ToWasm0(frame, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.reply_lz4_decode(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * `packet` as one LZ4 frame, or empty when it should go as it is: out of bounds, or no smaller.
+ * @param {Uint8Array} packet
+ * @returns {Uint8Array}
+ */
+export function reply_lz4_encode(packet) {
+    const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.reply_lz4_encode(ptr0, len0);
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
  * Grow linear memory NOW by what a load of `total_len` bytes will need, holding the buffer as the
  * spare that load refills — so the load itself grows nothing. Returns whether it allocated.
  *

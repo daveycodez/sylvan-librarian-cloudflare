@@ -80,6 +80,7 @@ import { gatherHealthOf, type SiblingCallTiming, SLOW_GATHER_LOG_MS, slowGatherL
 import { nameReplySettles } from "./name-settle";
 import { probePlacement } from "./placement";
 import { ENGINE_SHED_ERROR, SIBLING_CALL_DEADLINE_MS, siblingCall, withDeadline } from "./remote-engine";
+import { encodeReply, replyLz4Share } from "./reply-lz4";
 import { BURST_MEMORY_MS, foldWidthAnnouncement } from "./shard-controller";
 import {
 	type CrossTarget,
@@ -104,6 +105,7 @@ import {
 	prefetchStore,
 	pruneToManifest,
 	refreshNow,
+	replyLz4,
 	reserveStoreBuffer,
 	residentEngineLabels,
 	settleInFlightLoad,
@@ -1009,6 +1011,9 @@ export class SearchEngine extends DurableObject<Env> {
 	 * writes itself — and the reply echoes it, which is how a gather tells this
 	 * build's answer from a sibling still on the one before (no `shape` at all).
 	 * Defaulted to rows for the same rolling-deploy reason as `inlineRows`.
+	 *
+	 * `shaping.accept` lets this object answer a large card packet compressed; the reply then says so
+	 * (`encoding`, reply-lz4.ts). Nobody who does not send it is ever answered that way.
 	 */
 	async searchKeys(
 		opts: EngineSearchOptions,
@@ -1024,7 +1029,9 @@ export class SearchEngine extends DurableObject<Env> {
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
 		return {
-			packed: ops.queryKeys(opts, inlineRows, shaping),
+			...encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
+				replyLz4(this.label).encode(packet),
+			),
 			storeKey: ops.storeKey,
 			sortKeyVersion: ops.sortKeyVersion(),
 			shape: shaping.shape,
@@ -1327,11 +1334,16 @@ export class SearchEngine extends DurableObject<Env> {
 				limiter.run(() =>
 					// The shape and base URL alone: a gather's shaping also carries its `reshape` function,
 					// which a partition never reads (store.ts queryKeys) and an RPC would turn into a stub.
+					// `accept` goes along, and the group's compressed replies come back as they were sent.
 					siblingCall(`grouped searchKeys (${plan.grouped.join(",")})`, connect, (self) =>
 						self.searchKeysGroup(
 							opts,
 							inlineRows,
-							{ shape: shaping.shape, baseUrl: shaping.baseUrl },
+							{
+								shape: shaping.shape,
+								baseUrl: shaping.baseUrl,
+								...(shaping.accept === undefined ? {} : { accept: shaping.accept }),
+							},
 							plan.grouped,
 							width,
 						),
@@ -1678,6 +1690,7 @@ export class SearchEngine extends DurableObject<Env> {
 			shape: "cards",
 			baseUrl,
 			reshape: (row) => encodeUtf8(stringifyScryfall(toScryfallCard(row as EngineRow, baseUrl))),
+			...this.lz4Arm(),
 		});
 		// The widening flag rides every phase-1 packet (KEY_PACKET_VERSION 3), so this object no
 		// longer binds the filter a second time on its own store to learn it. `/cards/search`
@@ -1690,6 +1703,17 @@ export class SearchEngine extends DurableObject<Env> {
 			acquireMs: page.acquireMs,
 			gathered: page.gathered,
 		};
+	}
+
+	/**
+	 * Whether THIS gather asks for LZ4 replies (reply-lz4.ts): drawn once, here, so a gather that
+	 * re-runs — a list or names gather that fell through, a width that moved — stays in its arm. The
+	 * var is read per gather, so a changed one takes effect with the version that carries it.
+	 */
+	private lz4Arm(): Pick<GatherShaping, "decodeLz4"> {
+		const share = replyLz4Share((this.env as { SEARCH_REPLY_LZ4?: unknown }).SEARCH_REPLY_LZ4);
+		if (share === 0 || Math.random() >= share) return {};
+		return { decodeLz4: (frame) => replyLz4(this.label).decode(frame) };
 	}
 
 	/** /search's object shape, gathered. Instrumented exactly like its local twin. */
