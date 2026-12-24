@@ -1,12 +1,13 @@
 /**
- * LZ4 on the large replies of a gather's first phase, between Durable Objects. OFF unless the
- * SEARCH_REPLY_LZ4 var says otherwise (.env.example has its values and how to compare the arms).
+ * LZ4 on the large replies of a gather's first phase, between Durable Objects.
  *
  * WHAT IS COMPRESSED. A first page of card objects comes back from each sibling as one key packet of
- * 32–256KiB, most of it JSON that repeats itself. In the 2026-12-23 lab (43 queries, twelve
- * partitions, Node) one LZ4 frame a reply took 46.6MB to 14.3MB. The work it costs is the sender's
- * encode and the coordinator's decode; whether fewer bytes buy that time back between real objects
- * is NOT known, which is why this is a switch and not the default.
+ * 32–256KiB, most of it JSON that repeats itself. The work a frame costs is the sender's encode and
+ * the coordinator's decode. It shipped behind a switch until production had been measured: 2026-12-24,
+ * off / on / off over 26 first pages on both accounts, on took 68% off the bytes (72% for a full
+ * page of 175) and the median gather of a full page from 256–298ms to 96ms on DeckGen and 61–64ms to
+ * 32ms on the free account, for about 2ms more CPU a search summed over the objects, which was
+ * within the noise. Pages of a few cards, whose replies are mostly under the bound, did not change.
  *
  * HOW IT IS NEGOTIATED. The coordinator names the encoding in the ask (`RowShaping.accept`), and a
  * reply that used it says so (`SearchKeysReply.encoding`); the bytes are never inspected to find
@@ -41,16 +42,6 @@ const KEY_PACKET_INLINE_AT = 12;
 const FRAME_HEADER = 12;
 /** The header bit that says the checksum is xxh3, which every reply's is. */
 const FRAME_XXH3 = 0x8000_0000;
-
-/**
- * The share of eligible gathers, 0 to 1, that SEARCH_REPLY_LZ4 asks to compress: "on" is all of
- * them, an integer 1–100 that percentage. Unset, "off" and anything unrecognised are none.
- */
-export function replyLz4Share(setting: unknown): number {
-	const value = String(setting ?? "").trim();
-	if (value === "on") return 1;
-	return /^\d{1,3}$/.test(value) && Number(value) <= 100 ? Number(value) / 100 : 0;
-}
 
 /** What a partition sends for `packed`: a frame, labelled, when it was asked for one and it is smaller. */
 export function encodeReply(

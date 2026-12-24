@@ -129,5 +129,5 @@ At 1% a quiet hour may hold a handful of samples. Quote medians with their count
 
 - **What losers did.** A hedge that lost is counted as sent. What it computed, moved or loaded is not known, so it is not estimated: real sibling traffic is at least the bytes shown. The same goes for a call that failed.
 - **CPU.** A Worker's clock moves only across I/O. Decoding and merging show as 0, and CPU time comes from Cloudflare's own metrics.
-- **Wire size.** Bytes are packet payloads, without RPC framing. Where key packets are compressed (`SEARCH_REPLY_LZ4`), `key_bytes` shrinks and the `inline_…bytes` do not, because those are measured on decoded rows. Do not divide one by the other.
+- **Wire size.** Bytes are packet payloads, without RPC framing. Where key packets are compressed (`src/engine/reply-lz4.ts`: large replies to a first page of cards), `key_bytes` shrinks and the `inline_…bytes` do not, because those are measured on decoded rows. Do not divide one by the other.
 - **Everything the coordinator sent.** The refresh told to a sibling on an old build is not counted, nor is the store it then loads. Nor is it separated when rows asked of the neighbour region fell back to this one: `rpcs − calls − retries − hedges` is how many did.

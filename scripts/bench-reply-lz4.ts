@@ -15,7 +15,7 @@
 // WHAT IT CANNOT SAY: anything about the network, workerd's own serialization or queueing, or about
 // billing. The timers are elapsed time (performance.now) around synchronous work on this machine.
 // Senders run one after another here and at once in production, so `sender` is work summed across
-// objects, not time a searcher waits. The A/B in .env.example (SEARCH_REPLY_LZ4) is what answers the rest.
+// objects, not time a searcher waits. What production showed is at the top of src/engine/reply-lz4.ts.
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
