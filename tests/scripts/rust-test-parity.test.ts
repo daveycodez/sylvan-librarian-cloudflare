@@ -220,6 +220,10 @@ jobs:
 		}
 	});
 
+	test("cargo's own configuration names no runner or rustdoc for the recorder to hide", () => {
+		expect(readFileSync(join(root, ".cargo/config.toml"), "utf-8")).not.toMatch(/^\s*[\w.-]*(runner|rustdoc)\s*=/m);
+	});
+
 	test("edits that select no other tests are accepted", () => {
 		const { jobs } = fastJobs(yml);
 		expect(jobs.map((job) => job.name)).toEqual(["test engine", "test builder 1"]);
@@ -275,6 +279,19 @@ jobs:
 			`run: ${ENGINE}\n`,
 			`run: |\n              if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then exit 0; fi\n              ${ENGINE}\n`,
 			"not one plain test command",
+		],
+		[
+			"a runner that runs nothing",
+			"    env:\n",
+			"    env:\n      CARGO_TARGET_X_RUNNER: x\n",
+			"`CARGO_TARGET_X_RUNNER`",
+		],
+		["another rustdoc", "    env:\n", "    env:\n      RUSTDOC: x\n", "env has `RUSTDOC`"],
+		[
+			"a cargo subcommand filled in later",
+			"bun run typecheck",
+			"scripts/with-rust.sh cargo ${" + "{ matrix.command }} -p card_engine",
+			"job `js` may run Rust tests",
 		],
 		["a variable in the command", "-p card_engine\n", "-p card_engine $EXTRA\n", "not one plain test command"],
 		["a command before the tests", ENGINE, `true || ${ENGINE}`, "not one plain test command"],

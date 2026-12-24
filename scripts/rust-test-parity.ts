@@ -42,9 +42,17 @@ const RUNS_NO_TESTS = [
 	/^(CLIPPY_FORCE=1 )?scripts\/clippy\.sh$/,
 	new RegExp(`^scripts/with-rust\\.sh cargo (build|check|clippy|rustc) ${PLAIN}$`),
 ];
-/** What a command that runs Rust tests has in it, for the jobs that are not the matrix. */
+/**
+ * What a command that may run Rust tests has in it, for the jobs that are not the matrix. A `$` is a
+ * subcommand this cannot see.
+ */
 const COULD_RUN_TESTS =
-	/\b(cargo|wasm-pack)\b[^;&|\n]*\b(test|t|nextest|bench|miri|llvm-cov|tarpaulin)\b|\b(test-builder-part|gate)\b/;
+	/\b(cargo|wasm-pack|with-rust)\b[^;&|\n]*(\$|\b(test|t|nextest|bench|miri|llvm-cov|tarpaulin)\b)|\b(test-builder-part|gate)\b/;
+/**
+ * The job's env that means the same to cargo here as there. A test runner or a rustdoc of its own
+ * would not: `collect` puts the recorder in their place, and lists tests that never ran.
+ */
+const KNOWN_ENV = /^(RUSTUP_TOOLCHAIN|RUSTFLAGS|RUST_BACKTRACE|CARGO_(PROFILE_\w+|INCREMENTAL|TERM_COLOR|BUILD_JOBS))$/;
 
 /**
  * The matrix entries of ci.yml's `rust` job whose name starts with `test`, and the job's env.
@@ -128,6 +136,8 @@ export function fastJobs(yml: string): FastJobs {
 	}
 
 	const env = isMap(rust.env) ? rust.env : {};
+	const unknown = Object.keys(env).filter((key) => !KNOWN_ENV.test(key));
+	if (unknown.length > 0) refuse(`the rust job's env has \`${unknown.join("`, `")}\``);
 	return {
 		env: Object.fromEntries(Object.entries(env).map(([key, value]) => [key, literal(value, `env ${key}`)])),
 		jobs,
