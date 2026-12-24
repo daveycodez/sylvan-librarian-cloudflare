@@ -7174,7 +7174,8 @@ pub(crate) struct DivergentReading {
     pub(crate) collated: String,
     pub(crate) lower: String,
     /// Each face's rules text as `o:` reads it (`searchable_oracle_text`) and as `fo:` does
-    /// (plain lowercase); empty for a card of more than two faces, which is searched as empty.
+    /// (plain lowercase). As the card's own column is split: a face without text is no face, and
+    /// where that leaves none — or there are more than two — the text is there, and empty.
     pub(crate) oracle: Vec<String>,
     pub(crate) full_oracle: Vec<String>,
     /// What a `~` stands for in each of those texts: the names of the face it is on.
@@ -7191,18 +7192,17 @@ impl DivergentReadings {
                 let Some(own) = data.cards[u32::from(*cid) as usize].divergent.first() else { return DivergentReading::default() };
                 let folded = str_at(&data.strings, u32::from(own.card_name_folded_id)).unwrap_or_default();
                 let lower = str_at(&data.strings, u32::from(own.card_name_id)).unwrap_or_default().to_lowercase();
-                // (name, rules text) of each face that has one.
-                let faces: Vec<(&str, &str)> = if own.faces.len() > 2 {
-                    Vec::new()
-                } else {
-                    let text = |id: u32| str_at(&data.strings, id);
-                    own.faces
-                        .iter()
-                        .filter_map(|face| {
-                            Some((text(u32::from(face.card_name_id)).unwrap_or_default(), text(u32::from(face.oracle_text_id))?))
-                        })
-                        .collect()
-                };
+                // (name, rules text) of each face that is searched.
+                let text = |id: u32| str_at(&data.strings, id).unwrap_or_default();
+                let mut faces: Vec<(&str, &str)> = own
+                    .faces
+                    .iter()
+                    .map(|face| (text(u32::from(face.card_name_id)), searched_oracle_text(text(u32::from(face.oracle_text_id)), own.faces.len())))
+                    .filter(|(_, raw)| !raw.is_empty())
+                    .collect();
+                if faces.is_empty() {
+                    faces.push(("", ""));
+                }
                 DivergentReading {
                     collated: collate_name(folded),
                     lower,

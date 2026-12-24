@@ -5584,7 +5584,8 @@ thread_local! {
 /// Run `test` over the printing's printed `field` as Scryfall shows it, LOWERCASED (and `æ`-folded
 /// when `fold_ae`, as the English type line and rules text are): the top-level value, else the
 /// faces' joined by `sep`. A NAME face Scryfall left unlocalized reads its English name — the
-/// importer's rule for `printed_name_folded`, so a prepare-layout printing still has a whole name;
+/// importer's rule for `printed_name_folded`, so a prepare-layout printing still has a whole name —
+/// off the faces THIS printing prints, which on a reversible one are not the card's (`divergent_of`);
 /// a type line or text face it left out reads empty, since the English leaf beside this one already
 /// answers for the English text. False when no face prints the field at all.
 fn printed_lower(
@@ -5636,7 +5637,8 @@ fn printed_lower(
                     }
                     push(str_at(strings, face_id(f)).unwrap_or_else(|| match field {
                         PrintedField::Name => {
-                            card.faces.get(i).and_then(|o| str_at(strings, u32::from(o.card_name_id))).unwrap_or("")
+                            let own = crate::divergent_of(card, p).map_or(&card.faces, |d| &d.faces);
+                            own.get(i).and_then(|o| str_at(strings, u32::from(o.card_name_id))).unwrap_or("")
                         }
                         PrintedField::TypeLine | PrintedField::Text => "",
                     }));

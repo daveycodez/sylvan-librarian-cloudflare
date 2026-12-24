@@ -5765,14 +5765,19 @@ mod tests {
             en["scryfall_id"] = json!(format!("own-{i}-en"));
             en["illustration_id"] = json!(format!("own-{i}-en-art"));
             en["oracle_text"] = json!(evil_text);
+            let en_face = json!({ "name": evil, "type_line": "Blume", "oracle_text": evil_text, "colors": ["R"] });
+            en["card_faces"] = json!([en_face, en_face]);
             let mut de = en.clone();
             let face = json!({ "name": own, "type_line": "Blume", "oracle_text": own, "colors": ["R"] });
+            // Only the back prints a German name, so the front reads its own English one.
+            let mut back = face.clone();
+            back["printed_name"] = json!(own);
             de["card_name"] = json!(format!("{own} // {own}"));
             de["card_name_folded"] = de["card_name"].clone();
             de["scryfall_id"] = json!(format!("own-{i}-de"));
             de["illustration_id"] = json!(format!("own-{i}-de-art"));
             de["card_layout"] = json!("reversible_card");
-            de["card_faces"] = json!([face, face]);
+            de["card_faces"] = json!([face, back]);
             de["card_artist"] = json!("Blume");
             de["prefer_score"] = json!(10.0);
             de["is_canonical"] = json!(canonical);
@@ -5854,6 +5859,42 @@ mod tests {
                     assert_eq!(got, names, "{orig}:/{pattern}/ {how}");
                 }
                 assert_eq!(run(not_of(leaf()), false).len(), 2 - names.len(), "-{orig}:/{pattern}/");
+            }
+        }
+    }
+
+    /// A reversible printing's texts are SPLIT as a card's column is: a face without text is not an
+    /// empty one, and a printing whose faces hold none, or number more than two, has one empty text.
+    #[test]
+    fn a_reversible_printings_faces_are_counted_as_a_cards_are() {
+        for (texts, empty) in [
+            (vec!["Meld flies.", "Meld blocks."], false),
+            (vec!["Meld flies.", ""], false),
+            (vec!["", "Meld flies."], false),
+            (vec!["", ""], true),
+            (vec!["Meld flies.", "Meld flies.", "Meld flies."], true),
+        ] {
+            let mut plain = annex_row("Core", "oracle-core", "plain", "en", 200.0);
+            plain["oracle_text"] = json!("Core attacks.");
+            let mut own = plain.clone();
+            let faces: Vec<Value> =
+                texts.iter().map(|t| json!({ "name": "Meld", "type_line": "Creature", "oracle_text": t, "colors": ["R"] })).collect();
+            own["card_name"] = json!("Meld // Meld");
+            own["card_name_folded"] = json!("meld // meld");
+            own["scryfall_id"] = json!("own");
+            own["illustration_id"] = json!("own-art");
+            own["card_layout"] = json!("reversible_card");
+            own["card_faces"] = json!(faces);
+            own["prefer_score"] = json!(10.0);
+            let store = build_store(&[plain, own]).1;
+            for orig in ["o", "fo"] {
+                for (pattern, hit) in [("^$", empty), ("(?=^$)^$", empty), ("^~ flies", !empty), ("(?=.)^~ flies", !empty)] {
+                    let leaf = || term("oracle_text", orig, value("RegexValueNode", pattern));
+                    for (how, tree) in [("no language", leaf()), ("lang:en", and_of(vec![leaf(), lang_filter("en")]))] {
+                        let total = store.query_value(&tree, &opts_with("printing", false)).expect("answered").total;
+                        assert_eq!(total, usize::from(hit), "{orig}:/{pattern}/ over {texts:?}, {how}");
+                    }
+                }
             }
         }
     }
