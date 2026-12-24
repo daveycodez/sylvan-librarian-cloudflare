@@ -27,6 +27,12 @@
 //      single-key world (8a, the first x19 deploy) and from per-format keys (8b); and the migration
 //      from the single key with no bump at all (9).
 //
+//   10. The tick starts the import when Scryfall's dumps change, once per set of dumps.
+//
+//   11. A RUN MEETS OTHER CODE. A deploy that changed the archive format (or the generation) resumes a
+//      nightly the code before it started, with no fence written: the run retires mid-upload, KV keeps
+//      what was live, and the next tick starts the same dumps over under the new code.
+//
 // Bun, not workerd — see run.ts for what a green harness does and does not prove. What this one
 // proves is the protocol: who writes what, in which order, and that the fence holds.
 
@@ -1144,6 +1150,62 @@ for (const variant of ["a", "b"] as const) {
 		`dumps this coordinator already tried are not re-run by the tick (${again.why})`,
 	);
 	// The backstop cron is the retry: tests/import/watchdog.test.ts pins that it asks the coordinator.
+}
+
+// ── 11. a run resumes under code that builds another store ──────────────────────
+for (const [what, startedBy] of [
+	["another archive format", `${storeKv.ARCHIVE_FORMAT_VERSION - 1}/${storeKv.STORE_CONTENT_GENERATION}`],
+	["code that recorded nothing", null],
+] as const) {
+	console.log(`\n11. a nightly started by ${what} resumes under this code, and no deploy fenced it`);
+	const kv = new FakeKV();
+	const instances = new Map<string, Instance>();
+	const ns = namespace(kv, instances);
+	const env = { STORE_KV: kv, IMPORT_COORDINATOR: ns } as unknown as Parameters<typeof watchdog.runImportWatchdog>[0];
+	const { g2, a } = await seedTwoGenerations(kv, ns, env);
+	const live = await kv.get(storeKv.formatManifestKey());
+
+	const now = Date.now() + 3_600_000;
+	const listing = async () => ({
+		data: ["all_cards", "default_cards", "oracle_tags", "art_tags", "oracle_cards", "rulings"].map((type) => ({
+			type,
+			updated_at: new Date(now).toISOString(),
+		})),
+	});
+	const tick = () => watchdog.runBulkRefresh(env, now + 5 * 60_000, listing, 200);
+	const begun = await tick();
+	await a.drive((phase) => phase === "publish");
+	await a.drive((_phase, n) => n >= 1);
+	const g3 = String(metaOf(a, "built_at"));
+	check(
+		begun.started && keysOf(kv, g3).length >= 1 && (await kv.get(PUBLISHING_KEY)) !== null,
+		`build ${g3} is mid-upload, holding the lease with ${keysOf(kv, g3).length} key(s) up`,
+	);
+	if (startedBy === null) a.storage.db.run("DELETE FROM meta WHERE key = 'run_code'");
+	else a.storage.db.run("UPDATE meta SET value = ? WHERE key = 'run_code'", [startedBy]);
+	const uploaded = keysOf(kv, g3).join();
+
+	await a.drive();
+	check(
+		a.runState() === "superseded" && !a.released() && a.stagingRows() === 0,
+		`it retires with its staging purged and keeps its object (state ${a.runState()}: ${runDetail(a)})`,
+	);
+	check(
+		keysOf(kv, g3).join() === uploaded && (await kv.get(storeKv.formatManifestKey())) === live,
+		`it uploads nothing more, and ${g2} is still live`,
+	);
+	check((await kv.get(PUBLISHING_KEY)) === null, "it released the upload lease nobody else would");
+
+	await Bun.sleep(1_100);
+	const again = await tick();
+	check(again.started && a.runState() === "running", `the next tick starts those dumps over (${again.why})`);
+	await a.drive();
+	const after = await manifestOf(kv);
+	check(
+		a.runState() === "done" && after.built_at !== g3 && after.previous_built_at === g2,
+		`and publishes ${after.built_at}, with ${g2} as its rollback`,
+	);
+	check(keysOf(kv, g3).length === 0, `the abandoned family ${g3} is swept`);
 }
 
 server.stop();
