@@ -142,13 +142,21 @@ export class CallTally {
 		};
 	}
 
-	/** `rpc`, counted each time it is sent. One wrapper per siblingCall: its second send is a retry. */
-	counted<S, R>(rpc: (stub: S) => Promise<R>): (stub: S) => Promise<R> {
-		let sent = 0;
+	/** `rpc`, counted each time it is sent. For a call to the neighbour, which is never retried. */
+	sent<S, R>(rpc: (stub: S) => Promise<R>): (stub: S) => Promise<R> {
 		return (stub) => {
 			this.totals.rpcs += 1;
-			if (sent++ > 0) this.totals.retries += 1;
 			return rpc(stub);
+		};
+	}
+
+	/** The same for ONE siblingCall, whose second send is a retry. Every siblingCall needs its own. */
+	counted<S, R>(rpc: (stub: S) => Promise<R>): (stub: S) => Promise<R> {
+		const send = this.sent(rpc);
+		let sent = 0;
+		return (stub) => {
+			if (sent++ > 0) this.totals.retries += 1;
+			return send(stub);
 		};
 	}
 
@@ -268,6 +276,7 @@ export class GatherMeter implements GatherObserver {
 	private old = 0;
 	private oldBytes = 0;
 	private readonly warmth = new Map<number, Warmth>();
+	private loadMs = 0;
 
 	/** `ownWarm`: whether the coordinator held its own store before anything acquired it. */
 	constructor(
@@ -276,6 +285,11 @@ export class GatherMeter implements GatherObserver {
 	) {
 		this.startedAt = now();
 		this.tally = new CallTally(now);
+	}
+
+	/** A store load this gather waited for, whether or not the page kept what it led to. */
+	loaded(ms: number): void {
+		this.loadMs = Math.max(this.loadMs, ms);
 	}
 
 	/** A run begins with these clients. Any earlier run's replies are what the gather threw away. */
@@ -323,8 +337,8 @@ export class GatherMeter implements GatherObserver {
 		}
 	}
 
-	/** The gather as `v=1 total=49 …`. `loadMs` is the page's own `acquireMs`. */
-	report(loadMs: number): string {
+	/** The gather as `v=1 total=49 …`. */
+	report(): string {
 		const now = this.now();
 		const pass = this.pass;
 		const { totals, relay } = this.tally;
@@ -342,7 +356,7 @@ export class GatherMeter implements GatherObserver {
 			warm: count("warm"),
 			cold: count("cold"),
 			unknown: count("unknown"),
-			load: loadMs,
+			load: this.loadMs,
 			calls: totals.calls,
 			rpcs: totals.rpcs,
 			retries: totals.retries,
@@ -426,6 +440,7 @@ export class GatherMeter implements GatherObserver {
 			searchKeys: (opts, inlineRows, shaping) =>
 				client.searchKeys(opts, inlineRows, shaping).then((reply) => {
 					arrived(this.current?.phase === "probe" ? pass.probe : pass.keys, reply.packed.byteLength);
+					this.loaded(reply.acquireMs ?? 0);
 					if (!local) this.noteWarmth(partition, reply.warm);
 					return reply;
 				}),

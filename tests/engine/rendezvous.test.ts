@@ -1084,6 +1084,15 @@ describe("a name-only gather asks only the partitions its names index names (n15
 		expect(asked.includes(2)).toBe(true);
 	});
 
+	test("measured, the load spent asking an index that could not say is in the report", async () => {
+		namesIndexAnswer = null;
+		const { engine } = gather();
+		Object.assign(gatherStore as object, { loaded: false, ownLoadMs: 900 });
+		const opts = { ...OPTS, namesBuild: "7", measureGather: true };
+		const page = (await engine.gatherSearchAsJson(opts, "rows")) as { gatherReport?: string };
+		expect(page.gatherReport).toMatch(/ prep=900 .* load=900 /);
+	});
+
 	// y1: a search restricted to a list of cards names its partitions itself (card-restriction.ts).
 	describe("a card-list gather asks only the partitions the router listed (y1)", () => {
 		const LIST_TREE = JSON.stringify({
@@ -1402,6 +1411,8 @@ describe("a coordinator whose sibling calls arrive late stops coordinating (x45)
 			build: "7",
 			asked: [] as string[],
 			gets: [] as { name: string; options: unknown }[],
+			/** How long its first fetchRows stays out, the fake clock reading 600ms meanwhile; 0 for not at all. */
+			rowsStuckMs: 0,
 		};
 		const neighbourSibling = (p: number) => ({
 			async searchKeys(_opts: unknown, inline: number, shaping: { shape: string }) {
@@ -1416,6 +1427,11 @@ describe("a coordinator whose sibling calls arrive late stops coordinating (x45)
 			},
 			async fetchRows(_vpids: unknown, _fields: unknown, storeKey: string) {
 				there.asked.push(`rows:${p}`);
+				if (there.rowsStuckMs > 0 && there.asked.filter((a) => a === `rows:${p}`).length === 1) {
+					await new Promise((resolve) => setTimeout(resolve, 1));
+					clock += 600;
+					await new Promise((resolve) => setTimeout(resolve, there.rowsStuckMs));
+				}
 				const held = `card-store-v1-${there.build}-p${p}.store`;
 				if (storeKey !== held)
 					throw new Error(`generation mismatch: rows asked from ${storeKey} but it serves ${held}`);
@@ -1809,6 +1825,19 @@ describe("a coordinator whose sibling calls arrive late stops coordinating (x45)
 			expect(await bytes(await gather(true, paged))).toEqual(healthy);
 			expect(there.asked).toEqual(["keys:2", "rows:2"]);
 			expect([...rowsAsked].sort()).toEqual([1, 3]);
+			await settle(210);
+		});
+
+		test("measured, a second ask of the neighbour's rows is a hedge and not a retry", async () => {
+			const { stuck, there, gather } = coordinator();
+			await bytes(await gather(true));
+			stuck[2] = { ms: 60, hedgeMs: 200 };
+			there.rowsStuckMs = 60;
+			const sampled = { ...OPTS, offset: 1, measureGather: true };
+			const page = await gather(true, sampled);
+			expect(there.asked).toEqual(["keys:2", "rows:2", "rows:2"]);
+			// Three keys and three rows wanted; p2's keys were hedged twice and its rows once; nothing failed.
+			expect(page.headers.get("x-gather-report")).toMatch(/ calls=6 rpcs=9 retries=0 hedges=3 hedge_won=2 failed=0 /);
 			await settle(210);
 		});
 

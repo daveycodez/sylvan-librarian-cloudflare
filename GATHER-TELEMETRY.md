@@ -100,7 +100,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 |---|---|
 | `own_warm` | 1 when the coordinator held its store before the gather began |
 | `warm`, `cold`, `unknown` | Siblings that did, did not, or did not say (a build from before the field). A partition asked twice counts as cold if either ask found it cold. |
-| `load` | The longest store load anywhere in the gather, by a clock that sees only I/O |
+| `load` | The longest store load anywhere in the gather, discarded replies and runs included, by a clock that sees only I/O |
 
 `cold` is what the object said before it touched its store. `load=0` alone never means warm: a store reloaded from the object's own SQLite takes no I/O the clock can see.
 
@@ -111,7 +111,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 | `relay_sends` | Calls to itself: 1, or 2 with a retry. Not in `calls` or `rpcs`. |
 | `relay_wait`, `relay_ms` | Its wait for a slot, then sent to answered. `relay_ms` is absent when it failed; the gather then asked those siblings directly. |
 | `relay_inner` | How long the second invocation spent on its siblings, by its own clock |
-| `relay_replies`, `relay_bytes` | Replies it brought back. The same bytes are in `key_bytes`: they crossed twice, once from the sibling and once from the relay. |
+| `relay_replies`, `relay_bytes` | Replies it brought back. The same bytes are also counted where the reply ended up: `key_bytes`, `probe_bytes` when the relay carried a deep page's probe, or `old_bytes` when it was discarded. They crossed twice, once from the sibling and once from the relay. |
 
 ## Reading it
 

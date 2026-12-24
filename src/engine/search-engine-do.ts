@@ -1100,6 +1100,7 @@ export class SearchEngine extends DurableObject<Env> {
 		tally: CallTally | null = null,
 	): PartitionClient[] {
 		const counted = <S, R>(rpc: (stub: S) => Promise<R>) => tally?.counted(rpc) ?? rpc;
+		const sent = <S, R>(rpc: (stub: S) => Promise<R>) => tally?.sent(rpc) ?? rpc;
 		// x53: a call still out when its phase's other calls have long answered is sent once more —
 		// see sibling-hedge.ts. One phase per method: the calls judged against each other.
 		const phases = { searchKeys: new HedgePhase(), fetchRows: new HedgePhase() };
@@ -1259,7 +1260,7 @@ export class SearchEngine extends DurableObject<Env> {
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
 							// region's answers are pinned to, in the shape asked — see PhaseBuild.
-							cross: neighbourCall(p, `partition-${p} searchKeys`, counted(keys), (reply) =>
+							cross: neighbourCall(p, `partition-${p} searchKeys`, sent(keys), (reply) =>
 								reply.shape !== shaping.shape
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
 									: pinned.refuse(reply, ownBuild()),
@@ -1273,7 +1274,7 @@ export class SearchEngine extends DurableObject<Env> {
 					const here = () => siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where);
 					// `storeKey` is the archive phase 1 pinned, and an object holding any other refuses
 					// the call itself — so the neighbour's rows are that archive's rows or an error.
-					const cross = neighbourCall(p, `partition-${p} fetchRows`, counted(rows), (reply) =>
+					const cross = neighbourCall(p, `partition-${p} fetchRows`, sent(rows), (reply) =>
 						reply.shape === shaping.shape ? null : `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`,
 					);
 					// The keys were the neighbour's because this region's sibling was not answering, so
@@ -1439,7 +1440,7 @@ export class SearchEngine extends DurableObject<Env> {
 		this.inFlightGathers += 1;
 		try {
 			const page = await this.gatherPasses(listedOpts, shaping, trace, meter);
-			return meter ? { ...page, gatherReport: meter.report(page.acquireMs) } : page;
+			return meter ? { ...page, gatherReport: meter.report() } : page;
 		} finally {
 			this.inFlightGathers -= 1;
 			this.noteGather(trace, started);
@@ -1612,6 +1613,7 @@ export class SearchEngine extends DurableObject<Env> {
 			return null;
 		}
 		const acquireMs = Date.now() - acquireStart;
+		meter?.loaded(acquireMs);
 		const partitions = await namesSearchPartitions(this.env, this.loadContext(), opts, builtAt);
 		const loaded = currentManifest(this.label);
 		const width = loaded && isPartitionedManifest(loaded) ? (loaded.partition_count as number) : 0;

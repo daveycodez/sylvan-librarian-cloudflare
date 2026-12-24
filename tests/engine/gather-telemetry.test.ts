@@ -99,7 +99,8 @@ interface Fake {
 	/** The builds it answers from, per call; the last repeats. */
 	builds?: string[];
 	warm?: boolean;
-	acquireMs?: number;
+	/** What its load took, per call; the last repeats. */
+	acquireMs?: number[];
 	/** A sibling that never inlines, so its rows are a second call. */
 	keysOnly?: boolean;
 	/** The build before row shaping. */
@@ -126,7 +127,7 @@ function partition(p: number, fake: Fake) {
 				sortKeyVersion: 1,
 				...(fake.unshaped ? {} : { shape: shaping.shape }),
 				...(fake.warm === undefined ? {} : { warm: fake.warm }),
-				...(fake.acquireMs === undefined ? {} : { acquireMs: fake.acquireMs }),
+				...(fake.acquireMs === undefined ? {} : { acquireMs: at(fake.acquireMs, call, 0) }),
 			};
 			sent.keys[call] = reply.packed.byteLength;
 			return reply;
@@ -182,7 +183,7 @@ async function measured(fakes: Fake[], opts = OPTS, shaping: GatherShaping = ROW
 	const clients = parts.map((part) => part.client);
 	const meter = new GatherMeter(ownWarm);
 	const page = await run(runTwoPhase(clients, opts, shaping, sleep, meter));
-	return { page, report: read(meter.report(page.acquireMs)), parts, raw: meter.report(page.acquireMs) };
+	return { page, report: read(meter.report()), parts, raw: meter.report() };
 }
 
 const text = (slots: Uint8Array[]) => new TextDecoder().decode(joinJsonArray(slots));
@@ -321,7 +322,7 @@ describe("a measured run", () => {
 			return p === 0 ? client : called(client, limiter, meter.tally, trace);
 		});
 		await run(runTwoPhase(clients, OPTS, ROWS_GATHER, sleep, meter));
-		const report = read(meter.report(0));
+		const report = read(meter.report());
 		expect(report).toMatchObject({
 			keys: 70,
 			keys_last: 70,
@@ -349,9 +350,9 @@ describe("a measured run", () => {
 		const { report } = await measured(
 			[
 				{ keys: [1], local: true, warm: true },
-				{ keys: [2], warm: false, acquireMs: 0 },
-				{ keys: [3], warm: false, acquireMs: 240 },
-				{ keys: [4], warm: true, acquireMs: 0 },
+				{ keys: [2], warm: false, acquireMs: [0] },
+				{ keys: [3], warm: false, acquireMs: [240] },
+				{ keys: [4], warm: true, acquireMs: [0] },
 				{ keys: [5] }, // a build before the field
 			],
 			OPTS,
@@ -365,7 +366,7 @@ describe("a measured run", () => {
 		const { report, parts } = await measured([
 			{ keys: [1], local: true, builds: ["200"] },
 			{ keys: [2], builds: ["200"], ms: [10], warm: true },
-			{ keys: [3], builds: ["100", "200"], ms: [20, 5], warm: true },
+			{ keys: [3], builds: ["100", "200"], ms: [20, 5], warm: true, acquireMs: [19, 0] },
 		]);
 		const [first, second] = (parts[2] as (typeof parts)[number]).sent.keys as [number, number];
 		expect(report).toMatchObject({
@@ -375,13 +376,15 @@ describe("a measured run", () => {
 			keys: 20 + GATHER_REISSUE_BACKOFF_MS + 5,
 			keys_last_p: 2,
 			passes: 1,
+			// The load happened, whichever reply it produced.
+			load: 19,
 			warm: 2,
 		});
 	});
 
 	test("a run whose page was thrown away is all old, and the report is the run that answered", async () => {
 		const meter = new GatherMeter(true);
-		const first = [partition(1, { keys: [2, 3], keysOnly: true, rowsMs: 4, ms: [6] })];
+		const first = [partition(1, { keys: [2, 3], keysOnly: true, rowsMs: 4, ms: [6], acquireMs: [5] })];
 		await run(
 			runTwoPhase(
 				first.map((p) => p.client),
@@ -401,10 +404,11 @@ describe("a measured run", () => {
 				meter,
 			),
 		);
-		const report = read(meter.report(0));
+		const report = read(meter.report());
 		const gone = first[0]?.sent as { keys: number[]; rows: number[] };
 		expect(report).toMatchObject({
 			passes: 2,
+			load: 5,
 			prep: 10,
 			keys: 8,
 			rows: 0,
@@ -449,7 +453,7 @@ describe("a measured run", () => {
 		};
 		const meter = new GatherMeter(true);
 		await run(runTwoPhase([client], { ...OPTS, offset: DEEP_OFFSET_PROBE }, ROWS_GATHER, sleep, meter));
-		const report = read(meter.report(0));
+		const report = read(meter.report());
 		expect(report).toMatchObject({ probe: 12, probe_calls: 1, keys: 30, total: 42 });
 		expect(report.probe_bytes).toBe(report.key_bytes as number);
 		expect(report.old).toBeUndefined();
@@ -572,7 +576,7 @@ describe("what the calls cost beyond the first", () => {
 			}),
 		);
 		await run(runTwoPhase([direct, ...grouped], OPTS, ROWS_GATHER, sleep, meter));
-		const report = read(meter.report(0));
+		const report = read(meter.report());
 		const bytes = parts.map((part) => part.sent.keys[0] as number);
 		expect(report).toMatchObject({
 			calls: 3,
