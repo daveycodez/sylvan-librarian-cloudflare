@@ -23,6 +23,22 @@ interface WireNode {
 	kwargs?: Record<string, unknown>;
 }
 
+let lastJson = "";
+let lastTree: unknown = null;
+
+/**
+ * A wire tree, parsed — once, for the readers of one request that take it in turn (`pinnedExactName`
+ * and card-restriction.ts read the same text). READ-ONLY: the next reader is handed the same objects.
+ * Throws on text that is not JSON.
+ */
+export function wireTreeOf(filterTreeJson: string): unknown {
+	if (filterTreeJson !== lastJson) {
+		lastTree = JSON.parse(filterTreeJson);
+		lastJson = filterTreeJson;
+	}
+	return lastTree;
+}
+
 function pinnedIn(node: unknown, attribute = "oracle_id"): string | null {
 	if (!node || typeof node !== "object") return null;
 	const { node_type, kwargs } = node as WireNode;
@@ -48,8 +64,10 @@ function pinnedIn(node: unknown, attribute = "oracle_id"): string | null {
 
 /** The oracle id a filter tree pins the whole query to, lowercased, or null. */
 export function pinnedOracleId(filterTreeJson: string): string | null {
+	// Cheap before the parse, as below: most trees carry no such leaf, and this runs on every search.
+	if (!filterTreeJson.includes('"oracle_id"')) return null;
 	try {
-		return pinnedIn(JSON.parse(filterTreeJson));
+		return pinnedIn(wireTreeOf(filterTreeJson));
 	} catch {
 		return null;
 	}
@@ -74,7 +92,7 @@ export function pinnedScryfallId(filterTreeJson: string): string | null {
 	// Cheap before the parse: most trees carry no such leaf.
 	if (!filterTreeJson.includes('"scryfall_id"')) return null;
 	try {
-		return pinnedIn(JSON.parse(filterTreeJson), "scryfall_id");
+		return pinnedIn(wireTreeOf(filterTreeJson), "scryfall_id");
 	} catch {
 		return null;
 	}
@@ -110,8 +128,10 @@ function exactNameIn(node: unknown): string | null {
 
 /** The collated exact name a filter tree requires of every row, or null. */
 export function pinnedExactName(filterTreeJson: string): string | null {
+	// Cheap before the parse: most trees carry no such leaf.
+	if (!filterTreeJson.includes('"ExactNameNode"')) return null;
 	try {
-		return exactNameIn(JSON.parse(filterTreeJson));
+		return exactNameIn(wireTreeOf(filterTreeJson));
 	} catch {
 		return null;
 	}

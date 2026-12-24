@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pinnedExactName, pinnedOracleId } from "../../src/engine/pinned-oracle";
+import { pinnedExactName, pinnedOracleId, wireTreeOf } from "../../src/engine/pinned-oracle";
 import { canonicalStringify, EMPTY_TAG_ALIASES, parseScryfallQueryWithDirectives } from "../../src/parser";
 import type { FilterValue } from "../../src/parser/nodes";
 import { applyExtrasGate } from "../../src/routes/extras-gate";
@@ -134,5 +134,29 @@ describe('a `!"Name"` query names its one required name (backlog n6)', () => {
 		expect(pinnedExactName(await wire('-!"Opt"'))).toBeNull();
 		expect(pinnedExactName(await wire("t:goblin"))).toBeNull();
 		expect(pinnedExactName("not json")).toBeNull();
+	});
+});
+
+describe("the parsed tree shared by one request's readers", () => {
+	test("is parsed once for the same text, and never answers for another", async () => {
+		const bolt = await wire('!"Lightning Bolt"');
+		const fire = await wire('!"Fireball"');
+		expect(wireTreeOf(bolt)).toBe(wireTreeOf(bolt));
+		for (let i = 0; i < 2; i++) {
+			expect(pinnedExactName(bolt)).toBe("lightningbolt");
+			expect(pinnedExactName(fire)).toBe("fireball");
+			expect(pinnedOracleId(bolt)).toBeNull();
+		}
+		expect(wireTreeOf(fire)).toEqual(JSON.parse(fire));
+	});
+
+	test("text that is not JSON throws, pins nothing, and leaves the last tree alone", async () => {
+		const bolt = await wire('!"Lightning Bolt"');
+		const tree = wireTreeOf(bolt);
+		const broken = '{"ExactNameNode" "oracle_id"';
+		expect(() => wireTreeOf(broken)).toThrow();
+		expect(pinnedExactName(broken)).toBeNull();
+		expect(pinnedOracleId(broken)).toBeNull();
+		expect(wireTreeOf(bolt)).toBe(tree);
 	});
 });
