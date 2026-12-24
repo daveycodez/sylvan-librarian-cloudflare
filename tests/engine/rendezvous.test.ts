@@ -1417,6 +1417,23 @@ describe("a gathered CSV page asks its partitions for the CSV's fields alone (cs
 		expect(await csv.text()).toBe(await json.text());
 	});
 
+	test("a sampled gather's report rides the CSV page as it does the JSON one, and only when asked", async () => {
+		const sampled = { measureGather: true };
+		const report = async (csv: boolean, opts = {}) =>
+			(await region().page({ csv }, opts)).headers.get("x-gather-report");
+		const figures = (text: string | null) => Object.fromEntries((text ?? "").split(" ").map((f) => f.split("=")));
+		const [json, csv] = [figures(await report(false, sampled)), figures(await report(true, sampled))];
+		expect(csv).toMatchObject({ v: "1", calls: String(N - 1), rpcs: json.rpcs });
+		expect(Object.keys(csv)).toEqual(Object.keys(json));
+		// The narrow rows are what it measured, not the card objects made of them.
+		expect(Number(csv.key_bytes)).toBeGreaterThan(0);
+		expect(Number(csv.key_bytes)).toBeLessThan(Number(json.key_bytes));
+		expect(await report(true)).toBeNull();
+		expect(await (await region().page({ csv: true }, sampled)).text()).toBe(
+			await (await region().page({ csv: true })).text(),
+		);
+	});
+
 	test("a coordinator outside a card list's partitions writes the page without loading its store", async () => {
 		const { page, asked, events } = region({ loaded: false });
 		const list = { gatherPartitions: { build: "7", partitions: [1, 2] } };

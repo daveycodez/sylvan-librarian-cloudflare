@@ -1847,7 +1847,7 @@ export class SearchEngine extends DurableObject<Env> {
 	private async gatherScryfallCsvLocal(
 		opts: EngineSearchOptions,
 		baseUrl: string,
-	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number }> {
+	): Promise<EngineSerializedResult & { acquireMs: number; gathered: number; gatherReport?: string }> {
 		const page = await this.gatherRun({ ...opts, fields: [...CSV_ROW_FIELDS] }, csvGather(baseUrl));
 		return {
 			totalCards: page.total,
@@ -1856,6 +1856,7 @@ export class SearchEngine extends DurableObject<Env> {
 			widened: page.widened,
 			acquireMs: page.acquireMs,
 			gathered: page.gathered,
+			...reportOf(page),
 		};
 	}
 
