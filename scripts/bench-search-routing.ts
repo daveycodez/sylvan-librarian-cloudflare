@@ -7,9 +7,10 @@
 //   (cd <a checkout of the other commit, this script copied in> && bun build … --outfile /tmp/before.mjs)
 //   node /tmp/after.mjs /tmp/before.mjs /tmp/after.mjs        # about 30 s
 //
-// Node (V8, as workerd is), not bun. Each sample is a fresh process, because production isolates
-// answer few requests each and the early ones run in the interpreter: read `2-20` as well as `warm`.
-// The files are interleaved, so drift on the machine falls on all of them.
+// Node (V8, as workerd is), not bun: 22.19, 23.9 or later, for `process.threadCpuUsage`. Each sample
+// is a fresh process, because production isolates answer few requests each and the early ones run in
+// the interpreter: read `2-20` as well as `warm`. The files are interleaved, so drift on the machine
+// falls on all of them.
 //
 // WHAT IT CANNOT SAY: what Cloudflare bills. There is no network, routing filter, tag alias map,
 // cache or client here, and this machine is not theirs. It compares two builds of the same code.
