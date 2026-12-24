@@ -810,8 +810,8 @@ export async function cardsSearchHandler(
 		// only per-request record, as `collection batch:` is for POST /cards/collection: what the
 		// searches that are not pinned ask, and what each cost, so the next shape worth pinning is
 		// picked from data. The shape is values-free (query-shape.ts). `format` is the page asked for,
-		// `csv` or `json` and never the parameter's own text: a gathered CSV page moves a fraction of
-		// the bytes its JSON twin does (src/engine/csv-page.ts). `pin` is whether
+		// `csv` or `json` and never the parameter's own text: the rows siblings send for a CSV
+		// page are usually far smaller than its JSON twin's (src/engine/csv-page.ts). `pin` is whether
 		// PartitionedEngine ANSWERED from one pinned partition (an oracle id's owner or a `!"Name"`'s
 		// sole partition) rather than the gather; `calls` is its partition RPC count before
 		// RemoteEngine's transient retry — a gather is 1 from here (the coordinator fans out), a
