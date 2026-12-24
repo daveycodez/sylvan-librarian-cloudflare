@@ -121,7 +121,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 - **Would a smaller packet help?** Correlate `keys_last_call` with `key_bytes / remote` among samples with `cold=0`, `retries=0` and `hedges=0`. A wake hides everything else.
 - **Slow with everything here small?** Look at `rpc − total`, then at `ask − rpc`.
 
-Compare samples only within a group: `own_warm`, `cold > 0`, and `probe`, `relay_sends`, `old` present or not. A mean over all of them describes no search that happened.
+Compare samples only within a group: `own_warm`, `cold > 0`, `probe`, `relay_sends`, `old` present or not, and on a `cards/search:` line its `format`. A `format=csv` gather asks for a few narrow fields where `format=json` asks for whole card objects, so its bytes are a fraction of the other's, and the coordinator turns those rows into the page after `total` ends. A mean over all of them describes no search that happened.
 
 At 1% a quiet hour may hold a handful of samples. Quote medians with their counts, and do not read a p99 from fewer than a few thousand.
 
