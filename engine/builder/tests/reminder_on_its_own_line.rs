@@ -5,7 +5,8 @@
 //! reminder and keeps the line break, so `t:room o:/^$/` is 61 printings there; this engine took
 //! the break as well and answered none. Nothing about it is a Room's: `o:/\n$/ include:extras` is
 //! 135 printings, meld halves, tokens and theme cards among them, and each ends a face so. Every
-//! assertion is a probe measured there on 2026-12-24, scoped to the four cards below.
+//! assertion is a probe measured there on 2026-12-24, scoped to the four cards below, but for the
+//! last test, whose creatures are made up.
 //!
 //! `\n$` is the probe, not `^$`: Scryfall answers `o:/^$/` for every one-faced card, Lightning Bolt
 //! included, which is a difference of its own and not this file's. Only the two-faced cards are
@@ -33,11 +34,15 @@ fn fixture(name: &str) -> Value {
 }
 
 fn store() -> BufferStore {
+    store_of(&FIXTURES.iter().map(|name| fixture(name)).collect::<Vec<_>>())
+}
+
+fn store_of(objects: &[Value]) -> BufferStore {
     // One directory per CALL, not per process: the tests below run on parallel threads of one
     // process, and a shared directory lets one test delete the store file another is reading.
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
     let build = BUILDS.fetch_add(1, Ordering::Relaxed);
-    let drafts = FIXTURES.iter().map(|n| transform_row(&fixture(n), true).unwrap().unwrap()).collect();
+    let drafts = objects.iter().map(|card| transform_row(card, true).unwrap().unwrap()).collect();
     let rows: Vec<Value> = finalize(drafts, &TagData::default()).collect();
     let out_dir = std::env::temp_dir().join(format!("sylvan-reminder-line-{}-{build}", std::process::id()));
     let manifest = sylvan_store_builder::build_store(rows.into_iter(), &out_dir, "1754000000").expect("build");
@@ -127,4 +132,33 @@ fn the_faces_the_full_text_and_the_printed_text_are_untouched() {
     for face in 0..2 {
         assert_eq!(found[1]["card_faces"][face]["oracle_text"], printed["card_faces"][face]["oracle_text"]);
     }
+}
+
+/// `is:vanilla` reads the same text and asks whether anything is left of it. Two lines of nothing
+/// but reminders leave the break between them, and the creature is as vanilla as with one line. No
+/// printed creature is so (the theme card Vampires is, and is no creature), so this one is made up.
+#[test]
+fn a_creature_of_two_reminder_lines_is_still_vanilla() {
+    let creature = |name: &str, id: &str, text: &str| {
+        let mut card = fixture("hanweir_garrison_emn_130");
+        for (key, value) in [("name", name), ("id", id), ("oracle_id", id), ("oracle_text", text)] {
+            card[key] = json!(value);
+        }
+        card
+    };
+    let store = store_of(&[
+        creature("Two Reminders", "00000000-0000-4000-8000-000000000001", "(Reminder one.)\n(Reminder two.)"),
+        creature("One Ability", "00000000-0000-4000-8000-000000000002", "Flying\n(Reminder two.)"),
+    ]);
+    assert_eq!(names(&store, "o", r"^\n$"), ["Two Reminders"], "the break is there to be trimmed");
+    let vanilla = json!({
+        "node_type": "CardBinaryOperatorNode",
+        "kwargs": {
+            "lhs": {"node_type": "CardAttributeNode", "kwargs": {"attribute_name": "card_is_tags", "original_attribute": "is"}},
+            "op": ":",
+            "rhs": ["vanilla"],
+        },
+    });
+    let found: Vec<Value> = cards(&store, &vanilla).iter().map(|c| c["name"].clone()).collect();
+    assert_eq!(found, ["Two Reminders"]);
 }
