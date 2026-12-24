@@ -97,6 +97,8 @@ function region(router: string, ...objects: (string | null)[]) {
 	let cancelled = 0;
 	let sparse = false;
 	let pinless = false;
+	/** How many cards match at each rightly spelled gather, in turn, once a test says; the last repeats. */
+	let matches: number[] = [];
 	const answer = async (call: string, opts: Record<string, unknown>) => {
 		const build = objects[Math.min(calls.length, objects.length - 1)] as string | null;
 		const tree = String(opts.filterTreeJson ?? "");
@@ -116,9 +118,14 @@ function region(router: string, ...objects: (string | null)[]) {
 		return { cards, riders };
 	};
 	const json = (call: string) => async (opts: Record<string, unknown>) => {
-		const { cards, riders } = await answer(call, opts);
+		const { cards: found, riders } = await answer(call, opts);
+		let [cards, totalCards] = [found, found.length];
+		if (call === "gather" && matches.length > 0 && found.length > 0) {
+			totalCards = (matches.length > 1 ? matches.shift() : matches[0]) as number;
+			cards = Number(opts.offset) < totalCards ? found : [];
+		}
 		const cardsBytes = new TextEncoder().encode(JSON.stringify(cards));
-		return { totalCards: cards.length, cardsBytes, rowCount: cards.length, ...riders };
+		return { totalCards, cardsBytes, rowCount: cards.length, ...riders };
 	};
 	const objectsOf = (call: string) => async (opts: Record<string, unknown>) => {
 		const { cards, riders } = await answer(call, opts);
@@ -173,6 +180,7 @@ function region(router: string, ...objects: (string | null)[]) {
 		cancelled: () => cancelled,
 		drawsNothing: () => (sparse = true),
 		pinsNothing: () => (pinless = true),
+		matching: (...counts: number[]) => (matches = counts),
 	};
 }
 
@@ -338,6 +346,37 @@ test("once a tag is known to be spelled two ways, a later step that cannot be ch
 		status: 200,
 		calls: ["random", "gather", "gather"],
 	});
+});
+
+test("a random draw made again over fewer cards keeps, corrects and guards the spelling like the first", async () => {
+	const random = spyOn(Math, "random").mockReturnValue(0.99);
+	try {
+		// The sample is corrected to the objects' spelling; nine cards are counted and three are left.
+		for (const [objects, status, offsets] of [
+			// All on one build: the extra draw is asked once, in the corrected spelling.
+			[[OLD], 200, [0, 8, 2]],
+			// The extra draw meets the other build: corrected once more, at the same offset.
+			[[OLD, OLD, OLD, OLD, NEW], 200, [0, 8, 2, 2]],
+			// It is answered by an object that checks nothing, or the builds move under its second ask.
+			[[OLD, OLD, OLD, OLD, null], 503, [0, 8, 2]],
+			[[OLD, OLD, OLD, OLD, NEW, OLD], 503, [0, 8, 2, 2]],
+		] as const) {
+			const { get, calls, drawsNothing, matching } = region(NEW, ...objects);
+			drawsNothing();
+			matching(9, 3);
+			const res = await get("/cards/random?q=otag%3Areanimate-copy");
+			const gathers = calls.filter((c) => c.call === "gather");
+			expect({ objects, status: res.status, offsets: gathers.map((c) => c.opts.offset) }).toEqual({
+				objects,
+				status,
+				offsets: [...offsets],
+			});
+			expect(res.headers.get("cache-control")).toBe("no-cache");
+			expect(gathers[2]?.tree).toContain(SLUG[OLD] as string);
+		}
+	} finally {
+		random.mockRestore();
+	}
 });
 
 test("a search pinned to one partition is asked again of that partition, not gathered", async () => {
