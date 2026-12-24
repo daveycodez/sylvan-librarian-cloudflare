@@ -2548,7 +2548,7 @@ describe("an abandoned object gives its storage back only when nobody is calling
 	});
 });
 
-describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4.ts)", () => {
+describe("LZ4 on a gather's card replies (reply-lz4.ts)", () => {
 	const WIDTH = 12;
 	const MANIFEST = {
 		store_key: "card-store-v1-7.store",
@@ -2582,11 +2582,9 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 	});
 	type Shaping = Parameters<typeof encodeReply>[2];
 
-	/** The coordinator engine-oc-p0, eleven siblings, and apac-se's copies of them. */
-	function twelve(
-		setting: unknown,
-		{ cold = false, old = [] as number[], stuck = -1, pushed = MANIFEST, damaged = 0 } = {},
-	) {
+	/** The coordinator engine-oc-p0, eleven siblings, and apac-se's copies of them. The `preLz4` ones are
+	 * on a build that never heard of the encoding, so they ignore the ask. */
+	function twelve({ cold = false, preLz4 = [] as number[], stuck = -1, pushed = MANIFEST, damaged = 0 } = {}) {
 		gatherStore = {
 			ownLoad: Promise.resolve(),
 			loaded: !cold,
@@ -2609,7 +2607,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 				}
 				const packed = packet(p, inline);
 				const reply = {
-					...(old.includes(p) ? { packed } : encodeReply(packed, inline, shaping, lz4Codec.encode)),
+					...(preLz4.includes(p) ? { packed } : encodeReply(packed, inline, shaping, lz4Codec.encode)),
 					storeKey: `card-store-v1-7-p${p}.store`,
 					sortKeyVersion: 1,
 					shape: shaping.shape,
@@ -2638,7 +2636,6 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 		};
 		let engine: Engine;
 		const env = {
-			...(setting === undefined ? {} : { SEARCH_REPLY_LZ4: setting }),
 			SEARCH_ENGINE: {
 				idFromName: (name: string) => name,
 				get: (name: string | typeof id) => {
@@ -2693,93 +2690,53 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 		resetSiblingMemoryForTests();
 	});
 
-	test("unset, off or unrecognised: no sibling is offered it and the codec never runs", async () => {
-		for (const setting of [undefined, "off", "0", "yes"]) {
-			const { asks, encodings, page } = twelve(setting);
-			expect(await page()).toEqual(WHOLE);
-			expect(asks).toHaveLength(WIDTH - 1);
-			expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
-			expect(encodings.every((e) => e === undefined)).toBe(true);
-			expect(lz4Runs).toEqual({ encoded: 0, decoded: 0 });
-		}
-	});
-
-	test("on: eleven frames, decoded once each, the same page; its own partition is never encoded", async () => {
-		const { asks, encodings, page } = twelve("on");
+	test("eleven frames, decoded once each, the same page; its own partition is never encoded", async () => {
+		const { asks, encodings, page } = twelve();
 		expect(await page()).toEqual(WHOLE);
 		expect(asks.map((a) => a.shaping.accept)).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
 		expect(encodings).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
 		expect(lz4Runs).toEqual({ encoded: WIDTH - 1, decoded: WIDTH - 1 });
 	});
 
-	test("on, while a deploy is rolling: siblings on the build before answer raw, and the page is the same", async () => {
-		const { encodings, page } = twelve("on", { old: [2, 5, 11] });
+	test("beside siblings on a build from before LZ4: they answer raw, and the page is the same", async () => {
+		const { encodings, page } = twelve({ preLz4: [2, 5, 11] });
 		expect(await page()).toEqual(WHOLE);
 		expect(encodings.filter((e) => e === undefined)).toHaveLength(3);
 		expect(lz4Runs.decoded).toBe(WIDTH - 4);
 	});
 
-	test("on: a second page and a /search page are asked as they always were", async () => {
-		const { engine, asks, page } = twelve("on");
+	test("a second page and a /search page are asked as they always were", async () => {
+		const { engine, asks, page } = twelve();
 		await page({ ...OPTS, offset: 1 });
 		await engine.gatherSearchAsJson(OPTS, "rows");
 		expect(asks).toHaveLength(2 * (WIDTH - 1));
 		expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
 	});
 
-	test("on: a CSV page's narrow rows are asked raw, and the CSV is the one it is when off", async () => {
+	test("a CSV page's narrow rows are asked raw, and none of them is encoded", async () => {
 		cardWriter = (rowJson) => rowJson;
 		try {
-			const csv = async (setting: unknown) => {
-				const { engine, asks } = twelve(setting);
-				const envelope = { csv: true, pretty: false, pageOffset: 0, noMatchDetails: "", beyondEndDetails: "" };
-				const body = JSON.stringify({ call: "cards2", opts: OPTS, baseUrl: "https://x", cache: {}, envelope });
-				const page = await engine.fetch(new Request("https://engine/engine/payload", { method: "POST", body }));
-				expect(page.status).toBe(200);
-				expect(asks.map((a) => a.shaping.shape)).toEqual(Array(WIDTH - 1).fill("rows"));
-				expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
-				return page.text();
-			};
-			const on = await csv("on");
-			expect(on.trim().split("\n")).toHaveLength(1 + WIDTH);
-			expect(on).toBe(await csv(undefined));
+			const { engine, asks } = twelve();
+			const envelope = { csv: true, pretty: false, pageOffset: 0, noMatchDetails: "", beyondEndDetails: "" };
+			const body = JSON.stringify({ call: "cards2", opts: OPTS, baseUrl: "https://x", cache: {}, envelope });
+			const page = await engine.fetch(new Request("https://engine/engine/payload", { method: "POST", body }));
+			expect(page.status).toBe(200);
+			expect(asks.map((a) => a.shaping.shape)).toEqual(Array(WIDTH - 1).fill("rows"));
+			expect(asks.some((a) => "accept" in a.shaping)).toBe(false);
+			expect((await page.text()).trim().split("\n")).toHaveLength(1 + WIDTH);
 			expect(lz4Runs).toEqual({ encoded: 0, decoded: 0 });
 		} finally {
 			cardWriter = null;
 		}
 	});
 
-	test("a percentage draws the arm once a gather: all of its calls offer it, or none do", async () => {
-		const random = spyOn(Math, "random");
-		try {
-			for (const [draw, offered] of [
-				[0.29, true],
-				[0.3, false],
-			] as const) {
-				random.mockClear();
-				random.mockImplementation(() => draw);
-				const { asks, page } = twelve("30");
-				expect(await page()).toEqual(WHOLE);
-				expect(asks.every((a) => (a.shaping.accept === REPLY_LZ4) === offered)).toBe(true);
-				expect(random).toHaveBeenCalledTimes(1);
-			}
-		} finally {
-			random.mockRestore();
-		}
-	});
-
 	test("a cold gather's second invocation offers it for its six siblings and relays their frames undecoded", async () => {
-		const { asks, encodings, groups, page } = twelve("on", { cold: true });
+		const { asks, encodings, groups, page } = twelve({ cold: true });
 		expect(await page()).toEqual(WHOLE);
 		expect(groups).toEqual([{ shape: "cards", baseUrl: "https://x", accept: REPLY_LZ4 }]);
 		expect(asks.map((a) => a.shaping.accept)).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
 		expect(encodings).toEqual(Array(WIDTH - 1).fill(REPLY_LZ4));
 		expect(lz4Runs).toEqual({ encoded: WIDTH - 1, decoded: WIDTH - 1 });
-		// Off, the relay's ask is what it was before the field existed.
-		const off = twelve(undefined, { cold: true });
-		resetSiblingMemoryForTests();
-		expect(await off.page()).toEqual(WHOLE);
-		expect(off.groups).toEqual([{ shape: "cards", baseUrl: "https://x" }]);
 	});
 
 	test("a list or names gather answered from another build decodes nothing of it, then asks every partition", async () => {
@@ -2796,7 +2753,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 			] as const) {
 				Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
 				resetSiblingMemoryForTests();
-				const { asks, page } = twelve("on", { cold });
+				const { asks, page } = twelve({ cold });
 				expect(await page({ ...OPTS, ...chosen })).toEqual(WHOLE);
 				expect(asks).toHaveLength(2 + WIDTH - 1);
 				expect(lz4Runs).toEqual({ encoded: 2 + WIDTH - 1, decoded: WIDTH - 1 });
@@ -2807,17 +2764,18 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 	});
 
 	test("a measured gather reports the bytes that crossed, and the rows as decoded (gather-telemetry.ts)", async () => {
-		const measured = async (setting: unknown) => {
-			const { engine } = twelve(setting);
+		const everySibling = Array.from({ length: WIDTH - 1 }, (_, i) => i + 1);
+		const measured = async (preLz4: number[]) => {
+			const { engine } = twelve({ preLz4 });
 			const got = await engine.gatherScryfallSearch({ ...OPTS, measureGather: true }, "https://x");
 			expect(new TextDecoder().decode(got.cardsBytes)).toBe(WHOLE.bytes);
 			return Object.fromEntries((got.gatherReport ?? "").split(" ").map((f) => f.split("="))) as Record<string, string>;
 		};
-		const [off, on] = [await measured(undefined), await measured("on")];
+		const [raw, framed] = [await measured(everySibling), await measured([])];
 		const rows = Array.from({ length: WIDTH - 1 }, (_, i) => row(i + 1).byteLength).reduce((a, b) => a + b);
-		expect([off.inline_bytes, on.inline_bytes]).toEqual([String(rows), String(rows)]);
-		expect(Number(off.key_bytes)).toBeGreaterThan(rows);
-		expect(Number(on.key_bytes)).toBeLessThan(rows / 10);
+		expect([raw.inline_bytes, framed.inline_bytes]).toEqual([String(rows), String(rows)]);
+		expect(Number(raw.key_bytes)).toBeGreaterThan(rows);
+		expect(Number(framed.key_bytes)).toBeLessThan(rows / 10);
 	});
 
 	describe("asked at a width the store turns out not to have", () => {
@@ -2827,7 +2785,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 			for (const damaged of [0, 1]) {
 				Object.assign(lz4Runs, { encoded: 0, decoded: 0 });
 				resetSiblingMemoryForTests();
-				const { asks, page } = twelve("on", { cold: true, pushed: FIVE, damaged });
+				const { asks, page } = twelve({ cold: true, pushed: FIVE, damaged });
 				expect(await page()).toEqual(WHOLE);
 				expect(asks).toHaveLength(4 + WIDTH - 1);
 				expect(lz4Runs).toEqual({ encoded: 4 + WIDTH - 1, decoded: WIDTH - 1 });
@@ -2835,7 +2793,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 		});
 
 		test("a store that is back at the first width by the next look is gathered again, not answered empty", async () => {
-			const { asks, page } = twelve("on", { cold: true, pushed: FIVE });
+			const { asks, page } = twelve({ cold: true, pushed: FIVE });
 			let looks = 0;
 			Object.defineProperty(gatherStore, "manifest", { get: () => (looks++ === 0 ? MANIFEST : FIVE) });
 			expect((await page()).total).toBe(5);
@@ -2844,7 +2802,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 		});
 
 		test("at the right width a bad frame still fails the search", async () => {
-			await expect(twelve("on", { damaged: 1 }).page()).rejects.toThrow("reply_lz4_decode");
+			await expect(twelve({ damaged: 1 }).page()).rejects.toThrow("reply_lz4_decode");
 		});
 	});
 
@@ -2857,7 +2815,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 			wakingFloorMs: 5,
 			crossAfterMs: 5,
 		});
-		const { asks, page } = twelve("on", { stuck: 4 });
+		const { asks, page } = twelve({ stuck: 4 });
 		expect(await page()).toEqual(WHOLE);
 		await new Promise((resolve) => setTimeout(resolve, 80));
 		const toFour = asks.filter((a) => a.to.endsWith(":4"));
@@ -2868,7 +2826,7 @@ describe("LZ4 on a gather's card replies, by the SEARCH_REPLY_LZ4 var (reply-lz4
 	});
 
 	test("a partition answers searchKeys with a labelled frame only when asked for one", async () => {
-		const { engine } = twelve(undefined);
+		const { engine } = twelve();
 		const asked = await engine.searchKeys(OPTS, 1, { shape: "cards", baseUrl: "", accept: REPLY_LZ4 });
 		expect(asked.encoding).toBe(REPLY_LZ4);
 		expect(Bun.deepEquals(lz4Codec.decode(asked.packed), packet(0, 1))).toBe(true);

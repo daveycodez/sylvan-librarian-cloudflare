@@ -3,7 +3,7 @@
 // a frame, a raw packet it would not shrink, or a raw packet from a build that never heard of the
 // ask; only the one ask that carries whole cards offers the encoding; an accepted reply is decoded
 // once and a superseded one never; and nothing malformed gets past the lengths into wasm, or past
-// the checksum out of it. The object's own wiring (the var, hedges, the relay) is in rendezvous.test.ts.
+// the checksum out of it. The object's own wiring (hedges, the relay) is in rendezvous.test.ts.
 
 import { describe, expect, test } from "bun:test";
 import {
@@ -16,14 +16,7 @@ import {
 	runTwoPhase,
 	type SearchKeysReply,
 } from "../../src/engine/gather";
-import {
-	decodeReply,
-	encodeReply,
-	REPLY_LZ4,
-	REPLY_LZ4_MAX_RAW,
-	REPLY_LZ4_MIN_RAW,
-	replyLz4Share,
-} from "../../src/engine/reply-lz4";
+import { decodeReply, encodeReply, REPLY_LZ4, REPLY_LZ4_MAX_RAW, REPLY_LZ4_MIN_RAW } from "../../src/engine/reply-lz4";
 import { type GroupedKeys, splitClients } from "../../src/engine/sibling-split";
 import type { EngineSearchOptions } from "../../src/engine/types";
 import { newEngine } from "./wasm-engine";
@@ -54,16 +47,6 @@ const replyOf = (over: Partial<SearchKeysReply>): SearchKeysReply => ({
 	sortKeyVersion: 1,
 	shape: "cards",
 	...over,
-});
-
-describe("SEARCH_REPLY_LZ4", () => {
-	test("on, a percentage, and off for everything else", () => {
-		expect(replyLz4Share("on")).toBe(1);
-		expect([replyLz4Share("1"), replyLz4Share("50"), replyLz4Share(100)]).toEqual([0.01, 0.5, 1]);
-		for (const off of [undefined, null, "", "off", "0", "101", "-5", "5.5", "50%", "true", "ON"]) {
-			expect(replyLz4Share(off)).toBe(0);
-		}
-	});
 });
 
 describe("what a partition sends", () => {
@@ -284,7 +267,7 @@ const RAW: GatherShaping = {
 	},
 };
 
-/** A gather in the LZ4 arm, counting what it decodes. */
+/** A gather that offers LZ4, counting what it decodes. */
 function lz4() {
 	const decoded: Uint8Array[] = [];
 	const shaping: GatherShaping = {
@@ -368,14 +351,14 @@ describe("the page is the raw page", () => {
 });
 
 describe("only the ask that carries whole cards offers LZ4", () => {
-	test("off: the ask is exactly what it was, and nothing is encoded", async () => {
+	test("a gather with nothing to decode it: the ask names no encoding, and nothing is encoded", async () => {
 		const { clients, asks, replies } = fleet([{}, {}]);
 		await pageOf(clients, RAW);
 		for (const a of asks) expect(Object.keys(a.shaping).sort()).toEqual(["baseUrl", "reshape", "shape"]);
 		expect(replies.every((r) => !("encoding" in r))).toBe(true);
 	});
 
-	test("on: no function crosses with the offer, and phase 2 is asked as it always was", async () => {
+	test("no function crosses with the offer, and phase 2 is asked as it always was", async () => {
 		// All of one partition's rows are wanted, past what it carried inline: phase 2 fetches them.
 		const { clients, asks, rowAsks } = fleet([{}, {}, {}]);
 		await runTwoPhase(clients, { ...OPTS, limit: 120 }, lz4().shaping, noWait);
@@ -401,7 +384,7 @@ describe("only the ask that carries whole cards offers LZ4", () => {
 		}
 	});
 
-	test("a later page, the deep-page probe, rows and columns are asked raw even when it is on", async () => {
+	test("a later page, the deep-page probe, rows and columns are asked raw even so", async () => {
 		for (const [opts, shape] of [
 			[{ ...OPTS, offset: 10 }, "cards"],
 			[{ ...OPTS, offset: 20_000 }, "cards"],
