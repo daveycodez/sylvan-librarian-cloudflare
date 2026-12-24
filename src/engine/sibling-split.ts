@@ -81,6 +81,10 @@ export interface SearchKeysGroupReply {
 	calls: GroupedKeys[];
 }
 
+/** One grouped sibling's reply, for a group that need not be waited for whole (warm-split.ts); undefined
+ * when there is none. Never rejects. */
+export type GroupedEntry = (partition: number) => Promise<GroupedKeys | undefined>;
+
 /**
  * `clients` with the `grouped` partitions' FIRST searchKeys answered by ONE call to `sendGroup`,
  * sent when the first of them is asked, with the arguments it was asked with. Each grouped partition
@@ -94,12 +98,15 @@ export interface SearchKeysGroupReply {
 export function splitClients(
 	clients: PartitionClient[],
 	grouped: readonly number[],
-	sendGroup: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping) => Promise<SearchKeysGroupReply>,
+	sendGroup: (
+		opts: EngineSearchOptions,
+		inlineRows: number,
+		shaping: RowShaping,
+	) => Promise<SearchKeysGroupReply> | GroupedEntry,
 	heard: (entry: GroupedKeys) => void,
 ): PartitionClient[] {
 	const members = new Set(grouped);
-	let group: { args: [EngineSearchOptions, number, RowShaping]; reply: Promise<SearchKeysGroupReply | null> } | null =
-		null;
+	let group: { args: [EngineSearchOptions, number, RowShaping]; entry: GroupedEntry } | null = null;
 	const spent = new Set<number>();
 	return clients.map((client, partition) => {
 		if (!members.has(partition)) return client;
@@ -109,9 +116,11 @@ export function splitClients(
 				if (spent.has(partition)) return client.searchKeys(opts, inlineRows, shaping);
 				spent.add(partition);
 				if (group === null) {
+					const sent = sendGroup(opts, inlineRows, shaping);
+					const reply = typeof sent === "function" ? null : sent.catch(() => null);
 					group = {
 						args: [opts, inlineRows, shaping],
-						reply: sendGroup(opts, inlineRows, shaping).catch(() => null),
+						entry: typeof sent === "function" ? sent : async (p) => (await reply)?.calls.find((c) => c.partition === p),
 					};
 				}
 				const [askedOpts, askedInline, askedShaping] = group.args;
@@ -119,8 +128,7 @@ export function splitClients(
 				if (askedOpts !== opts || askedInline !== inlineRows || askedShaping !== shaping) {
 					return client.searchKeys(opts, inlineRows, shaping);
 				}
-				const answered = await group.reply;
-				const entry = answered?.calls.find((c) => c.partition === partition);
+				const entry = await group.entry(partition);
 				if (entry?.ok) {
 					heard(entry);
 					return entry.reply;

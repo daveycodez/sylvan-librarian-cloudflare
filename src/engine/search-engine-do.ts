@@ -1374,6 +1374,8 @@ export class SearchEngine extends DurableObject<Env> {
 		const started = Date.now();
 		// Read now, before the arm can change it: the gathers already running here.
 		const inflight = this.inFlightGathers - 1;
+		// A restricted gather that fell back to this one has calls of its own in the trace.
+		const before = trace.length;
 		const limiter = new SiblingLimiter(this.siblingLoad);
 		let group: GroupCall | null = null;
 		const evidence = new GatherEvidence(width - 1);
@@ -1395,7 +1397,9 @@ export class SearchEngine extends DurableObject<Env> {
 							),
 						),
 					);
-					return group.ask((publish) => this.askGroup(opts, inlineRows, shaping, plan.grouped, width, half, publish));
+					return group.entries((publish) =>
+						this.askGroup(opts, inlineRows, shaping, plan.grouped, width, half, publish),
+					);
 				},
 				(entry) => {
 					if (entry.timing) trace.push(entry.timing);
@@ -1409,13 +1413,14 @@ export class SearchEngine extends DurableObject<Env> {
 				// A failed gather's grouped siblings are not to be asked directly once the group is closed.
 				if (!answered) evidence.keys.end();
 				group?.close();
+				const calls = trace.slice(before);
 				// The trial's own result, for split and control alike. Only enrolled gathers log it.
 				console.log(
 					`[${this.label}] warm split trial: arm=${arm} group=${group?.outcome ?? "none"} ` +
 						`ms=${Date.now() - started} answered=${answered ? "yes" : "no"} ` +
-						`rows_calls=${trace.filter((c) => c.method === "fetchRows").length} ` +
-						`hedged=${trace.filter((c) => c.hedge).length} ` +
-						`wake=${trace.reduce((max, c) => Math.max(max, c.acquireMs), 0)} inflight=${inflight}`,
+						`rows_calls=${calls.filter((c) => c.method === "fetchRows").length} ` +
+						`hedged=${calls.filter((c) => c.hedge).length} ` +
+						`wake=${calls.reduce((max, c) => Math.max(max, c.acquireMs), 0)} inflight=${inflight}`,
 				);
 			},
 		};

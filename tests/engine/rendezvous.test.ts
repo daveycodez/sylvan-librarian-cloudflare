@@ -2121,6 +2121,8 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			reversioned: new Set<number>(),
 			neighbourBuild: "7",
 			neighbourMs: (_partition: number): number => 0,
+			/** How long a sibling takes to answer. */
+			takes: (_partition: number): number => 2,
 			/** Siblings whose first keys call loses its connection after so many ms. */
 			breaks: new Map<number, number>(),
 			keys: [] as number[],
@@ -2187,7 +2189,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 						await new Promise((resolve) => setTimeout(resolve, breaksAt));
 						throw Object.assign(new Error("Network connection lost."), { retryable: true });
 					}
-					await (held ? released : new Promise((resolve) => setTimeout(resolve, 2)));
+					await (held ? released : new Promise((resolve) => setTimeout(resolve, at.takes(p))));
 				} finally {
 					at.open--;
 				}
@@ -2460,7 +2462,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		return Promise.reject(new Error("Network connection lost."));
 	};
 
-	test("a sibling still on the last build: split or not, no neighbour can be judged, and the page is right", async () => {
+	test("a stale answer heard before the rescues are due: split or not, none can be judged, and the page is right", async () => {
 		// The group's connection lost or not, before the first rescue is due or after it.
 		for (const floorMs of [30, 120]) {
 			restoreHedge();
@@ -2481,6 +2483,31 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			expect(seen).toHaveLength(3);
 			for (const run of seen) expect(await run()).toEqual({ page: wholePage(WIDTH), before: false });
 		}
+	});
+
+	test("KNOWN DIFFERENCE: a slow stale answer the split hears early stops rescues an unsplit gather makes", async () => {
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 200, wakingFloorMs: 200, crossAfterMs: 10 });
+		const rescues: number[] = [];
+		for (const value of [undefined, "100"]) {
+			const { at, rescued } = region(value);
+			logged.length = 0;
+			for (const p of [1, 2, 3, 4]) at.stuck.add(p);
+			at.takes = (p) => (p === 11 ? 140 : 40);
+			at.behind.add(11);
+			expect((await rescued()).page).toBe(wholePage(WIDTH));
+			rescues.push(logged.filter((l) => l.includes("] sibling hedge") && l.includes("won by hedge")).length);
+		}
+		expect(rescues).toEqual([4, 0]);
+	});
+
+	test("a grouped sibling failing beside stuck ones is asked again at once, and makes the quorum", async () => {
+		const { at, rescued } = region("100");
+		for (const p of [1, 2, 3, 4, 6]) at.stuck.add(p);
+		at.failing.add(11);
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(at.keys.filter((p) => p === 11)).toHaveLength(2);
+		expect([...at.neighbour].sort()).toEqual(["keys:1", "keys:2", "keys:3", "keys:4", "keys:6"]);
 	});
 
 	test("the group's connection lost: the replies it had are kept, and only the others asked again", async () => {
@@ -2570,6 +2597,17 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		await gather({ ...OPTS, filterTreeJson: '{"other":1}' });
 		expect(logged.filter((l) => l.includes("warm split trial"))).toEqual([expect.stringMatching(/ inflight=0$/)]);
 		await late;
+	});
+
+	test("the trial line leaves out the calls of a restricted gather that fell back to this one", () => {
+		const { engine } = region("100");
+		const earlier = { partition: 1, method: "fetchRows", ms: 9, acquireMs: 9, failed: false };
+		const trial = (engine as unknown as { warmTrial(w: number, t: unknown[]): { end(a: boolean): void } }).warmTrial(
+			WIDTH,
+			[earlier],
+		);
+		trial.end(true);
+		expect(logged).toEqual([expect.stringContaining(" rows_calls=0 hedged=0 wake=0 ")]);
 	});
 
 	test("the group's return lost on its way back: its replies are used all the same", async () => {

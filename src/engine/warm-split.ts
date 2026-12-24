@@ -32,7 +32,7 @@
 
 import { HedgeEvidence, PhaseBuild } from "./sibling-hedge";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
-import type { GroupedKeys, SearchKeysGroupReply, SplitPlan } from "./sibling-split";
+import type { GroupedEntry, GroupedKeys, SearchKeysGroupReply, SplitPlan } from "./sibling-split";
 import { planSplit } from "./sibling-split";
 
 /**
@@ -156,6 +156,7 @@ export class GroupCall {
 	private id = "";
 	private readonly abort = new AbortController();
 	private resolve: (reply: SearchKeysGroupReply) => void = () => {};
+	private readonly broken = new Map<number, (entry: GroupedKeys) => void>();
 
 	constructor(
 		private readonly desk: GroupDesk,
@@ -163,6 +164,25 @@ export class GroupCall {
 		private readonly send: (ticket: string, signal: AbortSignal) => Promise<unknown>,
 		private readonly arrivalMs = GROUP_ARRIVAL_MS,
 	) {}
+
+	/**
+	 * Ask, and hear of each sibling by itself. An answer comes with the whole group's, but a FAILURE as
+	 * soon as it is published: the coordinator asks that sibling again directly, and the answer may be
+	 * the one that lets the stuck calls the group is still waiting for be hedged.
+	 */
+	entries(siblings: GroupTicket["ask"]): GroupedEntry {
+		const reply = this.ask((publish) =>
+			siblings((entry) => {
+				publish(entry);
+				if (!entry.ok) this.broken.get(entry.partition)?.(entry);
+			}),
+		);
+		return (partition) =>
+			Promise.race([
+				new Promise<GroupedKeys>((resolve) => this.broken.set(partition, resolve)),
+				reply.then(({ calls }) => calls.find((c) => c.partition === partition)),
+			]);
+	}
 
 	/** Never rejects: a sibling with no entry in the reply was not answered for. */
 	ask(siblings: GroupTicket["ask"]): Promise<SearchKeysGroupReply> {
