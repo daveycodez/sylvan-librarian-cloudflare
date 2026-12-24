@@ -151,7 +151,8 @@ describe("explainWireTree", () => {
 describe("explainWireTree over the real parser", () => {
 	// Verified against upstream parsed_query.to_human_explanation() on the same
 	// queries; the only divergences are the wire tree's value normalizations
-	// (titlecased/folded strings), documented in src/routes/explanation.ts.
+	// (titlecased/folded strings) and the banned:/restricted: wording (upstream
+	// #1131), both documented in src/routes/explanation.ts.
 	const cases: [query: string, explanation: string][] = [
 		["t:elf", "the type contains Elf"],
 		["c:wu", "the color is White/Blue ({W}{U})"],
@@ -160,7 +161,22 @@ describe("explainWireTree over the real parser", () => {
 		["pow>2 tou<5", "the power > 2 and the toughness < 5"],
 		['o:"draw a card"', "the oracle text contains draw a card"],
 		["f:modern", "it's legal in modern"],
-		["banned:legacy", "it's legal in legacy"],
+		["f=modern", "it's legal in modern"],
+		["format:modern", "it's legal in modern"],
+		["format=modern", "it's legal in modern"],
+		["legal:modern", "it's legal in modern"],
+		["legal=modern", "it's legal in modern"],
+		["banned:legacy", "it's banned in legacy"],
+		["banned=legacy", "it's banned in legacy"],
+		["BANNED:Commander", "it's banned in commander"],
+		["restricted:vintage", "it's restricted in vintage"],
+		["restricted=vintage", "it's restricted in vintage"],
+		["-f:modern", "not (it's legal in modern)"],
+		["-banned:commander", "not (it's banned in commander)"],
+		["-restricted=vintage", "not (it's restricted in vintage)"],
+		["banned:legacy format:modern", "it's banned in legacy and it's legal in modern"],
+		["f:vintage restricted:vintage", "it's legal in vintage and it's restricted in vintage"],
+		["banned:legacy or restricted:vintage", "(it's banned in legacy or it's restricted in vintage)"],
 		["r:rare", "the rarity contains rare"],
 		["s:neo", "the set contains neo"],
 		["(t:elf cmc<2) or c:g", "((the type contains Elf and the mana value < 2) or the color is Green ({G}))"],

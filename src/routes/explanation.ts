@@ -12,8 +12,11 @@
 //   - keywords/types/tags/legalities: the wire carries the normalized list
 //     entry ("Flying", "Elf", "modern"), not the user's spelling;
 //   - exact name (!"..."): the wire value is lowercased.
-// Everything structural — operators, joins, grouping, the special per-column
-// phrasings — matches upstream exactly.
+// One deliberate divergence: "banned:legacy" is "it's banned in legacy" and
+// "restricted:vintage" is "it's restricted in vintage", where upstream says
+// "it's legal in" for both (jbylund/sylvan_librarian#1131, open).
+// Everything else structural — operators, joins, grouping, the special
+// per-column phrasings — matches upstream exactly.
 
 /** One {node_type, kwargs} node of the engine-wire filter tree. */
 interface WireNode {
@@ -117,10 +120,14 @@ function capitalize(word: string): string {
 	return word.length === 0 ? word : (word[0] as string).toUpperCase() + word.slice(1).toLowerCase();
 }
 
+/** The keyword as typed, which several aliases of one column are told apart by. */
+function originalAttribute(node: WireNode): string {
+	return typeof node.kwargs.original_attribute === "string" ? node.kwargs.original_attribute.toLowerCase() : "";
+}
+
 function attributeName(node: WireNode): string {
 	const attr = typeof node.kwargs.attribute_name === "string" ? node.kwargs.attribute_name.toLowerCase() : "";
-	const original =
-		typeof node.kwargs.original_attribute === "string" ? node.kwargs.original_attribute.toLowerCase() : "";
+	const original = originalAttribute(node);
 	// Upstream explains the AST *before* wire serialization resolves a type:
 	// query against card_types vs card_subtypes, so "t:elf" explains as "the
 	// type contains ...". The wire keeps the original alias; undo the
@@ -246,7 +253,10 @@ function formatCardAttributeExplanation(
 		return `the color identity is ${rhsStr}`;
 	}
 	if (dbColumnName === "card_legalities" && (op === "=" || op === ":")) {
-		return `it's legal in ${rhsStr}`;
+		// All five aliases share the column; the one typed decides the status the engine tests.
+		const typed = originalAttribute(lhs);
+		const status = typed === "banned" || typed === "restricted" ? typed : "legal";
+		return `it's ${status} in ${rhsStr}`;
 	}
 	if (dbColumnName === "card_colors" && (op === "=" || op === ":")) {
 		return `the color is ${rhsStr}`;
