@@ -109,6 +109,7 @@ import { cardNamesOf } from "./card-names";
 import { type CardRestriction, cardRestrictionOf } from "./card-restriction";
 import { emptyCollectionAnswer } from "./collection-batch";
 import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";
+import { noteGatherMoved } from "./gather-telemetry";
 import { nameReplySettles } from "./name-settle";
 import { NAMED_CONTAINMENT_LIMIT, resolveNamedFuzzyStaged, weakWinnerOrContained } from "./named-fuzzy";
 import type { OracleTagPartitions } from "./oracle-tag-partitions";
@@ -786,6 +787,8 @@ export class PartitionedEngine implements Engine {
 		 * — null when it cannot in time, or the build has none: every `otag:` term is then ALL. Asked
 		 * only by a search whose filter carries an `otag:` term. */
 		private readonly awaitOracleTags: (() => Promise<OracleTagPartitions | null>) | null = null,
+		/** Whether to measure the next gather (gather-telemetry.ts sampleGather); asked once for each. */
+		private readonly measureGather: () => boolean = () => false,
 	) {}
 
 	/**
@@ -1076,6 +1079,18 @@ export class PartitionedEngine implements Engine {
 			// `0/N` for an empty restriction, though one partition answers it.
 			this.listPartitions = `${restricted?.partitions.length ?? only.length}/${this.n}`;
 		}
+		if (this.measureGather()) gatherOpts = { ...gatherOpts, measureGather: true };
+		/** The second coordinator asked, its answer or its error marked as such when measured. */
+		const elsewhere = async (partition: number, asked: EngineSearchOptions): Promise<T> => {
+			try {
+				const answer = await gathered(this.at(partition), asked);
+				noteGatherMoved(answer);
+				return answer;
+			} catch (err) {
+				noteGatherMoved(err);
+				throw err;
+			}
+		};
 		try {
 			return await gathered(this.at(coordinator), gatherOpts);
 		} catch (err) {
@@ -1090,11 +1105,11 @@ export class PartitionedEngine implements Engine {
 				console.warn(`list gather partition ${coordinator} not answering (${err}); gathering everywhere from ${next}`);
 				const { gatherPartitions: _, ...everywhere } = gatherOpts;
 				this.listPartitions = null;
-				return gathered(this.at(next), everywhere);
+				return elsewhere(next, everywhere);
 			}
 			const next = candidates[(at + 1) % candidates.length] as number;
 			console.warn(`gather coordinator partition ${coordinator} not answering (${err}); failing over to ${next}`);
-			return gathered(this.at(next), gatherOpts);
+			return elsewhere(next, gatherOpts);
 		}
 	}
 
