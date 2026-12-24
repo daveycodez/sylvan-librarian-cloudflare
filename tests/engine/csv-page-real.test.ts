@@ -148,6 +148,9 @@ describe.skipIf(!readable)(`CSV pages off the local store (${STORE_DIR})`, () =>
 				count = Number(/out of range \((\d+) printings/.exec(String(err))?.[1] ?? 0);
 			}
 			expect(count).toBeGreaterThan(0);
+			// The count is the engine's word; its last printing and the first one past it are the check.
+			expect(fetch(Uint32Array.of(count - 1), ["name"], "rows").length).toBe(1);
+			expect(() => fetch(Uint32Array.of(count), ["name"], "rows")).toThrow("out of range");
 			for (let from = 0; from < count; from += 500) {
 				const ids = Uint32Array.from({ length: Math.min(500, count - from) }, (_, i) => from + i);
 				const want = cardsToCsv(parse(joinJsonArray(fetch(ids, CARD_OBJECT_FIELDS, "cards"))));
