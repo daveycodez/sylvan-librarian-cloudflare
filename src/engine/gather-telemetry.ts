@@ -262,6 +262,7 @@ const lastOf = (arrivals: Iterable<Arrival>): Arrival | undefined => {
 
 /** Whether a partition had its store when it was asked. One cold reply outranks any number of warm ones. */
 type Warmth = "cold" | "unknown" | "warm";
+type Acquisition = { acquireMs?: number; warm?: boolean };
 const WARMTH: Warmth[] = ["cold", "unknown", "warm"];
 
 /** Measures one gather, start to finish; `report` is what crosses back to the Worker. */
@@ -440,20 +441,23 @@ export class GatherMeter implements GatherObserver {
 			searchKeys: (opts, inlineRows, shaping) =>
 				client.searchKeys(opts, inlineRows, shaping).then((reply) => {
 					arrived(this.current?.phase === "probe" ? pass.probe : pass.keys, reply.packed.byteLength);
-					this.loaded(reply.acquireMs ?? 0);
-					if (!local) this.noteWarmth(partition, reply.warm);
+					this.acquired(partition, local, reply);
 					return reply;
 				}),
 			fetchRows: (vpids, fields, storeKey, shaping) =>
 				client.fetchRows(vpids, fields, storeKey, shaping).then((reply) => {
 					arrived(pass.rows, reply.rowsBytes.byteLength);
+					this.acquired(partition, local, reply);
 					return reply;
 				}),
 			...(client.refresh ? { refresh: client.refresh.bind(client) } : {}),
 		};
 	}
 
-	private noteWarmth(partition: number, warm: boolean | undefined): void {
+	/** What a reply, of keys or of rows, says of its partition's store. */
+	private acquired(partition: number, local: boolean, { acquireMs = 0, warm }: Acquisition): void {
+		this.loaded(acquireMs);
+		if (local) return;
 		const said: Warmth = warm === undefined ? "unknown" : warm ? "warm" : "cold";
 		const held = this.warmth.get(partition) ?? "warm";
 		this.warmth.set(partition, WARMTH[Math.min(WARMTH.indexOf(said), WARMTH.indexOf(held))] as Warmth);

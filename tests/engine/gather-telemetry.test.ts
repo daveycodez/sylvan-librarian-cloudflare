@@ -745,19 +745,21 @@ describe("the call to the coordinator", () => {
 	});
 
 	test("a failure is noted on the error that surfaces, which is the error it always was", async () => {
-		const boom = new EngineCallTimeoutError("no answer");
-		const fails = async () => {
-			await sleep(9);
-			throw boom;
+		// An error of its own for each transport: the note is kept by the error, and one shared between
+		// them would carry the first one's note into the second one's check.
+		const fails = (ms: number, err: Error) => async () => {
+			await sleep(ms);
+			throw err;
 		};
-		const engine = new RemoteEngine(stub({ gatherSearchAsJson: fails, fetch: fails }), "wnam");
-		for (const ask of [
-			() => engine.gatherSearchAsJson(SAMPLED, "rows"),
-			() => engine.scryfallSearchPage(SAMPLED, "https://x", ENVELOPE, {}, "cards2"),
+		const [byRpc, byFetch] = [new EngineCallTimeoutError("no answer"), new EngineCallTimeoutError("no page")];
+		const engine = new RemoteEngine(stub({ gatherSearchAsJson: fails(9, byRpc), fetch: fails(13, byFetch) }), "wnam");
+		for (const { ask, boom, ms } of [
+			{ ask: () => engine.gatherSearchAsJson(SAMPLED, "rows"), boom: byRpc, ms: 9 },
+			{ ask: () => engine.scryfallSearchPage(SAMPLED, "https://x", ENVELOPE, {}, "cards2"), boom: byFetch, ms: 13 },
 		]) {
 			const err = await run<unknown>(ask()).catch((e: unknown) => e);
 			expect(err).toBe(boom);
-			expect(gatherLogSuffix(err)).toBe(" gather[rpc=- ask=9 sends=1 neighbour=0 moved=0 failed]");
+			expect(gatherLogSuffix(err)).toBe(` gather[rpc=- ask=${ms} sends=1 neighbour=0 moved=0 failed]`);
 		}
 	});
 

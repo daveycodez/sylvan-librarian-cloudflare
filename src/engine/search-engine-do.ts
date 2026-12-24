@@ -1067,9 +1067,20 @@ export class SearchEngine extends DurableObject<Env> {
 	 * so. WITHOUT it — a coordinator still on the previous build — the reply is
 	 * the JSON array of row objects that build parses, and carries no `shape`
 	 * key at all: "present" must mean "framed", exactly.
+	 *
+	 * `measure` comes from a measured gather's coordinator alone: the reply then says what this
+	 * object's store was before the call, and what loading it took (gather-telemetry.ts).
 	 */
-	async fetchRows(vpids: number[], fields: string[], storeKey: string, shaping?: RowShaping): Promise<FetchRowsReply> {
+	async fetchRows(
+		vpids: number[],
+		fields: string[],
+		storeKey: string,
+		shaping?: RowShaping,
+		measure?: boolean,
+	): Promise<FetchRowsReply> {
+		const before = measure === true ? { at: Date.now(), warm: tryGetLoadedEngine(this.label) !== null } : null;
 		await this.engine();
+		const acquired = before === null ? {} : { warm: before.warm, acquireMs: Date.now() - before.at };
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
 		if (ops.storeKey !== storeKey) {
@@ -1078,7 +1089,7 @@ export class SearchEngine extends DurableObject<Env> {
 		if (shaping === undefined) {
 			return { rowsBytes: joinJsonArray(decodeRowPacket(ops.fetchRows(vpids, fields, ROWS_SHAPING))) };
 		}
-		return { rowsBytes: ops.fetchRows(vpids, fields, shaping), shape: shaping.shape };
+		return { rowsBytes: ops.fetchRows(vpids, fields, shaping), shape: shaping.shape, ...acquired };
 	}
 
 	/** One client per partition: this object's own store served locally, every
@@ -1101,6 +1112,8 @@ export class SearchEngine extends DurableObject<Env> {
 	): PartitionClient[] {
 		const counted = <S, R>(rpc: (stub: S) => Promise<R>) => tally?.counted(rpc) ?? rpc;
 		const sent = <S, R>(rpc: (stub: S) => Promise<R>) => tally?.sent(rpc) ?? rpc;
+		// fetchRows' last argument, which an unmeasured call does not have at all.
+		const measure: [] | [true] = tally ? [true] : [];
 		// x53: a call still out when its phase's other calls have long answered is sent once more —
 		// see sibling-hedge.ts. One phase per method: the calls judged against each other.
 		const phases = { searchKeys: new HedgePhase(), fetchRows: new HedgePhase() };
@@ -1116,7 +1129,13 @@ export class SearchEngine extends DurableObject<Env> {
 		};
 		type SiblingStub = {
 			searchKeys(opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping): Promise<SearchKeysReply>;
-			fetchRows(vpids: number[], fields: string[], storeKey: string, shaping: RowShaping): Promise<FetchRowsReply>;
+			fetchRows(
+				vpids: number[],
+				fields: string[],
+				storeKey: string,
+				shaping: RowShaping,
+				measure?: boolean,
+			): Promise<FetchRowsReply>;
 			notifyPublish(manifest?: StoreManifest): Promise<{ swapped: boolean; shards: number }>;
 		};
 		/**
@@ -1231,7 +1250,7 @@ export class SearchEngine extends DurableObject<Env> {
 					searchKeys: (opts: EngineSearchOptions, _inlineRows: number, shaping: RowShaping) =>
 						this.searchKeys(opts, 0, shaping),
 					fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) =>
-						this.fetchRows(vpids, fields, storeKey, shaping),
+						this.fetchRows(vpids, fields, storeKey, shaping, ...measure),
 					// The gather's straggler remedy, on this object: the same KV-manifest refresh a
 					// publish notify performs, minus the manifest in hand.
 					refresh: async () => {
@@ -1270,7 +1289,7 @@ export class SearchEngine extends DurableObject<Env> {
 					);
 				},
 				fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) => {
-					const rows = (s: SiblingStub) => s.fetchRows(vpids, fields, storeKey, shaping);
+					const rows = (s: SiblingStub) => s.fetchRows(vpids, fields, storeKey, shaping, ...measure);
 					const here = () => siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where);
 					// `storeKey` is the archive phase 1 pinned, and an object holding any other refuses
 					// the call itself — so the neighbour's rows are that archive's rows or an error.

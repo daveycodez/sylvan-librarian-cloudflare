@@ -704,6 +704,9 @@ export interface FetchRowsReply {
 	 * shape. Absent means the previous build's single JSON array of row objects.
 	 */
 	shape?: RowShape;
+	/** What acquiring the store took and found, as in SearchKeysReply. Only a measured gather's rows say. */
+	acquireMs?: number;
+	warm?: boolean;
 }
 
 /**

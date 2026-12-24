@@ -99,7 +99,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 | Field | Meaning |
 |---|---|
 | `own_warm` | 1 when the coordinator held its store before the gather began |
-| `warm`, `cold`, `unknown` | Siblings that did, did not, or did not say (a build from before the field). A partition asked twice counts as cold if either ask found it cold. |
+| `warm`, `cold`, `unknown` | Siblings that did, did not, or did not say (a build from before the field). A partition asked more than once, for keys and then for rows say, counts as cold if any answer found it cold. |
 | `load` | The longest store load anywhere in the gather, discarded replies and runs included, by a clock that sees only I/O |
 
 `cold` is what the object said before it touched its store. `load=0` alone never means warm: a store reloaded from the object's own SQLite takes no I/O the clock can see.
@@ -127,7 +127,7 @@ At 1% a quiet hour may hold a handful of samples. Quote medians with their count
 
 ## What it cannot say
 
-- **What losers did.** A hedge that lost is counted as sent. What it computed or moved is not known, so it is not estimated: real sibling traffic is at least the bytes shown.
+- **What losers did.** A hedge that lost is counted as sent. What it computed, moved or loaded is not known, so it is not estimated: real sibling traffic is at least the bytes shown. The same goes for a call that failed.
 - **CPU.** A Worker's clock moves only across I/O. Decoding and merging show as 0, and CPU time comes from Cloudflare's own metrics.
 - **Wire size.** Bytes are packet payloads, without RPC framing. If packets are ever compressed, `key_bytes` and `row_bytes` shrink and the `inline_…bytes` do not, because those are measured on decoded rows. Do not divide one by the other.
-- **Everything the coordinator sent.** The refresh told to a sibling on an old build is not counted. Nor is it separated when rows asked of the neighbour region fell back to this one: `rpcs − calls − retries − hedges` is how many did.
+- **Everything the coordinator sent.** The refresh told to a sibling on an old build is not counted, nor is the store it then loads. Nor is it separated when rows asked of the neighbour region fell back to this one: `rpcs − calls − retries − hedges` is how many did.

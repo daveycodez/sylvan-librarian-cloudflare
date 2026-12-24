@@ -705,6 +705,8 @@ describe("a cold gather wakes every partition at once", () => {
 		 */
 		function twelveWide(coordinatorCold: boolean, patienceMs = 60) {
 			const events: string[] = [];
+			/** What each sibling's fetchRows was called with. */
+			const rowArgs: unknown[][] = [];
 			gatherStore = {
 				ownLoad: Promise.resolve(),
 				loaded: !coordinatorCold,
@@ -742,8 +744,11 @@ describe("a cold gather wakes every partition at once", () => {
 						acquireMs: 0,
 					};
 				},
-				async fetchRows() {
-					return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows" };
+				async fetchRows(...args: unknown[]) {
+					rowArgs.push(args);
+					// Evicted since its keys, says the one that is asked to say.
+					const woke = args[4] === true ? { warm: false, acquireMs: 775 } : {};
+					return { rowsBytes: encodeRowPacket([row(p)]), shape: "rows", ...woke };
 				},
 			});
 			const live = JSON.stringify(TWELVE);
@@ -780,7 +785,7 @@ describe("a cold gather wakes every partition at once", () => {
 				},
 			};
 			engine = new SearchEngine({ waitUntil: () => {}, storage, id: selfId } as never, env as never) as never;
-			return { engine, events, groups, maxOpen: () => maxOpen };
+			return { engine, events, groups, rowArgs, maxOpen: () => maxOpen };
 		}
 
 		const expectedPage = `[${Array.from({ length: 2 }, (_, p) => `{"name":"p${p}"}`).join(",")}]`;
@@ -862,6 +867,36 @@ describe("a cold gather wakes every partition at once", () => {
 				expect(fields(measured.headers.get("x-gather-report"))).toMatchObject({ v: 1, calls: WIDTH - 1 });
 				expect(plain.headers.has("x-gather-report")).toBe(false);
 				expect(await measured.text()).toBe(await plain.text());
+			});
+
+			test("a sibling that had to load again for its rows is cold, and its load is the gather's longest", async () => {
+				const { engine, rowArgs } = twelveWide(false, 5);
+				const page = (await engine.gatherSearchAsJson({ ...SAMPLED, offset: 1 }, "rows")) as Measured & {
+					acquireMs: number;
+				};
+				expect(fields(page.gatherReport)).toMatchObject({ row_calls: 2, cold: 2, unknown: WIDTH - 3, load: 775 });
+				// The autoscaler's rider is phase 1's, as it always was.
+				expect(page.acquireMs).toBe(0);
+				rowArgs.length = 0;
+				await engine.gatherSearchAsJson({ ...OPTS, offset: 1 }, "rows");
+				expect(rowArgs.map((args) => args.length)).toEqual([4, 4]);
+			});
+
+			test("a partition's rows say what its store was before it was loaded, when asked to", async () => {
+				const rows = async (...measure: true[]) => {
+					const { engine } = twelveWide(true);
+					Object.assign(gatherStore as object, { ownLoadMs: 900 });
+					objectIsWarm = false;
+					const own = engine as unknown as { fetchRows(...args: unknown[]): Promise<object> };
+					const key = "card-store-v1-7-p0.store";
+					return own.fetchRows([0], ["name"], key, { shape: "rows", baseUrl: "" }, ...measure);
+				};
+				try {
+					expect(await rows(true)).toMatchObject({ shape: "rows", warm: false, acquireMs: 900 });
+					expect(Object.keys(await rows()).sort()).toEqual(["rowsBytes", "shape"]);
+				} finally {
+					objectIsWarm = true;
+				}
 			});
 
 			test("unmeasured, neither the page nor a sibling's reply nor a relay gains a field", async () => {
