@@ -132,11 +132,11 @@ describe("evidence of a gather's two halves", () => {
 	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
 
 	test("each reads both; once a half is ended its answers stand, and nothing it has out or hears counts", () => {
-		const whole = new GatherEvidence(11);
+		const whole = new GatherEvidence({ siblings: 11, build: "7" });
 		const half = whole.half();
 		whole.keys.noteAnswer(5);
 		half.keys.noteAnswer(7);
-		half.noteBuild(reply("7"), "7");
+		half.noteBuild(reply("7"));
 		half.keys.noteUnhedged(1);
 		half.keys.track(new Promise(() => {}));
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
@@ -147,7 +147,7 @@ describe("evidence of a gather's two halves", () => {
 
 		half.keys.end();
 		half.keys.noteAnswer(9);
-		half.noteBuild(reply("8"), "7");
+		half.noteBuild({ ...reply("7"), sortKeyVersion: 2 });
 		half.keysFromNeighbour.add(3);
 		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
 		expect(whole.keys.unhedged).toBe(0);
@@ -161,15 +161,17 @@ describe("evidence of a gather's two halves", () => {
 describe("which answers say what build a neighbour must match", () => {
 	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
 	const refusal = (evidence: GatherEvidence, own: string | undefined, builds: string[]) => {
-		for (const build of builds) evidence.noteBuild(reply(build), own);
+		for (const build of builds) evidence.noteBuild(reply(build));
 		return evidence.refuse(reply("10"), own);
 	};
 
-	test("split: none older than this object's own; a newer one, and any when it has none, still counts", () => {
-		expect(refusal(new GatherEvidence(11), "10", ["9", "10"])).toBeNull();
-		expect(refusal(new GatherEvidence(11), "10", ["9"])).toContain("0 builds");
-		expect(refusal(new GatherEvidence(11), "10", ["10", "11"])).toContain("2 builds");
-		expect(refusal(new GatherEvidence(11), undefined, ["9", "10"])).toContain("2 builds");
+	test("split: only those from the build its coordinator began on", () => {
+		const split = () => new GatherEvidence({ siblings: 11, build: "10" });
+		expect(refusal(split(), "10", ["9", "10", "11"])).toBeNull();
+		expect(refusal(split(), "10", ["9", "11"])).toContain("0 builds");
+		// The object has swapped since: both halves still go by the build it began on.
+		expect(refusal(split(), "11", ["10"])).toBeNull();
+		expect(refusal(split().half(), "11", ["10", "11"])).toBeNull();
 	});
 
 	test("unsplit: every answer, as ever", () => {
@@ -267,7 +269,7 @@ describe("the group call and its ticket", () => {
 	 * `connection`: settles when the caller's side of the call does, answered or lost. */
 	function call({ arrives = now, asked = now, connection = undefined as Promise<void> | undefined, arrivalMs = 20 }) {
 		const desk = new GroupDesk();
-		const whole = new GatherEvidence(11);
+		const whole = new GatherEvidence({ siblings: 11, build: "7" });
 		const half = whole.half();
 		const seen = { ran: 0, aborted: false, id: "" };
 		const group = new GroupCall(
@@ -337,7 +339,7 @@ describe("the group call and its ticket", () => {
 
 	test("the connection lost with some siblings still to answer: the replies in hand are kept", async () => {
 		const desk = new GroupDesk();
-		const half = new GatherEvidence(11).half();
+		const half = new GatherEvidence({ siblings: 11, build: "7" }).half();
 		const group = new GroupCall(desk, half, (id) => Promise.race([desk.serve(id), lost(3)]), 20);
 		let more = (_: GroupedKeys) => {};
 		const reply = await group.ask((publish) => {
@@ -354,7 +356,12 @@ describe("the group call and its ticket", () => {
 
 	test("a failure is heard at once, or on asking when it came first; an answer with the whole group", async () => {
 		const desk = new GroupDesk();
-		const group = new GroupCall(desk, new GatherEvidence(11).half(), (id) => desk.serve(id), 1000);
+		const group = new GroupCall(
+			desk,
+			new GatherEvidence({ siblings: 11, build: "7" }).half(),
+			(id) => desk.serve(id),
+			1000,
+		);
 		const broken = (partition: number): GroupedKeys => ({ partition, ok: false, error: "x", timing: null });
 		const entry = group.entries((publish) => {
 			publish(broken(6));
@@ -369,6 +376,20 @@ describe("the group call and its ticket", () => {
 		const eight = entry(8);
 		group.close();
 		expect(await eight).toBeUndefined();
+		expect(await entry(9)).toBeUndefined();
+	});
+
+	test("answers are handed over in the order they came, whatever order they were asked for in", async () => {
+		const desk = new GroupDesk();
+		const half = new GatherEvidence({ siblings: 11, build: "7" }).half();
+		const group = new GroupCall(desk, half, (id) => desk.serve(id), 1000);
+		const answer = (partition: number) => ({ partition, ok: true, reply: {}, timing: null }) as unknown as GroupedKeys;
+		const entry = group.entries(async (publish) => {
+			for (const p of [8, 7, 6]) publish(answer(p));
+		});
+		const order: number[] = [];
+		await Promise.all([6, 7, 8].map((p) => entry(p).then((e) => order.push(e?.partition as number))));
+		expect(order).toEqual([8, 7, 6]);
 	});
 
 	test("the gather ending first ends the group: no calls, no ticket, the call aborted, its half cut off", async () => {

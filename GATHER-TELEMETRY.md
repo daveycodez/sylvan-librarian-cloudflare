@@ -115,6 +115,8 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 
 A warm split hands its replies over in memory, so there `relay_replies` and `relay_bytes` are 0, `relay_inner` is absent, and `keys_last_wait` and `keys_last_call` are the sibling's own. That also tells the two kinds of relay apart.
 
+A warm split whose `relay_ms` is absent lost the call to itself. It keeps the replies it had and asks directly only for the rest, so do not use that sample's call counts: `calls` can include some that were never sent, and `hedges` can miss some that were. Its page, bytes and rows are right.
+
 ## Reading it
 
 - **Is the six-call limit costing anything?** Compare `keys_last_wait` with `keys_last_call`. A large `wait_max` with a small `keys_last_wait` cost nothing: the call that queued was not the one the page waited for.

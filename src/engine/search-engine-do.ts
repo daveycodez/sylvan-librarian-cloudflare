@@ -1301,7 +1301,7 @@ export class SearchEngine extends DurableObject<Env> {
 									? `${reply.shape ?? "unshaped"} rows where ${shaping.shape} was asked`
 									: evidence.refuse(reply, ownBuild()),
 							),
-							heard: (reply) => evidence.noteBuild(reply, ownBuild()),
+							heard: (reply) => evidence.noteBuild(reply),
 						},
 					);
 				},
@@ -1429,7 +1429,8 @@ export class SearchEngine extends DurableObject<Env> {
 		const before = trace.length;
 		const limiter = new SiblingLimiter(this.siblingLoad);
 		let group: GroupCall | null = null;
-		const evidence = new GatherEvidence(width - 1);
+		const build = String(currentManifest(this.label)?.built_at ?? "");
+		const evidence = new GatherEvidence({ siblings: width - 1, build });
 		const split = () =>
 			splitClients(
 				this.partitionClients(width, trace, null, limiter, tally, evidence),

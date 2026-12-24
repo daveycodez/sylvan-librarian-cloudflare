@@ -2292,7 +2292,10 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			neighbourWaits: (_partition: number): Promise<void> | null => null,
 			/** How long a sibling takes to answer. */
 			takes: (_partition: number): number => 2,
-			/** Siblings whose keys calls fail after so many ms, for good. */
+			/** Siblings that answer from build 8: always, and once asked again. */
+			ahead: new Set<number>(),
+			swapped: false,
+			/** Siblings whose first keys call fails after so many ms. */
 			fails: new Map<number, number>(),
 			/** Siblings whose first keys call loses its connection after so many ms. */
 			breaks: new Map<number, number>(),
@@ -2355,7 +2358,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 				at.peak = Math.max(at.peak, ++at.open);
 				try {
 					if (first && at.failing.has(p)) throw new Error("query failed");
-					const failsAt = at.fails.get(p);
+					const failsAt = first ? at.fails.get(p) : undefined;
 					if (failsAt !== undefined) {
 						await new Promise((resolve) => setTimeout(resolve, failsAt));
 						throw new Error("query failed");
@@ -2371,7 +2374,10 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 				}
 				return {
 					packed: packet(p, inline),
-					storeKey: storeKey(p, first && at.behind.has(p) ? "6" : "7"),
+					storeKey: storeKey(
+						p,
+						at.ahead.has(p) || (at.swapped && !first) ? "8" : first && at.behind.has(p) ? "6" : "7",
+					),
 					sortKeyVersion: at.reversioned.has(p) ? 2 : 1,
 					shape: shaping.shape,
 					acquireMs: 0,
@@ -2637,6 +2643,43 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		run();
 		return Promise.reject(new Error("Network connection lost."));
 	};
+
+	test("a sibling already on the NEXT build, heard early by the split, stops no rescue either", async () => {
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 200, wakingFloorMs: 200, crossAfterMs: 10 });
+		for (const value of [undefined, "100"]) {
+			const { at, gather } = region(value);
+			for (const p of [2, 3, 4]) at.fails.set(p, 460);
+			at.fails.set(1, 450);
+			at.takes = (p) => (p === 11 ? 140 : 40);
+			at.ahead.add(11);
+			// This object, and whoever is asked again, swap to it while the gather runs.
+			const swap = setTimeout(() => {
+				at.swapped = true;
+				const store = gatherStore as unknown as { manifest: { built_at: string }; ops: { storeKey: string } };
+				store.manifest = { ...store.manifest, built_at: "8" };
+				store.ops = { ...store.ops, storeKey: storeKey(0, "8") };
+			}, 300);
+			try {
+				expect(await gather()).toBe(wholePage(WIDTH));
+			} finally {
+				clearTimeout(swap);
+			}
+			expect([...at.neighbour].sort()).toEqual(["keys:1", "keys:2", "keys:3", "keys:4"]);
+		}
+	});
+
+	test("measured, the grouped sibling that was slow is the one named, not the last one asked", async () => {
+		const { at, engine } = region("100");
+		at.takes = (p) => (p === 6 ? 60 : 2);
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 400, wakingFloorMs: 400, crossAfterMs: 10 });
+		const page = (await engine.gatherSearchAsJson({ ...OPTS, measureGather: true }, "rows")) as {
+			gatherReport?: string;
+		};
+		expect(page.gatherReport).toMatch(/ keys_last_p=6 /);
+		expect(Number(/ keys_last_call=(\d+)/.exec(page.gatherReport ?? "")?.[1])).toBeGreaterThanOrEqual(55);
+	});
 
 	test("a stale answer heard before the rescues are due stops an unsplit gather's, not a split one's", async () => {
 		// The group's connection lost or not, before the first rescue is due or after it.

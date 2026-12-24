@@ -75,38 +75,40 @@ export class GatherEvidence {
 	/** Partitions whose keys the neighbour region supplied: their rows are asked of it too. */
 	readonly keysFromNeighbour = new Set<number>();
 
-	/** `siblings`: how many the whole gather asks, when no one invocation asks them all. */
+	/** `split`: a split gather's: how many siblings it asks in all, and the build its coordinator held
+	 * when it began. */
 	constructor(
-		private readonly siblings?: number,
+		private readonly split?: { siblings: number; build: string },
 		private readonly build = new PhaseBuild(),
 	) {
-		this.keys = new HedgeEvidence(siblings);
+		this.keys = new HedgeEvidence(split?.siblings);
 	}
 
 	/** The second half's: judged with this one's, pinned to the same build. Which keys came from the
 	 * neighbour is NOT shared: the coordinator notes it for the replies it accepts. */
 	half(): GatherEvidence {
-		const other = new GatherEvidence(this.siblings, this.build);
+		const other = new GatherEvidence(this.split, this.build);
 		this.keys.link(other.keys);
 		return other;
 	}
 
 	/**
 	 * One of this region's own answers. Not from a call this half's gather no longer waits for, nor, in
-	 * a split gather, from a build older than this object's own (`ownBuild`). The page is pinned to the
-	 * newest build answered from (gather.ts pinGeneration) and this object answers too, so such a reply
-	 * is asked for again whatever happens, and says nothing about the build a neighbour must match.
-	 * Counted, it would stop every rescue; a split gather, asking everybody at once, hears it in time to.
+	 * a split gather, from any build but the coordinator's. A split gather asks everybody at once, so it
+	 * hears a sibling on another build in time for that to stop every rescue, where an unsplit one often
+	 * has not asked it yet. A rescue is provisional either way: the page is pinned to the newest build
+	 * answered from, and every reply from an older one is asked for again (gather.ts pinGeneration).
 	 */
-	noteBuild(reply: Parameters<PhaseBuild["note"]>[0], ownBuild: string | undefined): void {
+	noteBuild(reply: Parameters<PhaseBuild["note"]>[0]): void {
 		if (this.keys.over) return;
-		const split = this.siblings !== undefined;
-		if (split && ownBuild !== undefined && Number(builtAtOfStoreKey(reply.storeKey)) < Number(ownBuild)) return;
+		if (this.split && builtAtOfStoreKey(reply.storeKey) !== this.split.build) return;
 		this.build.note(reply);
 	}
 
-	refuse(...args: Parameters<PhaseBuild["refuse"]>): string | null {
-		return this.build.refuse(...args);
+	/** `ownBuild`: what this object holds now. A split gather goes by what it held when it began, so
+	 * that a swap halfway does not have its two halves judge by different builds. */
+	refuse(reply: Parameters<PhaseBuild["refuse"]>[0], ownBuild: string | undefined): string | null {
+		return this.build.refuse(reply, this.split?.build ?? ownBuild);
 	}
 }
 
@@ -166,7 +168,6 @@ export class GroupCall {
 	private id = "";
 	private readonly abort = new AbortController();
 	private resolve: (reply: SearchKeysGroupReply) => void = () => {};
-	private readonly broken = new Map<number, (entry: GroupedKeys) => void>();
 
 	constructor(
 		private readonly desk: GroupDesk,
@@ -176,26 +177,35 @@ export class GroupCall {
 	) {}
 
 	/**
-	 * Ask, and hear of each sibling by itself. An answer comes with the whole group's, but a FAILURE as
-	 * soon as it is published: the coordinator asks that sibling again directly, and the answer may be
-	 * the one that lets the stuck calls the group is still waiting for be hedged.
+	 * Ask, and hear of each sibling by itself. A FAILURE is heard as soon as it is published: the
+	 * coordinator asks that sibling again directly, and the answer may be the one that lets the stuck
+	 * calls the group is still waiting for be hedged. The answers come together when the group ends, in
+	 * the order they arrived, so that whoever watches (gather-telemetry.ts) sees which was last.
 	 */
 	entries(siblings: GroupTicket["ask"]): GroupedEntry {
-		const failed = new Map<number, GroupedKeys>();
-		const reply = this.ask((publish) =>
+		const heard = new Map<number, GroupedKeys>();
+		const waiting = new Map<number, (entry: GroupedKeys | undefined) => void>();
+		let ended = false;
+		const tell = (entry: GroupedKeys) => {
+			heard.set(entry.partition, entry);
+			waiting.get(entry.partition)?.(entry);
+		};
+		this.ask((publish) =>
 			siblings((entry) => {
 				publish(entry);
-				if (entry.ok) return;
-				failed.set(entry.partition, entry);
-				this.broken.get(entry.partition)?.(entry);
+				if (!entry.ok) tell(entry);
 			}),
-		);
-		return async (partition) =>
-			failed.get(partition) ??
-			Promise.race([
-				new Promise<GroupedKeys>((resolve) => this.broken.set(partition, resolve)),
-				reply.then(({ calls }) => calls.find((c) => c.partition === partition)),
-			]);
+		).then(({ calls }) => {
+			ended = true;
+			for (const entry of calls) tell(entry);
+			// Those it has no reply from. (A waiter already told hears nothing more.)
+			for (const hear of waiting.values()) hear(undefined);
+		});
+		return (partition) =>
+			new Promise((resolve) => {
+				if (ended || heard.has(partition)) resolve(heard.get(partition));
+				else waiting.set(partition, resolve);
+			});
 	}
 
 	/** Never rejects: a sibling with no entry in the reply was not answered for. */
