@@ -1664,13 +1664,19 @@ export class ImportCoordinator extends DurableObject<Env> {
 	 * behind. Best-effort on the KV side — a failed run's marker also expires on
 	 * its own (PUBLISHING_TTL_SECONDS), so a KV hiccup here costs a week of one
 	 * generation's storage, not the run record.
+	 *
+	 * THE RECORD FIRST, THEN THE IDLE PHASE — here and wherever else a run ends (stepPurge, the
+	 * retire in stepPurgeStaging). They are two writes with an await between them, and the object can
+	 * be reset at any await. An ended record over a live phase is a finished run: every alarm, kick
+	 * and release reads the record. An idle phase under a `running` record is a run nothing can end:
+	 * its alarms return at once, and a start answers `alreadyRunning`.
 	 */
 	private async failRun(run: RunRecord, detail: string): Promise<void> {
 		run.state = "failed";
 		run.finishedAt = new Date().toISOString();
 		run.detail = detail;
-		this.metaSet("phase", "idle");
 		await this.storePut("run", run);
+		this.metaSet("phase", "idle");
 		await this.disarmAlarm();
 		await this.releasePublishing();
 		this.logRunSummary("failed");
@@ -5657,11 +5663,6 @@ export class ImportCoordinator extends DurableObject<Env> {
 			);
 		}
 
-		this.ctx.storage.transactionSync(() => {
-			this.metaSet("purges_done", String(pass));
-			this.metaSet("phase", "idle");
-			this.metaSet("finished_at", String(Date.now()));
-		});
 		// The RUN RECORD has to be retired too, not just the phase. It used to be
 		// left saying "running" forever: the phase went idle, so the alarm chain
 		// stopped, but `startImport` kept reading state === "running" and taking
@@ -5672,12 +5673,19 @@ export class ImportCoordinator extends DurableObject<Env> {
 		// The daily cron never noticed, because 24h is well past that window. What
 		// it broke is any attempt to RUN the import twice in an hour and a half,
 		// which is exactly what testing this pipeline requires.
+		//
+		// And it goes BEFORE the idle phase (see failRun).
 		await this.storePut("run", {
 			...(await this.getRun()),
 			state: "done",
 			finishedAt: new Date().toISOString(),
 			detail: this.metaGet("run_summary") ?? undefined,
 		} satisfies RunRecord);
+		this.ctx.storage.transactionSync(() => {
+			this.metaSet("purges_done", String(pass));
+			this.metaSet("phase", "idle");
+			this.metaSet("finished_at", String(Date.now()));
+		});
 		this.logRunSummary("done");
 	}
 
@@ -5815,11 +5823,19 @@ export class ImportCoordinator extends DurableObject<Env> {
 		const slices = Number(this.metaGet("purge_slices") ?? 0);
 		const ms = Date.now() - Number(this.metaGet("purge_started_ms") ?? t0);
 		let next = "";
-		// The upload lease of a run that only met other code: no run replaced it, so nobody else will
-		// give it back. BEFORE the phase goes idle: an object reset during this KV call must find the
-		// retire still to finish — an idle phase under a `running` record answers no alarm, kick or
-		// release again.
-		if (scope === "retire" && this.metaGet("superseded_kind") === "code") await this.releasePublishing();
+		if (scope === "retire") {
+			// The upload lease of a run that only met other code: no run replaced it, so nobody else
+			// will give it back.
+			if (this.metaGet("superseded_kind") === "code") await this.releasePublishing();
+			// Terminal, like failRun — but NOT failRun: the publishing marker it releases belongs to the
+			// run that replaced this one. The record goes before the idle phase (see failRun).
+			await this.storePut("run", {
+				...(await this.getRun()),
+				state: "superseded",
+				finishedAt: new Date().toISOString(),
+				detail: `superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}`,
+			} satisfies RunRecord);
+		}
 		this.ctx.storage.transactionSync(() => {
 			if (scope === "reset") {
 				this.metaSet("phase", "listing");
@@ -5856,16 +5872,7 @@ export class ImportCoordinator extends DurableObject<Env> {
 		});
 		console.log(`Staging purged (${scope}) in ${slices} slice(s), ${ms}ms; ${next}`);
 		if (scope === "retire") {
-			// Terminal, like failRun — but NOT failRun: the publishing marker it releases now belongs
-			// to the run that replaced this one (or was given back above, when only the code changed).
 			const kind = this.metaGet("superseded_kind");
-			const run = await this.getRun();
-			await this.storePut("run", {
-				...run,
-				state: "superseded",
-				finishedAt: new Date().toISOString(),
-				detail: `superseded by ${this.metaGet("superseded_by") ?? "a newer coordinator"}`,
-			} satisfies RunRecord);
 			await this.disarmAlarm();
 			this.logRunSummary("superseded");
 			// Deleting the rows did not give their space back: 09-24's three retired runs purged ~1 GB

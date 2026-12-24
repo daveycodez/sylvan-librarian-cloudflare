@@ -20,7 +20,7 @@ interface Results {
 	format: Resumed;
 	generation: Resumed;
 	unrecorded: Resumed;
-	reset: { state: string; lease: string | null; armed: boolean };
+	resets: Record<string, { calls: number; wrong: string[] }>;
 }
 
 test("a run that resumes under code building another store retires, and its dumps may be started over", async () => {
@@ -32,16 +32,21 @@ test("a run that resumes under code building another store retires, and its dump
 		child.exited,
 	]);
 	expect(exit, err).toBe(0);
-	const { code, same, reset, ...others } = JSON.parse(out) as Results;
+	const { code, same, resets, ...others } = JSON.parse(out) as Results;
 
 	expect(same.recorded).toBe(code);
 	expect(same.after).toBe("running");
 	expect(same.armed).toBe(true);
 	expect(same.again.alreadyRunning).toBe(true);
 
-	// Reset while it waited on KV to give its upload lease back: the retried alarm finishes the
-	// retire. With the phase already idle no alarm, kick or release would ever end that run.
-	expect(reset).toEqual({ state: "superseded", lease: null, armed: false });
+	// The object may be reset at any await. Whichever call a run's last alarm was in — retiring, done
+	// or failed — the retried alarm must leave it ended: a `running` record under an idle phase is a
+	// run no alarm, kick or release can end, and a start answers `alreadyRunning`.
+	expect(Object.keys(resets)).toEqual(["retire", "done", "failed"]);
+	for (const [ending, { calls, wrong }] of Object.entries(resets)) {
+		expect(calls, ending).toBeGreaterThan(5);
+		expect(wrong, ending).toEqual([]);
+	}
 
 	expect(Object.keys(others)).toEqual(["format", "generation", "unrecorded"]);
 	for (const [what, run] of Object.entries(others)) {
