@@ -1329,8 +1329,12 @@ export class ImportCoordinator extends DurableObject<Env> {
 	/**
 	 * Whether the last run here was started for dumps at least as new as `bulkMs`, or read them:
 	 * `bulk_attempted_ms` is what its trigger saw, `source_updated_at` what its listing found.
+	 *
+	 * A run of OTHER code tried them for another store. When it published an older generation over the
+	 * one this code reads, the tick asks for the same dumps again, and this must not refuse it.
 	 */
 	private triedDumps(bulkMs: number): boolean {
+		if (this.metaGet("run_code") !== RUN_CODE) return false;
 		const attempted = Number(this.metaGet("bulk_attempted_ms") ?? Number.NaN);
 		const listed = Date.parse(this.metaGet("source_updated_at") ?? "");
 		return (Number.isFinite(attempted) && attempted >= bulkMs) || (Number.isFinite(listed) && listed >= bulkMs);

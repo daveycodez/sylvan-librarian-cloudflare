@@ -2546,8 +2546,8 @@ export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
  *      ARCHIVE_FORMAT_VERSION stays 2026122401: no layout moves, and either build reads either
  *      store's text the way that store spells it. A push to main (Workers Builds) publishes over the
  *      running Worker's manifest, and that Worker answers these searches right a few minutes early.
- *      A code-only deploy (any from a laptop, scripts/deploy.sh) publishes no store: these searches
- *      keep their old answers until the next rebuild, and the nightly starts one only for new dumps.
+ *      A code-only deploy (any from a laptop, scripts/deploy.sh) publishes no store; its Worker's own
+ *      tick finds the older generation and starts the rebuild (src/import-bulk-trigger.ts).
  */
 export const STORE_CONTENT_GENERATION = 100;
 

@@ -20,6 +20,7 @@ interface Results {
 	format: Resumed;
 	generation: Resumed;
 	unrecorded: Resumed;
+	finished: { same: Resumed["again"]; older: Resumed["again"] };
 	resets: Record<string, { calls: number; wrong: string[] }>;
 }
 
@@ -32,12 +33,18 @@ test("a run that resumes under code building another store retires, and its dump
 		child.exited,
 	]);
 	expect(exit, err).toBe(0);
-	const { code, same, resets, ...others } = JSON.parse(out) as Results;
+	const { code, same, finished, resets, ...others } = JSON.parse(out) as Results;
 
 	expect(same.recorded).toBe(code);
 	expect(same.after).toBe("running");
 	expect(same.armed).toBe(true);
 	expect(same.again.alreadyRunning).toBe(true);
+
+	// A run that ENDED tried its dumps for this code's store, or for another's: only the first refuses
+	// the tick that finds an older generation live (src/import-bulk-trigger.ts).
+	expect(finished.same.skipped).toContain("already tried");
+	expect(finished.older.skipped).toBeUndefined();
+	expect(finished.older.alreadyRunning).toBeUndefined();
 
 	// The object may be reset at any await. Whichever call a run's last alarm was in — retiring, done
 	// or failed — the retried alarm must leave it ended: a `running` record under an idle phase is a
