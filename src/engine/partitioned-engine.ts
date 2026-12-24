@@ -246,6 +246,24 @@ export async function livePartitionedManifest(env: Env, defer?: (p: Promise<unkn
 	return commitManifest(manifest, now);
 }
 
+/**
+ * One request's manifest: the first read's answer for every later ask, so the engine that answers a
+ * search and the tag alias map its tree was written with start from the same build. Asking
+ * `livePartitionedManifest` twice is not that: its memo can expire between the two asks, and a
+ * publish then puts an old build's engine behind the new build's aliases. A failed read is not
+ * kept; the next ask reads again. (The engine's stale-modulus retry still re-reads the key itself.)
+ */
+export function pinnedManifest(env: Env, defer?: (p: Promise<unknown>) => void): () => Promise<StoreManifest> {
+	let pinned: Promise<StoreManifest> | null = null;
+	return () => {
+		pinned ??= livePartitionedManifest(env, defer).catch((err) => {
+			pinned = null;
+			throw err;
+		});
+		return pinned;
+	};
+}
+
 async function livePartitionedManifestFromKv(env: Env, now: number): Promise<StoreManifest> {
 	return commitManifest(await readManifest(env), now);
 }
