@@ -52,10 +52,11 @@ export const SETTLE_MS = 45 * 60_000;
 /** How long the tick waits on Scryfall's listing before trying again next tick. */
 export const LISTING_TIMEOUT_MS = 10_000;
 /**
- * How long after a deploy began (its fence) an older generation is not yet believed. The deploy
- * published its own store moments before this Worker went live, and KV may go on showing the manifest
- * it replaced for a minute or more; an import started on that would rebuild what is already there.
- * Workers Builds ends a build at 20 minutes, and the fence is written before the build.
+ * How long after a deploy began (its fence) an older generation, or no store at all, is not yet
+ * believed, whatever its dumps' age. The deploy published its own store moments before this Worker went
+ * live, and KV may go on showing what was there before it for a minute or more; an import started on
+ * that would rebuild what is already there, and the coordinator would not refuse it: only other code
+ * has tried those dumps. Workers Builds ends a build at 20 minutes, and the fence is written before the build.
  */
 export const DEPLOY_HOLD_MS = 30 * 60_000;
 
@@ -155,7 +156,7 @@ export async function liveStore(kv: ManifestKV): Promise<LiveStore | null | "err
 	}
 }
 
-/** Why an older-generation store is not to be rebuilt yet, or null when nothing holds it (DEPLOY_HOLD_MS). */
+/** Why a store this code did not build is not to be replaced yet, or null when nothing holds it (DEPLOY_HOLD_MS). */
 async function deployHold(kv: ManifestKV, now: number): Promise<string | null> {
 	try {
 		const fence = parseDeployFence(await kv.get(DEPLOY_FENCE_KEY, "json"));
@@ -196,15 +197,16 @@ export async function bulkGate(
 			: { kind: "skip", why: "the manifest could not be read; asking again next tick" };
 	}
 	const verdict = judgeStore(stamps, live?.builtAtMs ?? null, now);
-	if (verdict.kind === "stale") return { kind: "start", bulkMs: stamps.newestMs, why: verdict.why };
-	if (verdict.kind === "current" && live !== null && live.generation < STORE_CONTENT_GENERATION) {
-		const behind = `the store is content generation ${live.generation}, and this code builds ${STORE_CONTENT_GENERATION}`;
-		const hold = await deployHold(kv, now);
-		return hold === null
-			? { kind: "start", bulkMs: stamps.newestMs, why: behind }
-			: { kind: "skip", why: `${behind}, but ${hold}; asking again next tick` };
-	}
-	return { kind: "skip", why: verdict.why };
+	const older = live === null || live.generation < STORE_CONTENT_GENERATION;
+	if (verdict.kind === "settling" || (verdict.kind === "current" && !older)) return { kind: "skip", why: verdict.why };
+	const why =
+		verdict.kind === "stale"
+			? verdict.why
+			: `the store is content generation ${live?.generation}, and this code builds ${STORE_CONTENT_GENERATION}`;
+	const hold = older ? await deployHold(kv, now) : null;
+	return hold === null
+		? { kind: "start", bulkMs: stamps.newestMs, why }
+		: { kind: "skip", why: `${why}, but ${hold}; asking again next tick` };
 }
 
 /** Scryfall's listing, with a deadline. */

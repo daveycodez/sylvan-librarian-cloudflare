@@ -152,11 +152,11 @@ describe("liveStore", () => {
 
 describe("bulkGate", () => {
 	const now = at("2026-11-13T22:30:00Z");
-	const nightlyStore = () => {
+	const nightlyStore = (generation?: number) => {
 		const kv = new MapKV();
 		kv.values.set(
 			formatManifestKey(ARCHIVE_FORMAT_VERSION),
-			JSON.stringify({ built_at: String(at("2026-11-13T11:25:09Z") / 1000) }),
+			JSON.stringify({ built_at: String(at("2026-11-13T11:25:09Z") / 1000), content_generation: generation }),
 		);
 		return kv;
 	};
@@ -229,6 +229,27 @@ describe("bulkGate", () => {
 			expect(held.kind).toBe("skip");
 			expect(held.why).toContain("a deploy began");
 			expect((await gate(storeOf(STORE_CONTENT_GENERATION - 1, later - DEPLOY_HOLD_MS))).kind).toBe("start");
+		});
+
+		// The deploy fenced the nightly these dumps started and published them itself. KV still shows what
+		// it replaced: the store from before the dumps, or, after a format bump, none under the new key.
+		test("a deploy also holds an older store whose dumps are stale, and a missing one", async () => {
+			const held = later - 5 * 60_000;
+			const behind = (generation: number | null, fence: number) => {
+				const kv = generation === null ? new MapKV() : nightlyStore(generation);
+				kv.values.set(DEPLOY_FENCE_KEY, JSON.stringify({ at: fence }));
+				return kv;
+			};
+			for (const generation of [STORE_CONTENT_GENERATION - 1, null]) {
+				for (const backstop of [false, true]) {
+					const outcome = await gate(behind(generation, held), backstop);
+					expect(outcome.kind).toBe("skip");
+					expect(outcome.why).toContain("a deploy began");
+					expect((await gate(behind(generation, later - DEPLOY_HOLD_MS), backstop)).kind).toBe("start");
+				}
+			}
+			// A store this code built is only waiting for its dumps, as ever.
+			expect((await gate(behind(STORE_CONTENT_GENERATION, held))).kind).toBe("start");
 		});
 
 		test("a fence it cannot read holds it too", async () => {
