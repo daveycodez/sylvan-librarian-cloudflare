@@ -866,9 +866,10 @@ The complete list of intentional differences:
   `src/routes/site-name.ts`.
 - **`query_explanation` says which legality keyword was typed.** `banned:legacy`
   explains as "it's banned in legacy" and `restricted:vintage` as "it's
-  restricted in vintage"; upstream says "it's legal in" for both (open there as
-  jbylund/sylvan_librarian#1131). `f:`, `format:` and `legal:` keep upstream's
-  wording, and the cards returned are the same either way.
+  restricted in vintage"; upstream main says "it's legal in" for both. Pending
+  there as our PR jbylund/sylvan_librarian#1141, which the vendored tree already
+  carries, so this entry goes when it merges. `f:`, `format:` and `legal:` keep
+  upstream's wording, and the cards returned are the same either way.
 - **`s-maxage=3600, stale-while-revalidate=86400` on search responses**, so
   repeat queries never pay a cold start and the edge refreshes a result at most
   hourly; browsers keep upstream's `max-age=90`. Upstream sends plain

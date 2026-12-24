@@ -12,11 +12,11 @@
 //   - keywords/types/tags/legalities: the wire carries the normalized list
 //     entry ("Flying", "Elf", "modern"), not the user's spelling;
 //   - exact name (!"..."): the wire value is lowercased.
-// One deliberate divergence: "banned:legacy" is "it's banned in legacy" and
-// "restricted:vintage" is "it's restricted in vintage", where upstream says
-// "it's legal in" for both (jbylund/sylvan_librarian#1131, open).
-// Everything else structural — operators, joins, grouping, the special
-// per-column phrasings — matches upstream exactly.
+// Everything structural — operators, joins, grouping, the special per-column
+// phrasings — matches the vendored Python exactly. One phrasing there is ahead
+// of upstream main until our PR merges: "it's banned in legacy" and "it's
+// restricted in vintage", where main says "it's legal in" for both
+// (jbylund/sylvan_librarian#1141, the banned/restricted half of #1131).
 
 /** One {node_type, kwargs} node of the engine-wire filter tree. */
 interface WireNode {

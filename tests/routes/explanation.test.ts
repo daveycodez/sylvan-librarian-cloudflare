@@ -151,8 +151,8 @@ describe("explainWireTree", () => {
 describe("explainWireTree over the real parser", () => {
 	// Verified against upstream parsed_query.to_human_explanation() on the same
 	// queries; the only divergences are the wire tree's value normalizations
-	// (titlecased/folded strings) and the banned:/restricted: wording (upstream
-	// #1131), both documented in src/routes/explanation.ts.
+	// (titlecased/folded strings) and, until our PR upstream #1141 merges, the
+	// banned:/restricted: wording, both documented in src/routes/explanation.ts.
 	const cases: [query: string, explanation: string][] = [
 		["t:elf", "the type contains Elf"],
 		["c:wu", "the color is White/Blue ({W}{U})"],
