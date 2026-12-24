@@ -60,13 +60,18 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.97.1"
     steps:
       - uses: actions/checkout@v4
+      # An exact hit is never saved again, so the key names everything that decides
+      # what the dependencies compile to: the toolchain, the test step's profile
+      # (rename this with it), the profiles in Cargo.toml, and the lockfile. Leave
+      # one out and a change to it finds the old entry, rebuilds every dependency
+      # and throws the result away, on every run from then on.
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-fast-native-${{ hashFiles('Cargo.toml', '**/Cargo.lock') }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.0 # see the js job's pin comment
@@ -74,7 +79,12 @@ jobs:
       # clippy.sh pins its own toolchain (the one upstream CI runs); with-rust.sh
       # installs rustup if the runner image ever drops it.
       - run: CLIPPY_FORCE=1 scripts/clippy.sh
-      - run: scripts/with-rust.sh cargo test --release --workspace
+      # fast-native is [profile.release] without fat LTO or the single codegen unit
+      # (Cargo.toml): still opt-level 3, debug assertions and overflow checks still
+      # off. Under --release every one of the ~50 integration-test binaries got its
+      # own fat-LTO link, about 14 of this job's 17 minutes, for tests that then run
+      # in seconds. `bun run gate` still runs them with --release.
+      - run: scripts/with-rust.sh cargo test --profile fast-native --workspace
       # The nightly importer runs wasm32, not native — a native-only dependency
       # reaching shared code leaves every step above green while the real
       # artifact is broken. Same link flags as the gate.
