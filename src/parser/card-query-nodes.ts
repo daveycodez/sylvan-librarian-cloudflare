@@ -163,6 +163,15 @@ export function slugifyTag(val: string): string {
 		.replace(/^-+|-+$/g, "");
 }
 
+/** Alias -> slug. What a resolution needs of a Map, so that a published map need not be copied into one. */
+export interface TagAliasMap {
+	readonly size: number;
+	get(alias: string): string | undefined;
+	/** In the same order as `values`. */
+	keys(): Iterable<string>;
+	values(): Iterable<string>;
+}
+
 /**
  * The alias -> slug maps of the store being queried, one per tag dump (the two are separate
  * namespaces: nothing guarantees an art alias means anything in oracle space).
@@ -183,8 +192,8 @@ export function slugifyTag(val: string): string {
  * for those.
  */
 export interface TagAliasTables {
-	readonly oracle: ReadonlyMap<string, string>;
-	readonly art: ReadonlyMap<string, string>;
+	readonly oracle: TagAliasMap;
+	readonly art: TagAliasMap;
 	/**
 	 * Punctuation-blind spellings two or more tags share -> every one of them, per dump
 	 * (TagData::oracle_fold_groups). ABSENT for a map published before the builder emitted them,
@@ -273,7 +282,7 @@ export function spellTags(
  */
 function resolveTagSlugs(
 	slug: string,
-	aliases: ReadonlyMap<string, string>,
+	aliases: TagAliasMap,
 	groups: ReadonlyMap<string, readonly string[]> | undefined,
 ): string[] {
 	if (groups) {
@@ -296,14 +305,14 @@ interface FoldedAliases {
 	readonly targets: readonly string[];
 }
 
-const foldedAliases = new WeakMap<ReadonlyMap<string, string>, FoldedAliases>();
+const foldedAliases = new WeakMap<TagAliasMap, FoldedAliases>();
 
 /**
  * Folded as ONE string and searched in place. An isolate does this for its first tag search, inside a
  * request that has 10ms of CPU: a Map filled entry by entry took ~1.1ms of it, this ~0.2ms, and a
  * lookup costs ~1.5us (Node, local, 2026-12-24).
  */
-function foldAliases(aliases: ReadonlyMap<string, string>): FoldedAliases {
+function foldAliases(aliases: TagAliasMap): FoldedAliases {
 	const targets = [...aliases.values()];
 	const raw = [...aliases.keys(), ...targets];
 	const folded = raw.join("\n").replace(/-/g, "").split("\n");
@@ -316,7 +325,7 @@ function foldAliases(aliases: ReadonlyMap<string, string>): FoldedAliases {
  * key AND every alias target, folded. A folded spelling two tags share is a fold group and was
  * answered before this runs; it is left out here rather than guessed at.
  */
-function foldTagAlias(slug: string, aliases: ReadonlyMap<string, string>): string | undefined {
+function foldTagAlias(slug: string, aliases: TagAliasMap): string | undefined {
 	let folded = foldedAliases.get(aliases);
 	if (folded === undefined) {
 		folded = foldAliases(aliases);

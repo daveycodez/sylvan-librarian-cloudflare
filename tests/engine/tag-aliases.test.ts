@@ -92,7 +92,23 @@ describe("the value", () => {
 		const tables = parseTagAliasTables(VALUE);
 		expect(tables.oracle.get("reanimate-copy")).toBe("copy-from-graveyard");
 		expect(tables.art.get("flames")).toBe("fire");
-		expect(tables.oracle.has("flames")).toBe(false);
+		expect(tables.oracle.get("flames")).toBeUndefined();
+		expect([tables.oracle.size, [...tables.oracle.keys()], [...tables.oracle.values()]]).toEqual([
+			Object.keys(JSON.parse(VALUE).oracle).length,
+			Object.keys(JSON.parse(VALUE).oracle),
+			Object.values(JSON.parse(VALUE).oracle),
+		]);
+	});
+
+	test("a tag named like something every object has is nobody's alias, unless the map says so", () => {
+		const { oracle } = parseTagAliasTables('{"oracle":{"a":"b","__proto__":"c"},"art":{}}');
+		expect(["constructor", "tostring", "toString", "a", "__proto__"].map((tag) => oracle.get(tag))).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			"b",
+			"c",
+		]);
 	});
 
 	test("is refused whole when it is not the shipped shape", () => {
@@ -148,8 +164,8 @@ describe("the isolate loader", () => {
 		kv.put("store:card-aliases-v5-1000.store:0", VALUE);
 		kv.put("store:card-aliases-v5-2000.store:0", '{"oracle":{"new-alias":"new-slug"},"art":{}}');
 		const env = envOf(kv);
-		expect((await liveTagAliases(env, manifestOf("1000"))).oracle.has("new-alias")).toBe(false);
-		expect((await liveTagAliases(env, manifestOf("2000"))).oracle.has("new-alias")).toBe(true);
+		expect((await liveTagAliases(env, manifestOf("1000"))).oracle.get("new-alias")).toBeUndefined();
+		expect((await liveTagAliases(env, manifestOf("2000"))).oracle.get("new-alias")).toBe("new-slug");
 	});
 
 	test("a build without a map resolves nothing, and the isolate stops asking", async () => {

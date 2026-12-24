@@ -27,17 +27,23 @@ export function fromWire(spellings: WireTagSpellings): TagSpellings {
 	return { oracle: map("oracle"), art: map("art") };
 }
 
-/** `asked` with the tags `corrections` names resolved as it says, and as of its build. */
-export function corrected(asked: WireTagSpellings, corrections: WireTagSpellings): WireTagSpellings {
-	const [before, now] = [fromWire(asked), fromWire(corrections)];
-	return toWire(corrections.build, {
-		oracle: new Map([...before.oracle, ...now.oracle]),
-		art: new Map([...before.art, ...now.art]),
-	});
+/** `spellings` with the tags `corrections` names resolved as it says. */
+export function corrected(spellings: TagSpellings, corrections: WireTagSpellings): TagSpellings {
+	const over = (kind: "oracle" | "art") => {
+		if (corrections[kind].length === 0) return spellings[kind];
+		const map = new Map(spellings[kind]);
+		for (const { slug, to } of corrections[kind]) map.set(slug, to);
+		return map;
+	};
+	return { oracle: over("oracle"), art: over("art") };
 }
 
 export function namesNoTag(spellings: WireTagSpellings): boolean {
 	return KINDS.every((kind) => spellings[kind].length === 0);
+}
+
+function sameSlugs(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((slug, i) => slug === b[i]);
 }
 
 /**
@@ -59,7 +65,7 @@ export async function checkTagSpellings(
 	const theirs = spellTags({ oracle: before.oracle.keys(), art: before.art.keys() }, tables);
 	for (const kind of KINDS) {
 		for (const [slug, to] of theirs[kind]) {
-			if (String(to) !== String(before[kind].get(slug))) check[kind].push({ slug, to: [...to] });
+			if (!sameSlugs(to, before[kind].get(slug) ?? [])) check[kind].push({ slug, to: [...to] });
 		}
 	}
 	return check;

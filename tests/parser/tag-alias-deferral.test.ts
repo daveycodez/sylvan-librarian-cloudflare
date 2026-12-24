@@ -18,6 +18,7 @@ import {
 	parseScryfallQuery,
 	parseScryfallQueryDeferringTags,
 	parseScryfallQueryWithDirectives,
+	type TagAliasMap,
 	type TagAliasTables,
 	type TagSpellings,
 } from "../../src/parser";
@@ -29,6 +30,9 @@ const LEXERS: [string, LexOptions | undefined][] = [
 	["upstream's lexer", undefined],
 	["the Scryfall lexer", SCRYFALL_LEX],
 ];
+
+const entriesOf = (map: TagAliasMap) =>
+	[...map.keys()].map((alias): [string, string] => [alias, map.get(alias) as string]);
 
 /** Queries whose tree depends on the build's map, by every road into a tag column. */
 const TAG_QUERIES = [
@@ -179,11 +183,15 @@ test("the map really decides these trees: the same queries under no tables read 
 });
 
 test("a tree written again with another build's spellings is the tree that build's map writes", async () => {
-	const renamed = new Map([...FIXTURE.oracle, ["reanimate-copy", "renamed"], ["cycle-fetchland", "renamed-too"]]);
+	const renamed = new Map([
+		...entriesOf(FIXTURE.oracle),
+		["reanimate-copy", "renamed"],
+		["cycle-fetchland", "renamed-too"],
+	]);
 	const groups = FIXTURE.foldGroups as NonNullable<TagAliasTables["foldGroups"]>;
 	const other: TagAliasTables = {
 		oracle: renamed,
-		art: new Map([...FIXTURE.art, ["flames", "renamed"]]),
+		art: new Map([...entriesOf(FIXTURE.art), ["flames", "renamed"]]),
 		foldGroups: { ...groups, art: new Map([...groups.art, ["blackbeard", ["black-beard", "third", "fourth"]]]) },
 	};
 	let changed = 0;

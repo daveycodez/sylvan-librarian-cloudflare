@@ -12,6 +12,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { PartitionedEngine } from "../../src/engine/partitioned-engine";
 import { RemoteEngine, tagCheckOf } from "../../src/engine/remote-engine";
+import {
+	buildRoutingFilter,
+	ROUTING_FEATURE_NAME_KEYS,
+	RoutingFilter,
+	scryfallIdKey,
+} from "../../src/engine/routing-filter";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
 import { forgetLiveTagAliases, tagAliasesKey, tagAliasesOf } from "../../src/engine/tag-aliases";
 import { checkTagSpellings, encodeTagCheck } from "../../src/engine/tag-check";
@@ -29,6 +35,20 @@ const MAPS: Record<string, string> = {
 	[NEW]: '{"oracle":{"copy-from-graveyard":"reanimate-copy"},"art":{"flames":"fire"}}',
 };
 const ORACLE_ID = "aaaaaaaa-0000-4000-8000-000000000001";
+const PRINTING_ID = "bbbbbbbb-0000-4000-8000-000000000001";
+
+/** The router's routing filter: it places one printing and one exact name, so a search for either is
+ * asked of one partition first. */
+function routingOf(builtAt: string): RoutingFilter {
+	const identity = { builtAt, partitionCount: N, partitionHash: "fnv1a64/oracle_id/v1" };
+	const entries = [
+		{ key: scryfallIdKey(PRINTING_ID), partition: 3 },
+		{ key: "ns:lightningbolt", partition: 2 },
+	];
+	const parsed = RoutingFilter.parse(buildRoutingFilter(entries, identity, ROUTING_FEATURE_NAME_KEYS), identity);
+	if ("reason" in parsed) throw new Error(parsed.reason);
+	return parsed.filter;
+}
 
 /** What the Worker reads, and what the objects do. */
 let kv: FakeKV;
@@ -76,6 +96,7 @@ function region(router: string, ...objects: (string | null)[]) {
 	const calls: { call: string; tree: string; opts: Record<string, unknown> }[] = [];
 	let cancelled = 0;
 	let sparse = false;
+	let pinless = false;
 	const answer = async (call: string, opts: Record<string, unknown>) => {
 		const build = objects[Math.min(calls.length, objects.length - 1)] as string | null;
 		const tree = String(opts.filterTreeJson ?? "");
@@ -89,7 +110,7 @@ function region(router: string, ...objects: (string | null)[]) {
 		const tagCheck = build && spellings && (await checkTagSpellings(objectEnv, spellings, build));
 		forgetLiveTagAliases();
 		const riders = tagCheck ? { tagCheck } : {};
-		if (call === "random" && sparse) return { cards: [], riders };
+		if ((call === "random" && sparse) || (call === "pinned" && pinless)) return { cards: [], riders };
 		const asked = tree.match(/copy-from-graveyard|reanimate-copy/)?.[0];
 		const cards = asked === undefined || asked === SLUG[build ?? OLD] ? [FIXTURE_CARDS[0]] : [];
 		return { cards, riders };
@@ -137,6 +158,7 @@ function region(router: string, ...objects: (string | null)[]) {
 		() => new RemoteEngine(stub as never, "wnam"),
 		manifest,
 		async () => manifest,
+		routingOf(router),
 	);
 	const env = { STORE_KV: kv } as unknown as Env;
 	const ctx: RouteContext = {
@@ -144,7 +166,14 @@ function region(router: string, ...objects: (string | null)[]) {
 		tagAliases: () => tagAliasesOf(env, manifest),
 	};
 	const get = (url: string) => testDispatch(ctx, url);
-	return { get, calls, engine, cancelled: () => cancelled, drawsNothing: () => (sparse = true) };
+	return {
+		get,
+		calls,
+		engine,
+		cancelled: () => cancelled,
+		drawsNothing: () => (sparse = true),
+		pinsNothing: () => (pinless = true),
+	};
 }
 
 /** How many cards a surface's reply shows, from its own body. */
@@ -318,6 +347,38 @@ test("a search pinned to one partition is asked again of that partition, not gat
 	expect(calls.map((c) => c.call)).toEqual(["pinned", "pinned"]);
 	expect(engine.pinnedAnswer).toBe(true);
 	expect(engine.partitionCalls).toBe(2);
+});
+
+describe("a printing id or an exact name is asked of its one partition first", () => {
+	for (const pin of [`scryfallid:${PRINTING_ID}`, '!"Lightning Bolt"']) {
+		const q = `${pin} otag:reanimate-copy`;
+		const search = (r: ReturnType<typeof region>) => r.get(`/cards/search?q=${encodeURIComponent(q)}`);
+
+		test(`${pin}: its empty answer's correction is used, not gathered over`, async () => {
+			const r = region(NEW, OLD);
+			expect((await search(r)).status).toBe(200);
+			expect(r.calls.map((c) => c.call)).toEqual(["pinned", "pinned"]);
+			expect(r.cancelled()).toBe(1);
+		});
+
+		test(`${pin}: once corrected, an answer that cannot be checked is a 503, not a 404`, async () => {
+			const r = region(NEW, OLD, null);
+			const res = await search(r);
+			expect([res.status, res.headers.get("cache-control")]).toEqual([503, "no-cache"]);
+			const draw = await rareDraw(q, NEW, null, OLD, null);
+			expect(draw).toEqual({ status: 503, cache: "no-cache", calls: ["random", "pinned", "pinned"] });
+		});
+
+		test(`${pin}: an empty answer that corrects nothing is still gathered over, and let go of`, async () => {
+			for (const object of [null, OLD]) {
+				const r = region(NEW, object);
+				r.pinsNothing();
+				expect((await r.get(`/cards/search?q=${encodeURIComponent(`${pin} art:flames`)}`)).status).toBe(200);
+				expect(r.calls.map((c) => c.call)).toEqual(["pinned", "gather"]);
+				expect(r.cancelled()).toBe(1);
+			}
+		});
+	}
 });
 
 test("the page that is not used is cancelled, and the log names both builds", async () => {

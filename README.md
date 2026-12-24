@@ -1031,8 +1031,8 @@ The complete list of intentional differences:
   canonical slugs and the parser folds the search term through the build's own
   alias map — one ~70KB KV value per store build, `store:card-aliases-v<fmt>-
   <built_at>.store:0`, published beside the archives by whichever publisher
-  built them and read once per isolate and build, by its first search that has a
-  tag term (`src/engine/tag-aliases.ts`); a search without
+  built them and held by an isolate from its first search that has a tag term, for
+  the one build it read last (`src/engine/tag-aliases.ts`); a search without
   one never reads it. Results
   are identical, because the alias key was never more than a duplicate: the
   builder attached alias `a` under exactly the condition it attached slug `s`.

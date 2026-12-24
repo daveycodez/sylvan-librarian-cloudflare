@@ -3,7 +3,15 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
 import { forgetLiveTagAliases, tagAliasesKey } from "../../src/engine/tag-aliases";
-import { checkTagSpellings, corrected, decodeTagCheck, encodeTagCheck, namesNoTag } from "../../src/engine/tag-check";
+import {
+	checkTagSpellings,
+	corrected,
+	decodeTagCheck,
+	encodeTagCheck,
+	fromWire,
+	namesNoTag,
+	toWire,
+} from "../../src/engine/tag-check";
 import type { Env, WireTagSpellings } from "../../src/engine/types";
 import { FakeKV } from "../routes/harness";
 
@@ -64,6 +72,22 @@ test("another build names the tags it resolves otherwise, and only those", async
 	});
 });
 
+test("two slugs are not the one slug with a comma in it, nor the same two in another order", async () => {
+	const groups = { oracle: {}, art: {}, oracle_fold_groups: { x: ["a", "b"] }, art_fold_groups: {} };
+	kv.put(tagAliasesKey(ARCHIVE_FORMAT_VERSION, "4000"), JSON.stringify(groups));
+	const theirs = [{ slug: "x", to: ["a", "b"] }];
+	for (const [mine, corrections] of [
+		[["a,b"], theirs],
+		[["a"], theirs],
+		[["a", "b", "c"], theirs],
+		[["b", "a"], theirs],
+		[["a", "b"], []],
+	] as const) {
+		const check = await checkTagSpellings(env(), asked([["x", [...mine]]]), "4000");
+		expect({ mine, oracle: check?.oracle }).toEqual({ mine, oracle: [...corrections] });
+	}
+});
+
 test("a build whose map is not there, does not read, or is not named says nothing", async () => {
 	const one = asked([["old-name", ["old-name"]]]);
 	expect(await checkTagSpellings(env(), one, "3000")).toBeUndefined();
@@ -74,25 +98,19 @@ test("a build whose map is not there, does not read, or is not named says nothin
 	expect(await checkTagSpellings({} as Env, one, "2000")).toBeUndefined();
 });
 
-test("corrections replace the tags they name and move the rest to that build", () => {
-	const before = asked(
-		[
-			["a", ["a"]],
-			["b", ["b"]],
-		],
-		[["a", ["art-a"]]],
-	);
+test("corrections replace the tags they name, of their own kind, and keep the rest", () => {
+	const both: [string, string[]][] = [
+		["a", ["a"]],
+		["b", ["b"]],
+	];
+	const spellings = fromWire(asked(both, both));
 	const now = { build: "2000", oracle: [{ slug: "b", to: ["c", "d"] }], art: [] };
-	expect(corrected(before, now)).toEqual({
-		...asked(
-			[
-				["a", ["a"]],
-				["b", ["c", "d"]],
-			],
-			[["a", ["art-a"]]],
-		),
-		build: "2000",
-	});
+	const fixed: [string, string[]][] = [
+		["a", ["a"]],
+		["b", ["c", "d"]],
+	];
+	expect(toWire("1000", corrected(spellings, now))).toEqual(asked(fixed, both));
+	expect(toWire("1000", corrected(spellings, { ...now, oracle: [], art: now.oracle }))).toEqual(asked(both, fixed));
 	expect([namesNoTag(now), namesNoTag(asked([], [["a", ["b"]]])), namesNoTag(asked([]))]).toEqual([false, false, true]);
 });
 

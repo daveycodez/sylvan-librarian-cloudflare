@@ -5,7 +5,7 @@
 // tags were resolved to, for the object that answers to check, and what it takes to write its tree
 // again with that object's corrections. A search without a tag term carries nothing.
 
-import { corrected, fromWire, toWire } from "../engine/tag-check";
+import { corrected, toWire } from "../engine/tag-check";
 import type { TagQuery } from "../engine/types";
 import type { WireParser } from "./parser-bridge";
 import type { RouteContext } from "./registry";
@@ -36,13 +36,15 @@ export async function resolveTags(
 		tree,
 		forEngine: (write) => {
 			if (spellings === null) return {};
+			let spelled = spellings;
 			const tagQuery: TagQuery = {
-				spellings: toWire(build, spellings),
+				spellings: toWire(build, spelled),
 				renamed: false,
 				respell: async (corrections) => {
-					tagQuery.spellings = corrected(tagQuery.spellings, corrections);
+					spelled = corrected(spelled, corrections);
+					tagQuery.spellings = toWire(corrections.build, spelled);
 					tagQuery.renamed = true;
-					return write(parsed.respell(fromWire(tagQuery.spellings)));
+					return write(parsed.respell(spelled));
 				},
 			};
 			return { tagQuery };

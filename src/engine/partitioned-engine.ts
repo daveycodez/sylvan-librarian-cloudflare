@@ -211,6 +211,11 @@ export function resetManifestMemoForTests(): void {
 	manifestCache = null;
 }
 
+/** An answer nobody will read: a page left open would hold its object's stream. */
+function discard(answer: object): void {
+	if (answer instanceof Response) answer.body?.cancel().catch(() => {});
+}
+
 /** A partitioned manifest with partitions, or null: the only thing the edge tier may hand back. */
 function usableManifest(bytes: Uint8Array | null): StoreManifest | null {
 	if (bytes === null) return null;
@@ -1039,8 +1044,7 @@ export class PartitionedEngine implements Engine {
 			const answer = await ask(tree, tags.spellings);
 			const check = tagCheckOf(answer);
 			if (check === undefined ? !tags.renamed : namesNoTag(check)) return answer;
-			// The page that is not used: its stream would otherwise hold the object's pipe open.
-			if (answer instanceof Response) answer.body?.cancel().catch(() => {});
+			discard(answer);
 			const again = check !== undefined && !retried;
 			console.warn(
 				`tag search spelled for build ${tags.spellings.build} was answered from ` +
@@ -1077,10 +1081,14 @@ export class PartitionedEngine implements Engine {
 			if (named !== null) {
 				try {
 					const answer = await pinned(this.at(named), this.n);
-					if (!empty(answer)) {
+					// An empty answer that corrects a tag was spelled wrong for its build: askAsSpelled has to
+					// see the correction, so it is no answer to gather over.
+					const check = tagCheckOf(answer);
+					if (!empty(answer) || (check !== undefined && !namesNoTag(check))) {
 						this.pinnedAnswer = true;
 						return answer;
 					}
+					discard(answer);
 				} catch (err) {
 					if (!(err instanceof StaleModulusError) && !isStuckEngine(err)) throw err;
 					console.warn(`name-pinned search not answered by partition ${named} (${err}); gathering instead`);

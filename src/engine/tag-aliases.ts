@@ -26,14 +26,14 @@
 //
 // UNLIKE THE ROUTING FILTER IT IS AWAITED. A missing routing filter costs a fan-out; a missing
 // alias map costs a WRONG ANSWER (the alias spelling matches nothing), so the first search in a
-// fresh isolate that HAS a tag term waits for the map — the colo's copy, or one KV read — before its
-// tree is written. A search without one never asks (parser/index.ts DeferredTagParse), and every tag
+// fresh isolate that HAS a tag term waits for the map — the colo's copy, or one KV read — before it
+// is sent. A search without one never asks (parser/index.ts DeferredTagParse), and every tag
 // search after the first reads the isolate's copy.
 //
 // THE WORKER READS ITS OWN BUILD'S. An engine object reads one only when it answers a tag search that
 // was spelled for another build (tag-check.ts).
 
-import { EMPTY_TAG_ALIASES, type TagAliasTables } from "../parser/card-query-nodes";
+import { EMPTY_TAG_ALIASES, type TagAliasMap, type TagAliasTables } from "../parser/card-query-nodes";
 import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";
 import { kvBytesMetadata } from "./kv-retention";
 import { settledWithin } from "./shared-load";
@@ -72,6 +72,23 @@ export interface TagAliasesJson {
 }
 
 /**
+ * An alias map over the parsed JSON object itself, which is a hash table already. Copies in two Maps
+ * would be more to do in a fresh isolate's first tag search, whose request has 10ms of CPU.
+ */
+function aliasMapOf(name: string, aliases: Record<string, unknown>): TagAliasMap {
+	const slugs = Object.values(aliases);
+	const bad = slugs.findIndex((slug) => typeof slug !== "string");
+	if (bad !== -1) throw new Error(`tag aliases: ${name}.${Object.keys(aliases)[bad]} is not a string`);
+	return {
+		size: slugs.length,
+		// Own keys only: `otag:constructor` is a tag nobody has.
+		get: (alias) => (Object.hasOwn(aliases, alias) ? (aliases[alias] as string) : undefined),
+		keys: () => Object.keys(aliases),
+		values: () => slugs as string[],
+	};
+}
+
+/**
  * Parse a published value into the parser's tables. Throws on anything that is not the shape
  * above: a value this cannot read must be REFUSED, not half-used, because the only symptom of a
  * half-read map is a tag spelling that quietly matches nothing.
@@ -79,16 +96,11 @@ export interface TagAliasesJson {
 export function parseTagAliasTables(json: string): TagAliasTables {
 	const parsed = JSON.parse(json) as unknown;
 	if (!parsed || typeof parsed !== "object") throw new Error("tag aliases: not a JSON object");
-	const table = (name: "oracle" | "art"): ReadonlyMap<string, string> => {
+	const table = (name: "oracle" | "art"): TagAliasMap => {
 		const map = (parsed as Record<string, unknown>)[name];
 		if (!map || typeof map !== "object" || Array.isArray(map))
 			throw new Error(`tag aliases: "${name}" is not an object`);
-		// The Map is built from the entries whole: filled one by one, the two maps took ~1.1ms, this
-		// ~0.5ms, of a request that has 10ms of CPU (Node, local, 2026-12-24).
-		const entries = Object.entries(map as Record<string, unknown>);
-		const bad = entries.find((entry) => typeof entry[1] !== "string");
-		if (bad !== undefined) throw new Error(`tag aliases: ${name}.${bad[0]} is not a string`);
-		return new Map(entries as [string, string][]);
+		return aliasMapOf(name, map as Record<string, unknown>);
 	};
 	// The fold groups (TagData::oracle_fold_groups) arrived after the maps did, so a map published
 	// before them parses with NONE, which keeps the punctuation-blind fallback off for that build

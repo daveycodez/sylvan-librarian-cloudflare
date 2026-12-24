@@ -22,7 +22,13 @@ import { flattenAndDeduplicateCompounds, rewriteQuery } from "./rewrite";
 import { braceCloseIndex, findCloseIndex, opensRegex, QUOTE_CHARS } from "./spans";
 import { foldTypographicQuotes, isWordCont, type LexOptions } from "./tokenizer";
 
-export { EMPTY_TAG_ALIASES, type TagAliasTables, type TagSpellings, withTagAliases } from "./card-query-nodes";
+export {
+	EMPTY_TAG_ALIASES,
+	type TagAliasMap,
+	type TagAliasTables,
+	type TagSpellings,
+	withTagAliases,
+} from "./card-query-nodes";
 export { ParseError } from "./errors";
 export type {
 	DirectiveFound,
