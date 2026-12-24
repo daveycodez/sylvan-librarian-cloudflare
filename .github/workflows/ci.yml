@@ -64,9 +64,6 @@ jobs:
             run: CLIPPY_FORCE=1 scripts/clippy.sh
           # `cargo test --workspace` in five parts. The last one is everything the
           # others are not, so a new crate is tested without being listed here.
-          # rust-nightly.yml runs the entries named `test …` against the whole suite and
-          # fails if a test is in none of them or in two; it also runs that suite with
-          # --release.
           - name: test engine
             run: scripts/with-rust.sh cargo test --profile fast-native -p card_engine
           - name: test builder 1
