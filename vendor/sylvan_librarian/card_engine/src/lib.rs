@@ -1887,8 +1887,8 @@ pub(crate) fn str_at(strings: &AStrings, id: u32) -> Option<&str> {
 ///     `o:/^\n$/`. Eating the break answered `t:room o:/^$/` with none of Scryfall's 61 printings.
 ///     (Ask with `\n$`: `o:/^$/` answers every one-faced card there, Lightning Bolt too.)
 ///
-/// An unclosed `(` — which no real card carries, and which `o:/\(/`'s zero
-/// rows says Scryfall does not leave standing either — strips to the end.
+/// An unclosed `(` — only the one card just named carries one, and `o:/\(/`'s
+/// zero rows says Scryfall does not leave it standing — strips to the end.
 pub(crate) fn strip_reminder_text(text: &str) -> std::borrow::Cow<'_, str> {
     strip_delimited(text, b'(', ')', |b| matches!(b, b' ' | b'\t'))
 }
