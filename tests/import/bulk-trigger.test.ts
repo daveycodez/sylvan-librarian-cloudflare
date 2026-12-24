@@ -241,12 +241,12 @@ describe("bulkGate", () => {
 				return kv;
 			};
 			for (const generation of [STORE_CONTENT_GENERATION - 1, null]) {
-				for (const backstop of [false, true]) {
-					const outcome = await gate(behind(generation, held), backstop);
-					expect(outcome.kind).toBe("skip");
-					expect(outcome.why).toContain("a deploy began");
-					expect((await gate(behind(generation, later - DEPLOY_HOLD_MS), backstop)).kind).toBe("start");
-				}
+				const outcome = await gate(behind(generation, held));
+				expect(outcome.kind).toBe("skip");
+				expect(outcome.why).toContain("a deploy began");
+				expect((await gate(behind(generation, later - DEPLOY_HOLD_MS))).kind).toBe("start");
+				// The day's one retry of a failed run: held, it would be lost, for the tick refuses its dumps.
+				expect((await gate(behind(generation, held), true)).kind).toBe("start");
 			}
 			// A store this code built is only waiting for its dumps, as ever.
 			expect((await gate(behind(STORE_CONTENT_GENERATION, held))).kind).toBe("start");
@@ -259,6 +259,26 @@ describe("bulkGate", () => {
 					key === DEPLOY_FENCE_KEY ? Promise.reject(new Error("kv down")) : kv.get(key, type),
 			};
 			expect((await gate(broken)).kind).toBe("skip");
+			expect((await gate(broken, true)).kind).toBe("start");
+		});
+
+		test("an older one built mid-refresh waits for the refresh to finish", async () => {
+			const kv = new MapKV();
+			kv.values.set(
+				formatManifestKey(ARCHIVE_FORMAT_VERSION),
+				JSON.stringify({
+					built_at: String(at("2026-11-13T22:11:00Z") / 1000),
+					content_generation: STORE_CONTENT_GENERATION - 1,
+				}),
+			);
+			const mid = async () => listing({ ...REFRESHED_1113, all_cards: "2026-11-12T22:21:40Z" });
+			for (const backstop of [false, true]) {
+				const outcome = await bulkGate(kv, at("2026-11-13T22:16:00Z"), backstop, mid);
+				expect(outcome.kind).toBe("skip");
+				expect(outcome.why).toContain("mid-refresh");
+				const settled = await bulkGate(kv, at("2026-11-13T22:06:41Z") + SETTLE_MS, backstop, mid);
+				expect(settled.kind).toBe("start");
+			}
 		});
 	});
 });

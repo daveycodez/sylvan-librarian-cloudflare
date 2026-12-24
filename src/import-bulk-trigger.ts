@@ -32,7 +32,7 @@
  * writes no fence, and a nightly the previous Worker began in between publishes its own after that
  * check. A code-only deploy never builds one at all. Nothing else would notice until Scryfall's next
  * refresh. OLDER only: a rollback's code meeting a newer store leaves it, and so does the outgoing
- * Worker in the minutes between a deploy's store and its Worker.
+ * Worker in the minutes between a deploy's store and its Worker. Settled dumps only, like any build.
  */
 
 import { DEPLOY_FENCE_KEY, parseDeployFence } from "./engine/kv-retention";
@@ -57,6 +57,9 @@ export const LISTING_TIMEOUT_MS = 10_000;
  * live, and KV may go on showing what was there before it for a minute or more; an import started on
  * that would rebuild what is already there, and the coordinator would not refuse it: only other code
  * has tried those dumps. Workers Builds ends a build at 20 minutes, and the fence is written before the build.
+ *
+ * It holds the tick, which asks again in ten minutes. Never the backstop: that is the one retry a day of
+ * a run that failed, and the tick would refuse those dumps once the hold is over.
  */
 export const DEPLOY_HOLD_MS = 30 * 60_000;
 
@@ -199,11 +202,15 @@ export async function bulkGate(
 	const verdict = judgeStore(stamps, live?.builtAtMs ?? null, now);
 	const older = live === null || live.generation < STORE_CONTENT_GENERATION;
 	if (verdict.kind === "settling" || (verdict.kind === "current" && !older)) return { kind: "skip", why: verdict.why };
-	const why =
-		verdict.kind === "stale"
-			? verdict.why
-			: `the store is content generation ${live?.generation}, and this code builds ${STORE_CONTENT_GENERATION}`;
-	const hold = older ? await deployHold(kv, now) : null;
+	let why = verdict.why;
+	if (verdict.kind === "current") {
+		why = `the store is content generation ${live?.generation}, and this code builds ${STORE_CONTENT_GENERATION}`;
+		// judgeStore calls a store built mid-refresh current until the refresh's next dump lands.
+		if (!bulkSettled(stamps, now)) {
+			return { kind: "skip", why: `${why}, but Scryfall is mid-refresh; waiting for it to finish` };
+		}
+	}
+	const hold = older && !backstop ? await deployHold(kv, now) : null;
 	return hold === null
 		? { kind: "start", bulkMs: stamps.newestMs, why }
 		: { kind: "skip", why: `${why}, but ${hold}; asking again next tick` };
