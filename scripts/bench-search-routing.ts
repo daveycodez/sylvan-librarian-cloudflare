@@ -38,7 +38,7 @@ const names = (count: number, from: number): string[] =>
  * place themselves, and their lists ask 9 to 12.
  */
 const SHAPES: Record<string, (k: number) => string> = {
-	"one term": (k) => `t:creature cmc<=${(k % 9) + 3}`,
+	"two terms": (k) => `t:creature cmc<=${(k % 9) + 3}`,
 	"8 exact names": (k) =>
 		names(8, k)
 			.map((n) => `!"${n}"`)

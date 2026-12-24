@@ -365,9 +365,10 @@ list of thirty names becomes about 16KB of filter tree, and other lists more.
 The isolate parses, serializes, hashes and routes all of it, while the page
 itself is only passed through (in local workerd, 850KB of it adds about 0.2ms,
 both ends and the sockets included). So anything the router runs over the whole
-tree has to be cheap per character: the hash that picks a gather's coordinator is
-32-bit arithmetic, not `BigInt`, and the last tree parsed, up to 65,536
-characters, is kept for the request's next reader.
+tree has to be cheap per character: the hash that picks a gather's coordinator
+reads each character in 32-bit arithmetic and makes a `BigInt` only of the
+result, and the last tree parsed, up to 65,536 characters, is kept for the
+request's next reader.
 `scripts/bench-search-routing.ts` measures that work, two builds side by side.
 
 ## Upstream tracking
