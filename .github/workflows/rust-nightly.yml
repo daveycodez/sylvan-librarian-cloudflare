@@ -1,0 +1,40 @@
+# Once a night on main: the two things ci.yml's fast Rust jobs give up or could quietly lose.
+#
+#   1. THE OPTIMISED CODE. ci.yml tests at opt-level 1 without LTO, because under --release the ~50
+#      test binaries are most of a 17-minute job. A failure only the optimiser brings out is seen
+#      here, the next morning at the latest, instead of only when somebody runs `bun run gate`.
+#   2. THE SPLIT. ci.yml deals the suite out over several jobs, and a test that no job selects does
+#      not fail, it is simply not run. scripts/rust-test-parity.ts lists what those jobs' own
+#      commands select and what the whole workspace holds, and fails on any difference.
+#
+# Not on pull requests: it takes about 20 minutes. One job, because the second step wants the
+# binaries the first one built. No cache, which would only push ci.yml's entries out.
+#
+# A red scheduled run mails the workflow's owner, as canary.yml's does.
+name: rust-nightly
+on:
+  schedule: [{ cron: "37 8 * * *" }]
+  workflow_dispatch:
+  pull_request: # TEMPORARY: proves this workflow on its own PR; removed before merge
+permissions: { contents: read }
+jobs:
+  full-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FULL_SUITE: scripts/with-rust.sh cargo test --release --workspace --no-fail-fast
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.0 } # see ci.yml's pin comment
+      - name: the toolchain ci.yml pins
+        run: |
+          toolchain=$(bun scripts/rust-test-parity.ts --toolchain)
+          rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: every Rust test, fully optimised
+        run: $FULL_SUITE
+      # Also when a test above failed: which tests exist is another question than whether they pass.
+      - name: ci.yml's fast jobs hold exactly the same tests
+        if: ${{ !cancelled() }}
+        run: bun scripts/rust-test-parity.ts "$FULL_SUITE"
