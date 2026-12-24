@@ -62,24 +62,26 @@ const WORKER = `
 import { SearchEngine as Real } from "./search-engine-do";
 import { bench } from "./store";
 import { resetGatherHealthForTests } from "./gather-health";
-import { resetSiblingMemoryForTests } from "./sibling-hedge";
-let naive = false, lines = [];
+import { HedgeEvidence, resetSiblingMemoryForTests } from "./sibling-hedge";
+let naive = false, lostSelf = false, lines = [];
 console.log = console.warn = (line) => lines.push(String(line));
+// "naive": each half judges its late calls by itself alone, as the cold split's do.
+const link = HedgeEvidence.prototype.link;
+HedgeEvidence.prototype.link = function (peer) { if (!naive) link.call(this, peer); };
+const issued = Object.getOwnPropertyDescriptor(HedgeEvidence.prototype, "issued").get;
+Object.defineProperty(HedgeEvidence.prototype, "issued", { get() { return naive ? this.sent : issued.call(this); } });
 export class SearchEngine extends Real {
-	// "naive": the second invocation judges its calls by themselves, as the cold split's does.
-	async searchKeysGroup(opts, inline, shaping, partitions, width, ticket) {
-		if (!naive) return super.searchKeysGroup(opts, inline, shaping, partitions, width, ticket);
-		const taken = this.groupDesk.take(ticket);
-		taken.calls = (await super.searchKeysGroup(opts, inline, shaping, partitions, width)).calls;
-		return { calls: [] };
+	async fetch(request) {
+		if (lostSelf) await new Promise((done) => setTimeout(done, bench.stallMs));
+		return super.fetch(request);
 	}
 }
 const OPTS = { filterTreeJson: "{}", unique: "card", prefer: "default", orderby: "name", direction: "asc", limit: 175, offset: 0, fields: [] };
 export default { async fetch(request, env) {
-	const { mode, delay, stuck, reset, at } = await request.json();
+	const { mode, delay, stuck, reset, at, lost } = await request.json();
 	const engine = env.SEARCH_ENGINE.get(env.SEARCH_ENGINE.idFromName("engine-oc-p0"));
 	Math.random = () => (mode === "control" ? 0.75 : 0);
-	naive = mode === "naive";
+	naive = mode === "naive"; lostSelf = false;
 	if (reset) {
 		// Every sibling heard from a moment ago, and no stall remembered.
 		resetGatherHealthForTests(); resetSiblingMemoryForTests();
@@ -88,6 +90,7 @@ export default { async fetch(request, env) {
 	}
 	Object.assign(bench, { delay, stuck });
 	lines = [];
+	lostSelf = lost;
 	const pages = await Promise.all(Array.from({ length: at }, () => engine.gatherScryfallSearch(OPTS, "https://x")));
 	const hashes = await Promise.all(pages.map(async (p) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", p.cardsBytes))].join()));
 	return Response.json({ hashes, rows: pages.map((p) => p.rowCount), lines, bytes: pages[0].cardsBytes.length });
@@ -123,8 +126,8 @@ const mf = workerd();
 
 type Mode = "control" | "split" | "naive";
 let page: string | null = null;
-async function run(mode: Mode, delay: number, stuck: number[] = [], at = 1, reset = false, on = mf) {
-	const body = JSON.stringify({ mode, delay, stuck, reset, at });
+async function run(mode: Mode, delay: number, stuck: number[] = [], at = 1, reset = false, on = mf, lost = false) {
+	const body = JSON.stringify({ mode, delay, stuck, reset, at, lost });
 	const started = performance.now();
 	const response = await on.dispatchFetch("https://bench/", { method: "POST", body });
 	const text = await response.text();
@@ -134,7 +137,7 @@ async function run(mode: Mode, delay: number, stuck: number[] = [], at = 1, rese
 	page ??= reply.hashes[0] as string;
 	if (reply.hashes.some((h) => h !== page) || reply.rows.some((n) => n !== 175)) throw new Error("the page changed");
 	const trials = reply.lines.filter((l) => l.includes("warm split trial"));
-	const group = mode === "control" ? "none" : "answered";
+	const group = mode === "control" ? "none" : lost ? "abandoned" : "answered";
 	if (trials.length !== at || trials.some((l) => !l.includes(`group=${group} `))) throw new Error(trials.join("\n"));
 	// A stalled run also warms the region first, so its gather is timed by its own line.
 	return reset ? Number(/ ms=(\d+)/.exec(trials[0] as string)?.[1]) : outside;
@@ -168,16 +171,22 @@ try {
 	const last = (n: number) => Array.from({ length: n }, (_, i) => WIDTH - n + i);
 	// Nearly all waiting, so the cases run side by side, each in a workerd of its own.
 	const lines = await Promise.all(
-		[last(4), [1, 2, 3, 4], [3, 4, 7, 8], last(6)].map(async (stuck) => {
+		[
+			{ stuck: last(4) },
+			{ stuck: [1, 2, 3, 4] },
+			{ stuck: [3, 4, 7, 8] },
+			{ stuck: last(6) },
+			{ stuck: [1, 2, 3, 4, 5], lost: true },
+		].map(async ({ stuck, lost = false }) => {
 			const own = workerd();
 			try {
 				const cells: string[] = [];
 				for (const mode of ["control", "naive", "split"] as const) {
 					const ms: number[] = [];
-					for (let i = 0; i < 2; i++) ms.push(await run(mode, 5, stuck, 1, true, own));
+					for (let i = 0; i < 2; i++) ms.push(await run(mode, 5, stuck, 1, true, own, lost));
 					cells.push(ms.join(", "));
 				}
-				return `p${stuck.join(",p")} | ${cells.join(" | ")}`;
+				return `p${stuck.join(",p")}${lost ? " and the group call" : ""} | ${cells.join(" | ")}`;
 			} finally {
 				await own.dispose();
 			}

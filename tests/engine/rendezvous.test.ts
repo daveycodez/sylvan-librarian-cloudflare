@@ -2123,13 +2123,14 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			keys: [] as number[],
 			rows: [] as number[],
 			neighbour: [] as string[],
-			groups: [] as number[][],
+			groups: 0,
 			open: 0,
 			peak: 0,
 			released: false,
 			release: () => {},
-			/** What happens to the coordinator's call to itself; `run` is the second invocation. */
-			self: (run: () => Promise<unknown>): Promise<unknown> => run(),
+			/** What happens to the coordinator's call to itself; `run` is the second invocation. Whatever
+			 * it does, an abort ends it for the caller, as it does a fetch. */
+			self: (run: () => Promise<Response>): Promise<Response> => run(),
 		};
 		const released = new Promise<void>((resolve) => {
 			at.release = () => {
@@ -2214,7 +2215,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		const selfId = { name: "engine-oc-p0" };
 		type Gatherer = {
 			gatherSearchAsJson(o: unknown, shape: string): Promise<{ totalCards: number; cardsBytes: Uint8Array }>;
-			searchKeysGroup(...args: unknown[]): Promise<unknown>;
+			fetch(request: Request): Promise<Response>;
 			groupDesk: { size: number };
 		};
 		const env = {
@@ -2224,9 +2225,13 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 				get: (id: string | typeof selfId) => {
 					if (id === selfId) {
 						return {
-							searchKeysGroup: (...args: unknown[]) => {
-								at.groups.push(args[3] as number[]);
-								return at.self(() => engine.searchKeysGroup(...args));
+							fetch: (url: string, { signal }: { signal: AbortSignal }) => {
+								at.groups += 1;
+								const aborted = new Promise<never>((_, reject) => {
+									signal.addEventListener("abort", () => reject(signal.reason));
+								});
+								aborted.catch(() => {});
+								return Promise.race([at.self(() => engine.fetch(new Request(url, { method: "POST" }))), aborted]);
 							},
 						};
 					}
@@ -2284,7 +2289,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		for (const value of [undefined, "0", "true"]) {
 			const { at, gather } = region(value);
 			expect(await gather()).toBe(wholePage(WIDTH));
-			expect(at.groups).toEqual([]);
+			expect(at.groups).toBe(0);
 			expect(at.peak).toBe(6);
 			expect(sorted(at.keys)).toEqual(SIBLINGS);
 			expect(logged).toEqual([]);
@@ -2295,7 +2300,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		roll.mockImplementation(() => 0.75);
 		const { at, gather } = region("100");
 		expect(await gather()).toBe(wholePage(WIDTH));
-		expect(at.groups).toEqual([]);
+		expect(at.groups).toBe(0);
 		expect(at.peak).toBe(6);
 		expect(logged).toEqual([
 			expect.stringMatching(
@@ -2307,7 +2312,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 	test("the split arm: all eleven at once, each asked once, the same page, and no ticket left", async () => {
 		const { at, engine, gather } = region("100");
 		expect(await gather()).toBe(wholePage(WIDTH));
-		expect(at.groups).toEqual([GROUP]);
+		expect(at.groups).toBe(1);
 		expect(at.peak).toBe(WIDTH - 1);
 		expect(sorted(at.keys)).toEqual(SIBLINGS);
 		expect(engine.groupDesk.size).toBe(0);
@@ -2324,7 +2329,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 			const { at, rescued } = region("100");
 			for (const p of stuck) at.stuck.add(p);
 			expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
-			expect(at.groups).toEqual([GROUP]);
+			expect(at.groups).toBe(1);
 			expect([...at.neighbour].sort()).toEqual(stuck.map((p) => `keys:${p}`).sort());
 		});
 	}
@@ -2353,7 +2358,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		const { at, gather } = region("100");
 		at.behind.add(9);
 		expect(await gather()).toBe(wholePage(WIDTH));
-		expect(at.groups).toHaveLength(1);
+		expect(at.groups).toBe(1);
 		expect(sorted(at.keys)).toEqual(sorted([...SIBLINGS, 9]));
 	});
 
@@ -2382,7 +2387,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		at.self = () => Promise.reject(new Error("broken"));
 		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
 		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
-		expect(at.groups).toHaveLength(1);
+		expect(at.groups).toBe(1);
 		expect(logged.filter((l) => l.includes("group=failed"))).toHaveLength(1);
 	});
 
@@ -2394,15 +2399,64 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		});
 		let late: Promise<unknown> = Promise.resolve();
 		at.self = (run) => {
-			late = lands.then(run);
-			return late;
+			const landed = lands.then(run);
+			late = landed;
+			return landed;
 		};
 		expect(await gather()).toBe(wholePage(WIDTH));
 		expect(logged.at(-1)).toContain("group=abandoned");
 		land();
-		expect(await late).toEqual({ calls: [] });
+		await late;
 		expect(sorted(at.keys)).toEqual(SIBLINGS);
 		expect(engine.groupDesk.size).toBe(0);
+	});
+
+	test("the group call stuck beside five stuck siblings: its slot is given back, and all five are rescued", async () => {
+		const { at, rescued } = region("100");
+		for (const p of [1, 2, 3, 4, 5]) at.stuck.add(p);
+		at.self = () => new Promise(() => {});
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect([...at.neighbour].sort()).toEqual(["keys:1", "keys:2", "keys:3", "keys:4", "keys:5"]);
+		expect(at.peak).toBeLessThanOrEqual(6);
+	});
+
+	test("the group's connection lost while it is asking: nobody is asked twice", async () => {
+		const { at, gather } = region("100");
+		at.self = (run) => {
+			run();
+			return new Promise((_, reject) => setTimeout(() => reject(new Error("Network connection lost.")), 0));
+		};
+		expect(await gather()).toBe(wholePage(WIDTH));
+		expect(sorted(at.keys)).toEqual(SIBLINGS);
+		expect(logged.at(-1)).toContain("group=recovered");
+	});
+
+	test("the group's connection lost with its siblings stuck: cut off, asked again, and rescued", async () => {
+		// No hedge until well after the group has been given up on (GROUP_ARRIVAL_MS).
+		restoreHedge();
+		restoreHedge = setSiblingHedgeForTests({ floorMs: 120, wakingFloorMs: 120, crossAfterMs: 10 });
+		const { at, rescued } = region("100");
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		at.self = (run) => {
+			run();
+			return Promise.reject(new Error("Network connection lost."));
+		};
+		expect(await rescued()).toEqual({ page: wholePage(WIDTH), before: true });
+		expect(logged.filter((l) => l.includes("group=failed"))).toHaveLength(1);
+	});
+
+	test("the trial line counts the gathers running when it began, not those its own speed left behind", async () => {
+		const { at, gather, rescued } = region("100");
+		for (const p of [6, 7, 8, 9]) at.stuck.add(p);
+		// The second gather arrives once the first is enrolled, and outlives it.
+		let late: Promise<unknown> | null = null;
+		at.self = (run) => {
+			late ??= rescued();
+			return run();
+		};
+		await gather({ ...OPTS, filterTreeJson: '{"other":1}' });
+		expect(logged.filter((l) => l.includes("warm split trial"))).toEqual([expect.stringMatching(/ inflight=0$/)]);
+		await late;
 	});
 
 	test("the group's return lost on its way back: its replies are used all the same", async () => {
@@ -2421,7 +2475,7 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		expect(await healthy).toBe(wholePage(WIDTH));
 		expect(at.neighbour).toEqual([]);
 		expect(await late).toEqual({ page: wholePage(WIDTH), before: true });
-		expect(at.groups).toEqual([GROUP, GROUP]);
+		expect(at.groups).toBe(2);
 		expect(at.neighbour).toHaveLength(4);
 		expect(engine.groupDesk.size).toBe(0);
 	});
@@ -2452,8 +2506,9 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 		at.failing.add(2);
 		let late: Promise<unknown> = Promise.resolve();
 		at.self = (run) => {
-			late = new Promise((resolve) => setTimeout(resolve, 10)).then(run);
-			return late;
+			const landed = new Promise((resolve) => setTimeout(resolve, 10)).then(run);
+			late = landed;
+			return landed;
 		};
 		await expect(gather()).rejects.toThrow("query failed");
 		expect(engine.groupDesk.size).toBe(0);
@@ -2464,13 +2519,13 @@ describe("a warm full gather's first page in one wave, when WARM_SPLIT_EXPERIMEN
 	test("never split: a later page, a list gather, or a width one wave holds", async () => {
 		const deep = region("100");
 		expect(await deep.gather({ ...OPTS, offset: 1 })).toBe(wholePage(WIDTH).replace('{"name":"p0"},', ""));
-		expect(deep.at.groups).toEqual([]);
+		expect(deep.at.groups).toBe(0);
 		const listed = region("100");
 		await listed.gather({ ...OPTS, gatherPartitions: { build: "7", partitions: SIBLINGS } });
-		expect(listed.at.groups).toEqual([]);
+		expect(listed.at.groups).toBe(0);
 		const narrow = region("100", 7);
 		expect(await narrow.gather()).toBe(wholePage(7));
-		expect(narrow.at.groups).toEqual([]);
+		expect(narrow.at.groups).toBe(0);
 		expect(logged.filter((l) => l.includes("warm split trial"))).toEqual([]);
 	});
 });

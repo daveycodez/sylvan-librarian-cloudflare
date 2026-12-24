@@ -57,12 +57,16 @@ describe("a split gather hedges as an ordinary one does", () => {
 		const released = new Promise<void>((resolve) => {
 			release = resolve;
 		});
-		const shared = new HedgeEvidence(11);
+		const whole = new HedgeEvidence(11);
 		const invocation = () => {
-			const evidence = mode === "shared" ? shared : new HedgeEvidence();
+			const evidence = mode === "shared" ? new HedgeEvidence(11) : new HedgeEvidence();
+			if (mode === "shared") whole.link(evidence);
 			return { limiter: new SiblingLimiter(), evidence, phase: new HedgePhase(Date.now, evidence) };
 		};
-		const first = invocation();
+		const first =
+			mode === "shared"
+				? { limiter: new SiblingLimiter(), evidence: whole, phase: new HedgePhase(Date.now, whole) }
+				: invocation();
 		const second = mode === "ordinary" ? first : invocation();
 		const crossed: number[] = [];
 		const asked: number[] = [];
@@ -124,94 +128,142 @@ describe("a split gather hedges as an ordinary one does", () => {
 	});
 });
 
+describe("evidence of a gather's two halves", () => {
+	const reply = (build: string) => ({ storeKey: `card-store-v1-${build}-p1.store`, sortKeyVersion: 1 });
+
+	test("each reads both; a half cut off neither reads nor is read, whatever it hears later", () => {
+		const whole = new GatherEvidence(11);
+		const half = whole.half();
+		whole.keys.noteAnswer(5);
+		half.keys.noteAnswer(7);
+		half.noteBuild(reply("7"));
+		half.keys.noteUnhedged(1);
+		half.keys.track(new Promise(() => {}));
+		expect([...whole.keys.answers].sort()).toEqual([5, 7]);
+		expect([...half.keys.answers].sort()).toEqual([5, 7]);
+		expect([whole.keys.unhedged, whole.keys.issued, half.keys.issued]).toEqual([1, 11, 11]);
+		expect(whole.keys.free(new SiblingLimiter())).toBe(5);
+		expect(whole.build.refuse(reply("7"), "7")).toBeNull();
+
+		half.supersede();
+		half.keys.noteAnswer(9);
+		half.noteBuild(reply("8"));
+		half.keysFromNeighbour.add(3);
+		expect(whole.keys.answers).toEqual([5]);
+		expect(whole.keys.unhedged).toBe(0);
+		expect(whole.keys.free(new SiblingLimiter())).toBe(6);
+		expect(whole.build.refuse(reply("7"), "7")).toBeNull();
+		expect(whole.keysFromNeighbour.size).toBe(0);
+	});
+});
+
 describe("the group call and its ticket", () => {
 	const replies: GroupedKeys[] = [{ partition: 7, ok: false, error: "x", timing: null }];
-	/** `arrives`: when the second invocation starts, `returns`: when the call's own return lands. */
-	function call(arrives: Promise<void>, returns: Promise<void>, arrivalMs = 20) {
+	const now = Promise.resolve();
+	const never = new Promise<void>(() => {});
+	const lost = (ms: number) => pause(ms).then(() => Promise.reject(new Error("Network connection lost.")));
+
+	/** `arrives`: when the second invocation starts; `asked`: when its siblings have answered;
+	 * `connection`: settles when the caller's side of the call does, answered or lost. */
+	function call({ arrives = now, asked = now, connection = undefined as Promise<void> | undefined, arrivalMs = 20 }) {
 		const desk = new GroupDesk();
-		const evidence = new GatherEvidence(11);
-		const seen: { ran: boolean; id: string } = { ran: false, id: "" };
+		const whole = new GatherEvidence(11);
+		const half = whole.half();
+		const seen = { ran: 0, aborted: false, id: "" };
 		const group = new GroupCall(
 			desk,
-			evidence,
-			async (id) => {
+			half,
+			(id, signal) => {
 				seen.id = id;
-				await arrives;
-				const ticket = desk.take(id);
-				if (ticket) {
-					expect(ticket.evidence).toBe(evidence);
-					seen.ran = true;
-					ticket.calls = replies;
-				}
-				await returns;
+				signal.addEventListener("abort", () => {
+					seen.aborted = true;
+				});
+				const served = arrives.then(() => desk.serve(id));
+				return connection ?? served;
 			},
 			arrivalMs,
 		);
-		return { desk, group, seen };
+		const ask = () =>
+			group.ask(async () => {
+				seen.ran += 1;
+				await asked;
+				return replies;
+			});
+		return { desk, group, seen, ask, whole, half };
 	}
-	const now = Promise.resolve();
-	const never = new Promise<void>(() => {});
 
-	test("answered: the replies come off the ticket, and nothing is left on the desk", async () => {
-		const { desk, group } = call(now, now);
-		expect(await group.ask()).toEqual({ calls: replies });
+	test("answered: the replies come from memory, and nothing is left on the desk", async () => {
+		const { desk, group, ask } = call({});
+		expect(await ask()).toEqual({ calls: replies });
 		expect(group.outcome).toBe("answered");
 		expect(desk.size).toBe(0);
 	});
 
-	test("not started in time: abandoned with no replies, and a late arrival finds no ticket", async () => {
-		let arrive = () => {};
-		const arrives = new Promise<void>((resolve) => {
-			arrive = resolve;
-		});
-		const { desk, group, seen } = call(arrives, now);
-		expect(await group.ask()).toEqual({ calls: [] });
+	test("not started in time: the call is aborted, not left holding its slot, and a late arrival asks nobody", async () => {
+		const { desk, group, seen, ask } = call({ arrives: pause(40) });
+		expect(await ask()).toEqual({ calls: [] });
 		expect(group.outcome).toBe("abandoned");
+		expect(seen.aborted).toBe(true);
 		expect(desk.size).toBe(0);
-		arrive();
-		await pause(1);
-		expect(seen.ran).toBe(false);
-		expect(group.outcome).toBe("abandoned");
+		await pause(40);
+		expect(seen.ran).toBe(0);
 	});
 
-	test("answered but its return is lost: the replies are read off the ticket", async () => {
-		const { group } = call(now, never);
-		expect(await group.ask()).toEqual({ calls: replies });
+	test("answered but its return is late: the replies are read from memory", async () => {
+		const { group, seen, ask } = call({ connection: never });
+		expect(await ask()).toEqual({ calls: replies });
 		expect(group.outcome).toBe("recovered");
+		expect(seen.aborted).toBe(true);
 	});
 
-	test("the return fails: with replies on the ticket they stand, without them the group failed", async () => {
-		const lost = () => pause(1).then(() => Promise.reject(new Error("Network connection lost.")));
-		const after = call(now, lost(), 1000);
-		expect(await after.group.ask()).toEqual({ calls: replies });
-		expect(after.group.outcome).toBe("recovered");
-		const before = call(lost(), now, 1000);
-		expect(await before.group.ask()).toEqual({ calls: [] });
+	test("the connection lost while the group is asking: its replies are waited for, not asked for again", async () => {
+		const { group, seen, ask } = call({ asked: pause(15), connection: lost(3), arrivalMs: 60 });
+		expect(await ask()).toEqual({ calls: replies });
+		expect(group.outcome).toBe("recovered");
+		expect(seen.ran).toBe(1);
+	});
+
+	test("the connection lost and no replies in time, or lost before it started: failed", async () => {
+		const mid = call({ asked: never, connection: lost(3) });
+		expect(await mid.ask()).toEqual({ calls: [] });
+		expect(mid.group.outcome).toBe("failed");
+		// Its siblings are being asked again: what the group left running hears is no evidence now.
+		mid.half.keys.noteAnswer(9);
+		expect(mid.whole.keys.answers).toEqual([]);
+		const before = call({ arrives: never, connection: lost(3), arrivalMs: 1000 });
+		expect(await before.ask()).toEqual({ calls: [] });
 		expect(before.group.outcome).toBe("failed");
 		expect(before.desk.size).toBe(0);
 	});
 
-	test("the gather ending first withdraws the ticket and leaves no timer to answer for it", async () => {
-		const { desk, group } = call(never, never, 5);
+	test("the gather ending first withdraws the ticket, aborts the call, and leaves no timer", async () => {
+		const { desk, group, seen, ask } = call({ arrives: never, connection: never, arrivalMs: 5 });
 		let answered = false;
-		group.ask().then(() => {
+		ask().then(() => {
 			answered = true;
 		});
 		expect(desk.size).toBe(1);
 		group.close();
 		expect(desk.size).toBe(0);
+		expect(seen.aborted).toBe(true);
 		await pause(20);
 		expect(answered).toBe(false);
 	});
 
-	test("a ticket is taken once, and only by its own id", () => {
+	test("a ticket is served once, and only by its own id", async () => {
 		const desk = new GroupDesk();
-		const a = { evidence: new GatherEvidence(11), calls: null };
-		const b = { evidence: new GatherEvidence(11), calls: null };
-		const [ida, idb] = [desk.offer(a), desk.offer(b)];
-		expect(desk.take(idb)).toBe(b);
-		expect(desk.take(idb)).toBeNull();
-		expect(desk.take("0")).toBeNull();
-		expect(desk.take(ida)).toBe(a);
+		const ran: string[] = [];
+		const ticket = (name: string) =>
+			desk.offer(async () => {
+				ran.push(name);
+				return [];
+			});
+		const [a, b] = [ticket("a"), ticket("b")];
+		await desk.serve(b.id);
+		await desk.serve(b.id);
+		await desk.serve("0");
+		expect(ran).toEqual(["b"]);
+		await desk.serve(a.id);
+		expect(ran).toEqual(["b", "a"]);
 	});
 });

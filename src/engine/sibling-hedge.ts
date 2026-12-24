@@ -496,28 +496,56 @@ export interface HedgeOptions<T> {
 class HedgeNotSentError extends Error {}
 
 /**
- * What a phase's calls are judged against. Plain data, so a gather split over two invocations of one
- * object can give both HedgePhases the same one (warm-split.ts); each keeps its own timers and slots.
+ * What a phase's calls are judged against. A gather split over two invocations of one object links
+ * the two halves' evidence (warm-split.ts): each writes its own and reads both. Plain data; each
+ * HedgePhase keeps its own timers and slots.
  */
 export class HedgeEvidence {
-	/** How long each un-hedged call that has answered took. */
-	readonly answers: number[] = [];
-	/** Calls sent, not yet landed, and not yet hedged: the ones a hedge's slot may still be needed for. */
-	unhedged = 0;
-	/** Calls sent and not yet settled, hedges included. */
-	open = 0;
+	private readonly took: number[] = [];
+	private late = 0;
+	private sending = 0;
 	private sent = 0;
+	private peer: HedgeEvidence | null = null;
 
 	/** `siblings`: how many the whole gather asks, when no one phase issues all of its calls. A call
 	 * asked again is then not counted again. */
 	constructor(private readonly siblings?: number) {}
 
+	link(peer: HedgeEvidence): void {
+		this.peer = peer;
+		peer.peer = this;
+	}
+
+	unlink(): void {
+		if (this.peer) this.peer.peer = null;
+		this.peer = null;
+	}
+
+	/** How long each un-hedged call that has answered took. */
+	get answers(): readonly number[] {
+		return this.peer ? [...this.took, ...this.peer.took] : this.took;
+	}
+
+	/** Calls sent, not yet landed, and not yet hedged: the ones a hedge's slot may still be needed for. */
+	get unhedged(): number {
+		return this.late + (this.peer?.late ?? 0);
+	}
+
+	/** Calls the gather issues in this phase. */
+	get issued(): number {
+		return this.siblings ?? this.sent;
+	}
+
 	noteIssued(): void {
 		this.sent += 1;
 	}
 
-	get issued(): number {
-		return this.siblings ?? this.sent;
+	noteAnswer(ms: number): void {
+		this.took.push(ms);
+	}
+
+	noteUnhedged(change: 1 | -1): void {
+		this.late += change;
 	}
 
 	/**
@@ -526,14 +554,14 @@ export class HedgeEvidence {
 	 * limiters has more room, and must not read that as fewer calls being stuck.
 	 */
 	free(limiter: { readonly free: number; readonly limit: number }): number {
-		return Math.min(limiter.free, limiter.limit - this.open);
+		return Math.min(limiter.free, limiter.limit - this.sending - (this.peer?.sending ?? 0));
 	}
 
 	/** Count `call`, just sent, as open until it settles. */
 	track<T>(call: Promise<T>): Promise<T> {
-		this.open += 1;
+		this.sending += 1;
 		const settled = () => {
-			this.open -= 1;
+			this.sending -= 1;
 		};
 		call.then(settled, settled);
 		return call;
@@ -545,13 +573,13 @@ export class HedgeEvidence {
  * together, so each is judged against the others.
  */
 export class HedgePhase {
-	private readonly answers: number[];
-
 	constructor(
 		private readonly now: () => number = Date.now,
 		private readonly evidence = new HedgeEvidence(),
-	) {
-		this.answers = evidence.answers;
+	) {}
+
+	private get answers(): readonly number[] {
+		return this.evidence.answers;
 	}
 
 	private get issued(): number {
@@ -677,7 +705,7 @@ export class HedgePhase {
 					const target = coolTarget();
 					if (target) {
 						call.asked = true;
-						this.evidence.unhedged -= 1;
+						this.evidence.noteUnhedged(-1);
 						const sorted = [...this.answers].sort((a, b) => a - b);
 						const peerMedianMs = sorted[Math.floor((sorted.length - 1) / 2)] as number;
 						hedge({ answered: this.answers.length, issued: this.issued, peerMedianMs }, target, true, undefined, true);
@@ -702,7 +730,7 @@ export class HedgePhase {
 					return;
 				}
 				call.asked = true;
-				this.evidence.unhedged -= 1;
+				this.evidence.noteUnhedged(-1);
 				const target = tuning.crossRegion ? (options.cross?.() ?? null) : null;
 				// A busy coordinator or a slow phase: the sibling is late because it is queued, and a
 				// second call would queue behind the first (SIBLING_HEDGE_BUSY_GATHERS). The neighbour
@@ -731,7 +759,7 @@ export class HedgePhase {
 
 			schedule(() => {
 				call.sentAt = this.now();
-				this.evidence.unhedged += 1;
+				this.evidence.noteUnhedged(1);
 				if (tuning.enabled || tuning.crossRegion) {
 					const cooled = tuning.crossRegion && (options.cooling?.() ?? false);
 					timer = setTimeout(consider, cooled ? tuning.coolingFloorMs : tuning.floorMs);
@@ -741,7 +769,7 @@ export class HedgePhase {
 				// handed on: a hedge waiting for THIS slot sees that the call has landed.
 				const landed = () => {
 					call.landed = true;
-					if (!call.asked) this.evidence.unhedged -= 1;
+					if (!call.asked) this.evidence.noteUnhedged(-1);
 					clearTimeout(timer);
 					clearTimeout(crossTimer);
 				};
@@ -754,7 +782,7 @@ export class HedgePhase {
 					options.onOriginal?.({ ok: true, value, ms });
 					if (call.settled) return;
 					if (call.note) call.note.won = "original";
-					else this.answers.push(ms);
+					else this.evidence.noteAnswer(ms);
 					finish({ ok: true, value, ms, hedge: call.note });
 				},
 				(error) => {

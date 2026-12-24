@@ -260,26 +260,30 @@ A gather may have six sibling calls open at once (`sibling-limit.ts`), so at twe
 
 Eligible: a warm coordinator asking every partition for a page at offset 0, at a partition count where the split saves a whole wave of calls. Cold gathers, card-list and name-index gathers, later pages, and every re-ask keep the paths they had.
 
-**Recovery is judged over the whole gather.** Splitting naively breaks it: a late call is hedged only once half its fellows have answered, and four stalls that land together in the group of six leave it with two answers, so nothing is hedged. Both invocations run in the same object, so they share one in-memory record: the answers so far, the calls open and late, the build those answers name, and which partitions the neighbour region answered for (phase 2 asks the neighbour for those rows too). A single-use ticket hands the record over. A group call that has not started within 50 ms is withdrawn and its siblings are asked directly; if it lands later it asks nobody.
+**Recovery is judged over the whole gather.** Splitting naively breaks it: a late call is hedged only once half its fellows have answered, and four stalls that land together in the group of six leave it with two answers, so nothing is hedged. Both invocations run in the same object, so each reads the other's evidence in memory: the answers so far, the calls open and late, and the build those answers name. The coordinator also notes which partitions the neighbour region answered for, and phase 2 asks the neighbour for those rows.
+
+**When the group call itself goes wrong.** A single-use ticket hands the work over. A group that has not started within 50 ms has its ticket withdrawn and its call aborted, which gives its slot back (five stuck siblings and a stuck group call would otherwise fill all six), and its siblings are asked directly. If it lands later, it asks nobody. A group that started but lost its connection has 50 ms more to leave its replies; after that it is cut off from the gather and its siblings are asked again, so in that case alone some are asked twice.
 
 **Local numbers, not production ones.** `bun scripts/bench-warm-split.ts` runs the real `SearchEngine` class in workerd over loopback RPC, with made-up rows of realistic size and synthetic delays (December 23, 2026, 12 partitions):
 
 | Case | Unsplit | Naive split | Split |
 |---|---:|---:|---:|
-| No delay, median | 2.4 ms | – | 2.6 ms |
-| 15 ms timer in every sibling, median | 35.2 ms | – | 18.9 ms |
-| 15 ms timer, eight gathers at once, median | 42.3 ms | – | 29.8 ms |
-| No delay, eight gathers at once, median | 13.5 ms | – | 14.7 ms |
-| Four siblings stalled 3.2 s, all in the group | 520–523 ms | 3,202–3,203 ms | 515–516 ms |
-| Four stalled, two in each half | 514–518 ms | 3,202 ms | 508 ms |
-| Six stalled (past the hedge's quorum) | 3,208 ms | 3,202–3,203 ms | 3,202–3,203 ms |
+| No delay, median | 2.5 ms | – | 2.6 ms |
+| 15 ms timer in every sibling, median | 35.0 ms | – | 18.8 ms |
+| 15 ms timer, eight gathers at once, median | 42.7 ms | – | 30.0 ms |
+| No delay, eight gathers at once, median | 13.0 ms | – | 13.8 ms |
+| Four siblings stalled 3.2 s, all in the group | 521–524 ms | 3,203 ms | 515–516 ms |
+| Four stalled, two in each half | 514–519 ms | 660–662 ms | 509–510 ms |
+| Six stalled (past the hedge's quorum) | 3,208–3,209 ms | 3,202–3,203 ms | 3,202 ms |
+| Five direct siblings stalled; in the split arms the group call too | 532–537 ms | 532–535 ms | 533 ms |
 
 **To evaluate.** Set `WARM_SPLIT_EXPERIMENT` to a whole percentage of eligible gathers, starting at `"10"`. Half of the enrolled gathers split and half are controls, chosen at random per gather, so both arms see the same traffic. In `wrangler.jsonc`'s `"vars"` it reaches both accounts on the next push; set in one Worker's dashboard it reaches that account only, until the next deploy removes it. Each enrolled gather logs one line:
 
 `[engine-wnam-p5] warm split trial: arm=split group=answered ms=23 answered=yes rows_calls=0 hedged=0 wake=0 inflight=1`
 
-- Compare the median, p95 and p99 of `ms` between arms, over lines with `wake=0` and similar `inflight`, leaving out the first minutes after a deploy (it restarts every object). `ms` is the gather's wall time on the coordinator, not the user's.
-- `group=` should nearly always be `answered`. `abandoned` means the object's call to itself took over 50 ms to start, `recovered` that its return was late or lost, `failed` that it broke. Each of the last three loses the saving, not the page.
+- The result is the median, p95 and p99 of `ms` over every enrolled gather in each arm. Leave out the first minutes after a deploy (it restarts every object) by time, for both arms alike. `ms` runs from the fan-out to the finished page on the coordinator, including a re-run at another width; it is not the user's latency.
+- `inflight` is how many other gathers were running when this one was enrolled, so grouping by it is fair. `wake` (the longest store load among the replies used) and `hedged` are affected by the arm: use lines without them to explain a difference, never as the result.
+- `group=` should nearly always be `answered`. `abandoned` means the object's call to itself took over 50 ms to start, `recovered` that its return was late or lost, `failed` that it broke. A few of the last three cost their gather the saving; many mean the split is not worth having.
 - `answered=no` and `hedged=` should be no more common in the split arm, and `sibling hedge` lines should be rescued as often.
 - Compare CPU as well: a split gather is one more Durable Object request, and its siblings are asked closer together.
 

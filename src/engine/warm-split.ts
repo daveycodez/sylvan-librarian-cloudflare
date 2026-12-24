@@ -14,28 +14,34 @@
  * one record of the gather (GatherEvidence): the answers so far, how many calls are open and late
  * (three late together go straight to the neighbour), the build the answers name, and which partitions the neighbour region answered for, which phase 2 needs.
  *
- * HOW IT IS SHARED. The second invocation runs in the same object, so the record is handed over in
- * memory: the coordinator leaves a ticket on the object's GroupDesk and sends its id with the call.
- * Only data crosses. Every timer, stub, call and limiter belongs to the invocation that made it, and
- * each still has at most six calls open.
+ * HOW IT IS SHARED. The second invocation runs in the same object, so everything is handed over in
+ * memory: the coordinator leaves a ticket on the object's GroupDesk and sends only its id. Each half
+ * writes its own evidence and reads both. Every timer, stub and limiter belongs to the invocation
+ * that made it, and each still has at most six calls open.
  *
- * A ticket is taken ONCE. The group takes it as it sends its calls; a coordinator whose group has not
- * started within GROUP_ARRIVAL_MS takes it back and asks those siblings itself, and the group call,
- * if it ever lands, finds nothing and asks nobody. The same holds for a repeated call and for one
- * that lands on a restarted object.
+ * WHEN THE GROUP CALL GOES WRONG. A ticket is taken once. A group that has not started within
+ * GROUP_ARRIVAL_MS has its ticket taken back, its siblings are asked directly, and if it lands later
+ * it asks nobody. The call is a fetch, not an RPC, because a fetch can be ABORTED: the coordinator's
+ * other five calls may be stuck too, and a call merely ignored would hold the sixth slot, leaving
+ * none for the siblings now to be asked directly. A group that started but lost its connection has
+ * GROUP_ARRIVAL_MS more to publish its replies; then it is cut off from the gather, whose evidence
+ * it can no longer change, and its siblings are asked again.
  */
 
 import { HedgeEvidence, PhaseBuild } from "./sibling-hedge";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
-import type { SearchKeysGroupReply, SplitPlan } from "./sibling-split";
+import type { GroupedKeys, SearchKeysGroupReply, SplitPlan } from "./sibling-split";
 import { planSplit } from "./sibling-split";
 
 /**
- * How long the group call may take to START before the coordinator asks its siblings directly. Not
- * measured in production: chosen as about one warm sibling round trip, which is all the split can
- * save, and giving up costs only that saving.
+ * How long the group call may take to START before the coordinator asks its siblings directly, and how
+ * long one that started has to publish after its connection is lost. Not measured in production:
+ * chosen as about one warm sibling round trip, which is all the split can save.
  */
 export const GROUP_ARRIVAL_MS = 50;
+
+/** The path of an object's group call to itself, before the ticket's id. */
+export const GROUP_PATH = "/engine/group/";
 
 export type WarmSplitArm = "split" | "control";
 
@@ -60,23 +66,46 @@ export function warmSplitPlan(width: number, own: number | undefined, limit = SI
 	return waves(plan.grouped.length) < waves(width - 1) ? plan : null;
 }
 
-/** What one gather has learnt from its siblings, whichever of its invocations asked them. */
+/** What one gather, or one half of a split one, has learnt from the siblings it asked. */
 export class GatherEvidence {
 	readonly keys: HedgeEvidence;
-	readonly build = new PhaseBuild();
 	/** Partitions whose keys the neighbour region supplied: their rows are asked of it too. */
 	readonly keysFromNeighbour = new Set<number>();
+	private cutOff = false;
 
 	/** `siblings`: how many the whole gather asks, when no one invocation asks them all. */
-	constructor(siblings?: number) {
+	constructor(
+		private readonly siblings?: number,
+		readonly build = new PhaseBuild(),
+	) {
 		this.keys = new HedgeEvidence(siblings);
+	}
+
+	/** The second half's: judged with this one's, pinned to the same build. Which keys came from the
+	 * neighbour is NOT shared: the coordinator notes it for the replies it accepts. */
+	half(): GatherEvidence {
+		const other = new GatherEvidence(this.siblings, this.build);
+		this.keys.link(other.keys);
+		return other;
+	}
+
+	noteBuild(reply: Parameters<PhaseBuild["note"]>[0]): void {
+		if (!this.cutOff) this.build.note(reply);
+	}
+
+	/** This half's gather has stopped waiting for it: nothing it hears from now on counts. */
+	supersede(): void {
+		this.cutOff = true;
+		this.keys.unlink();
 	}
 }
 
-export interface GroupTicket {
-	evidence: GatherEvidence;
-	/** The group's replies, left here by the second invocation: same object, so nothing is re-serialized. */
-	calls: SearchKeysGroupReply["calls"] | null;
+interface GroupTicket {
+	/** Ask the group's siblings: run by the second invocation, so every call it makes is that one's. */
+	ask: () => Promise<GroupedKeys[]>;
+	started: boolean;
+	/** The replies, left in memory for the coordinator: nothing is serialized a second time. */
+	calls: GroupedKeys[] | null;
 }
 
 /** One object's group calls that have been sent and not yet started. */
@@ -88,70 +117,91 @@ export class GroupDesk {
 	}
 
 	/** The id is random, not a count: a call sent by an instance since replaced must match nothing here. */
-	offer(ticket: GroupTicket): string {
+	offer(ask: GroupTicket["ask"]): { id: string; ticket: GroupTicket } {
 		const id = crypto.randomUUID();
+		const ticket: GroupTicket = { ask, started: false, calls: null };
 		this.waiting.set(id, ticket);
-		return id;
+		return { id, ticket };
 	}
 
-	/** The ticket, once; null when it has been taken already or was never this object's. */
-	take(id: string): GroupTicket | null {
-		const ticket = this.waiting.get(id) ?? null;
+	withdraw(id: string): void {
 		this.waiting.delete(id);
-		return ticket;
+	}
+
+	/** The second invocation: ask the ticket's siblings and publish their replies. Nothing, when the
+	 * ticket has been taken already, was withdrawn, or was never this object's. */
+	async serve(id: string): Promise<void> {
+		const ticket = this.waiting.get(id);
+		if (!ticket) return;
+		this.waiting.delete(id);
+		ticket.started = true;
+		ticket.calls = await ticket.ask().catch(() => []);
 	}
 }
 
 /**
- * How a group call ended: its replies came back; they were read off the ticket when the call's own
+ * How a group call ended: its replies came back; they were read from memory when the call's own
  * return was late or lost; it had not started in time; or it failed. The last two leave every
  * grouped sibling to be asked directly.
  */
 export type GroupOutcome = "answered" | "recovered" | "abandoned" | "failed";
 
-/** One gather's group call. `send` makes it, carrying the ticket's id. */
+/** One gather's group call. `send` makes it, and must let go of its slot when the signal aborts. */
 export class GroupCall {
 	outcome: GroupOutcome | "unsent" | "pending" = "unsent";
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private id = "";
+	private readonly abort = new AbortController();
 
 	constructor(
 		private readonly desk: GroupDesk,
 		private readonly evidence: GatherEvidence,
-		private readonly send: (ticket: string) => Promise<unknown>,
+		private readonly send: (ticket: string, signal: AbortSignal) => Promise<unknown>,
 		private readonly arrivalMs = GROUP_ARRIVAL_MS,
 	) {}
 
 	/** Never rejects: no calls means none of the group's siblings was answered for. */
-	ask(): Promise<SearchKeysGroupReply> {
-		const ticket: GroupTicket = { evidence: this.evidence, calls: null };
-		this.id = this.desk.offer(ticket);
+	ask(siblings: GroupTicket["ask"]): Promise<SearchKeysGroupReply> {
+		const { id, ticket } = this.desk.offer(siblings);
+		this.id = id;
 		this.outcome = "pending";
 		return new Promise((resolve) => {
+			let lost = false;
 			const finish = (outcome: GroupOutcome) => {
 				if (this.outcome !== "pending") return;
+				const calls = ticket.calls ?? [];
+				this.outcome = ticket.calls?.length === 0 ? "failed" : outcome;
+				if (calls.length === 0) this.evidence.supersede();
 				this.close();
-				this.outcome = outcome;
-				resolve({ calls: ticket.calls ?? [] });
+				resolve({ calls });
 			};
 			// Looked at by this invocation's own timer; the other one only ever writes the ticket.
 			const look = () => {
 				if (ticket.calls !== null) finish("recovered");
-				else if (this.desk.take(this.id) !== null) finish("abandoned");
+				else if (!ticket.started) finish("abandoned");
+				else if (lost) finish("failed");
 				else this.timer = setTimeout(look, this.arrivalMs);
 			};
+			const gone = () => {
+				if (this.outcome !== "pending") return;
+				if (ticket.calls !== null) finish("recovered");
+				else if (!ticket.started) finish("failed");
+				else {
+					lost = true;
+					clearTimeout(this.timer);
+					this.timer = setTimeout(look, this.arrivalMs);
+				}
+			};
 			this.timer = setTimeout(look, this.arrivalMs);
-			this.send(this.id).then(
-				() => finish(ticket.calls === null ? "failed" : "answered"),
-				() => finish(ticket.calls === null ? "failed" : "recovered"),
-			);
+			this.send(id, this.abort.signal).then(() => (ticket.calls === null ? gone() : finish("answered")), gone);
 		});
 	}
 
-	/** The gather is over: a group that has not started will find no ticket, and nothing is left running. */
+	/** Leave nothing behind: no ticket, no timer, and no call still holding a slot. */
 	close(): void {
 		clearTimeout(this.timer);
-		this.desk.take(this.id);
+		this.desk.withdraw(this.id);
+		this.abort.abort();
 		if (this.outcome === "pending") this.outcome = "failed";
 	}
 }
