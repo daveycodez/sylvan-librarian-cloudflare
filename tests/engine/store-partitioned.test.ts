@@ -37,6 +37,7 @@ const MANIFEST_READ = formatManifestKey();
 // ── The wasm fake: one instance per label, like the real shim ─────────────────
 
 interface FakeInstance {
+	lastEncodedFrame?: Uint8Array;
 	staged: Uint8Array[];
 	expected: number;
 	loaded: Uint8Array | null;
@@ -138,7 +139,8 @@ function handleFor(label: string) {
 			const bytes = inst.loaded;
 			if (!bytes || index * FAKE_LZ4_BLOCK >= bytes.length) return new Uint8Array(0);
 			const body = bytes.subarray(index * FAKE_LZ4_BLOCK, (index + 1) * FAKE_LZ4_BLOCK);
-			return Uint8Array.from([0x4c, body.length, sum8(body), ...body]);
+			inst.lastEncodedFrame = Uint8Array.from([0x4c, body.length, sum8(body), ...body]);
+			return inst.lastEncodedFrame;
 		},
 		unload_store() {
 			inst.loaded = null;
@@ -262,6 +264,15 @@ function fakeEnv(entries: Map<string, Uint8Array | string>, putFailures = 0) {
 				reads.push(key);
 				const value = entries.get(key);
 				if (value === undefined) return null;
+				if (opts?.type === "stream") {
+					return new ReadableStream({
+						type: "bytes",
+						start(controller) {
+							controller.enqueue((value as Uint8Array).slice());
+							controller.close();
+						},
+					});
+				}
 				if (opts?.type === "arrayBuffer") {
 					const bytes = value as Uint8Array;
 					const buf = new ArrayBuffer(bytes.byteLength);
@@ -286,6 +297,7 @@ function fakeEnv(entries: Map<string, Uint8Array | string>, putFailures = 0) {
  * at once, and the most cached bytes. Updated on every row insert and delete.
  */
 interface CacheMeter {
+	lastBlobRead?: Uint8Array;
 	peakBuilds: number;
 	peakBytes: number;
 	resetPeak(): void;
@@ -343,7 +355,9 @@ function fakeStorage(): ArchiveCacheStorage {
 			}
 			if (q.startsWith("SELECT bytes")) {
 				const one = rows.get(b[0] as string)?.get(b[1] as number);
-				return out(one ? [{ bytes: one }] : []);
+				// SQLite returns a fresh result buffer, independent of the stored bytes.
+				meter.lastBlobRead = one?.slice();
+				return out(one ? [{ bytes: meter.lastBlobRead }] : []);
 			}
 			if (q.startsWith("SELECT archive_key")) {
 				return out([...meta.keys()].map((archive_key) => ({ archive_key })));
@@ -362,7 +376,7 @@ function fakeStorage(): ArchiveCacheStorage {
 					rows.set(b[0] as string, list);
 				}
 				if (list.has(b[1] as number)) throw new Error("UNIQUE constraint failed");
-				list.set(b[1] as number, new Uint8Array(b[2] as ArrayBuffer));
+				list.set(b[1] as number, new Uint8Array(b[2] as ArrayBuffer).slice());
 				return out([]);
 			}
 			if (q.startsWith("DELETE FROM archive_cache_meta")) {
@@ -608,6 +622,45 @@ describe("prepare/commit at the loader level", () => {
 		expect(instanceFor("engine-prep-p1").loaded ?? null).toBeNull();
 	});
 
+	test("a swap racing prepare waits for its stream while requests still see the old store", async () => {
+		const old = await publishV2("122");
+		const fresh = await publishV2("123");
+		const ctx = ctxFor("engine-stream-race-p0", 0, fakeStorage());
+		const warm = await store.getEngine(fakeEnv(old.entries).env, ctx);
+		const { env, chunkReads } = fakeEnv(fresh.entries);
+		const preparing = store.prefetchStore(env, ctx, fresh.manifest);
+		expect(await store.getEngine(env, ctx)).toBe(warm);
+		const swapping = store.swapToStore(env, ctx, fresh.manifest);
+		expect(await preparing).toBe(true);
+		expect(await swapping).toBe(true);
+		expect(chunkReads()).toHaveLength(1);
+		expect(store.tryGetLoadedEngine(ctx.label)).not.toBe(warm);
+	});
+
+	test("a stalled prepare cancels the stream and the swap falls back to KV", async () => {
+		const { entries, manifest, raw } = await publishV2("124");
+		const ctx = ctxFor("engine-stream-stall-p0", 0, fakeStorage());
+		const { env, chunkReads } = fakeEnv(entries);
+		let cancelled = false;
+		const stream = new ReadableStream({
+			type: "bytes",
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
+		store.setLoadDeadlineForTests(50);
+		try {
+			expect(await store.prefetchStore(stalled, ctx, manifest)).toBe(false);
+			expect(cancelled).toBe(true);
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+		expect(await store.swapToStore(env, ctx, manifest)).toBe(true);
+		expect(chunkReads()).toHaveLength(1);
+		expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+	});
+
 	test("swapToStore then loads from the local copy, not KV", async () => {
 		const { entries, manifest, raw } = await publishV2("121");
 		const storage = fakeStorage();
@@ -762,6 +815,9 @@ describe("the LZ4 cache (r3)", () => {
 		);
 		expect(cache.isLz4Cached(storage, keyOf(old.manifest, 1))).toBe(false);
 		expect(instanceFor("engine-lz4swap-p1").loaded).toEqual(fresh.raw[1] as Uint8Array);
+		// Retain references so this proves release without waiting for garbage collection.
+		expect(meterOf(storage).lastBlobRead?.buffer.byteLength).toBe(0);
+		expect(instanceFor("engine-lz4swap-p1").lastEncodedFrame?.buffer.byteLength).toBe(0);
 	});
 
 	test("a held LZ4 copy is read even after the gate turns LZ4 off", async () => {

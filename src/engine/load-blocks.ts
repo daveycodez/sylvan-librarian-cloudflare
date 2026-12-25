@@ -54,7 +54,7 @@ export interface FeedCounts {
  * copy left is the one wasm-bindgen makes into linear memory, which happens regardless.
  *
  * A consequence worth stating: `push` no longer receives a reused buffer, so it is free to retain
- * what it is given. The old contract required synchronous consumption.
+ * what it is given unless the caller explicitly releases consumed pieces with afterPiece.
  *
  * Both counts are returned and both are logged by the caller. `pieces` is not knowable from this
  * side — it depends entirely on how KV and any DecompressionStream hand the bytes over — and it is
@@ -64,6 +64,7 @@ export async function feedBlocks(
 	body: ReadableStream<Uint8Array>,
 	push: (block: Uint8Array) => void,
 	blockBytes: number = LOAD_BLOCK_BYTES,
+	afterPiece?: (piece: Uint8Array) => void,
 ): Promise<FeedCounts> {
 	const reader = body.getReader();
 	let pieces = 0;
@@ -73,20 +74,17 @@ export async function feedBlocks(
 			const { done, value } = await reader.read();
 			if (done) break;
 			pieces += 1;
+			// Slices are views over the same backing store. Release only after the last crossing.
 			if (value.length <= blockBytes) {
-				// Already small enough to cross as-is. No copy, no accumulation: the
-				// piece IS the block.
 				push(value);
 				blocks += 1;
-				continue;
+			} else {
+				for (let off = 0; off < value.length; off += blockBytes) {
+					push(value.subarray(off, Math.min(off + blockBytes, value.length)));
+					blocks += 1;
+				}
 			}
-			// Too big for one crossing, so hand it over in `blockBytes` slices.
-			// `subarray` is a VIEW — the only copy is the one wasm-bindgen makes on
-			// the far side, which happens whatever we do here.
-			for (let off = 0; off < value.length; off += blockBytes) {
-				push(value.subarray(off, Math.min(off + blockBytes, value.length)));
-				blocks += 1;
-			}
+			afterPiece?.(value);
 		}
 	} finally {
 		reader.releaseLock();

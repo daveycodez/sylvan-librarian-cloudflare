@@ -64,6 +64,7 @@ import {
 	dropCached,
 	ensureCacheSchema,
 	fillCache,
+	fillCompressedChunk,
 	isCompressedCached,
 	isLz4Cached,
 	lz4CacheKey,
@@ -823,6 +824,14 @@ async function announceSelfOnce(env: Env, ctx: LoadContext | undefined, storeKey
  */
 const GZIP_FEED_BYTES = 1024 * 1024;
 
+// A SQLite result BLOB, a whole KV arrayBuffer and a wasm-bindgen frame (.slice()) each
+// belong solely to this load. Once copied, release their backing stores before the next row.
+// Waiting for GC can leave a whole archive per colocated engine alive through the swap.
+function releasePiece(piece: Uint8Array): void {
+	const buffer = piece.buffer as ArrayBuffer & { transfer?: (bytes: number) => ArrayBuffer };
+	if (piece.byteLength === buffer.byteLength) buffer.transfer?.(0);
+}
+
 /** What the bytes handed to feedStore are: the raw archive, stored gzip members, or cached LZ4 frames. */
 type StoreFormat = "raw" | "gzip" | "lz4";
 
@@ -885,6 +894,7 @@ async function feedUninstalled(
 				chunk(block);
 			},
 			GZIP_FEED_BYTES,
+			releasePiece,
 		);
 		return {
 			counts,
@@ -1221,6 +1231,7 @@ function fillLz4Cache(
 				const frame = w.store_lz4_frame(frames);
 				if (frame.length === 0) break;
 				writer.write(frame);
+				releasePiece(frame);
 				frames += 1;
 			}
 		} catch (err) {
@@ -1337,6 +1348,12 @@ async function speculativeLocalFeed(
 
 async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fence?: LoadFence): Promise<Engine> {
 	const state = stateFor(ctx?.label);
+	// A straggler swap or cold wake must not tee into a chunk being streamed by prepare.
+	// Wait inside the load deadline. Warm requests keep using the active store throughout prepare.
+	if (state.prefetching) {
+		await state.prefetching.done;
+		checkFence(fence);
+	}
 	// The one place wasm is first touched, so the one place that has to bring it
 	// up — one INSTANCE per label, because colocated partition objects share this
 	// module (see wasm-shim.ts). Isolates that only parse and RPC never reach
@@ -1722,7 +1739,7 @@ export async function refreshNow(env: Env, ctx: LoadContext, known?: StoreManife
  * fetched (x1: drop, then fill), and the object never holds two builds.
  *
  * The FORMAT held follows the ARCHIVE's, exactly as a cold load's does: a
- * gzipped archive is prefetched as its COMPRESSED chunks (fetched whole from KV,
+ * gzipped archive is prefetched as its COMPRESSED chunks (streamed from KV,
  * no decompression paid for bytes that are only being staged — the gunzip lands
  * at the commit swap, still the publisher's window and not a user's request);
  * the decompressed branch is the uncompressed-archive twin (see loadStore).
@@ -1756,6 +1773,8 @@ export async function prefetchStore(env: Env, ctx: LoadContext, manifest: StoreM
 		if (inFlight.storeKey === source.storeKey) return inFlight.done;
 		await inFlight.done.catch(() => false);
 	}
+	// Conversely, leave an in-flight load in sole charge of its cache writes.
+	if (state.loading) return false;
 	const done = prefetchOnce(env, ctx, ctx.storage, source).finally(() => {
 		if (state.prefetching?.done === done) state.prefetching = null;
 	});
@@ -1789,8 +1808,21 @@ async function prefetchOnce(
 				// the recorded build. Filling beside it held two builds in every warm object of every
 				// region at once, and SQLite kept that mark. See pruneCacheOlderThan.
 				dropOlderBuilds(ctx, storage, cacheKeysOf(source), source.storeKey);
-				for (let seq = 0; seq < chunkCount; seq++) {
-					putCompressedChunk(storage, source.storeKey, seq, await fetchStoredChunk(env, source.storeKey, seq));
+				// A load can be waiting for this writer. Bound both the initial GET and each
+				// subsequent read by one deadline so a stalled prepare cannot strand the label.
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const deadline = new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error("gzip prefetch stalled")), loadDeadlineMs);
+				});
+				try {
+					let remaining = source.gzipBytes;
+					for (let seq = 0; seq < chunkCount; seq++) {
+						const body = await Promise.race([fetchStoredChunk(env, source.storeKey, seq), deadline]);
+						const last = seq === chunkCount - 1;
+						remaining -= await fillCompressedChunk(storage, source.storeKey, seq, body, remaining, last, deadline);
+					}
+				} finally {
+					clearTimeout(timer);
 				}
 			}
 			const dropped = pruneCacheOlderThan(storage, cacheKeysOf(source), builtAt);

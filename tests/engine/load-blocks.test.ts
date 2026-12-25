@@ -61,6 +61,17 @@ async function collect(stream: ReadableStream<Uint8Array>, blockBytes?: number) 
 }
 
 describe("feedBlocks", () => {
+	test("a consumer can release each piece once all of its slices have crossed", async () => {
+		const events: string[] = [];
+		await feedBlocks(
+			streamOf([ramp(7), ramp(2)]),
+			(block) => events.push(`push ${block.length}`),
+			3,
+			(piece) => events.push(`release ${piece.length}`),
+		);
+		expect(events).toEqual(["push 3", "push 3", "push 1", "release 7", "push 2", "release 2"]);
+	});
+
 	test("reassembles 4KB pieces byte for byte, the shape gzip produces", async () => {
 		const source = ramp(40_000);
 		const { counts, joined } = await collect(streamOf(cut(source, Array(9).fill(4096))), 8192);
