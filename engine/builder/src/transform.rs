@@ -1906,22 +1906,21 @@ const EXTRA_LAYOUTS: &[&str] =
     &["token", "double_faced_token", "emblem", "planar", "scheme", "vanguard", "art_series", "front_card"];
 
 /// `set_type` of the Un-sets and the joke oddities — the one family where the extras verdict is
-/// usually a property of the set. See the PH23 exception in `extras_class`.
+/// usually a property of the set. See [`FUNNY_EXTRA_EXCEPTIONS`] for the exceptions.
 const FUNNY_SET_TYPE: &str = "funny";
 /// The token set type, the one `set_type` [`funny_class`] refuses: silver-bordered tust/tugl tokens
 /// are never legal and silver, and Scryfall calls none of the 14 funny.
 const TOKEN_SET_TYPE: &str = "token";
 
-/// The `funny` sets Scryfall hides behind `include_extras`. Every OTHER funny set is served
-/// ordinarily, and both halves are total: measured on api.scryfall.com 2026-08-16, all 22 funny
-/// sets in the corpus answer `is:extra e:<code>` with either their whole card count or zero —
-/// never anything in between.
+/// The `funny` sets whose printings default to extra. In the 2026-08-16 survey of all 22
+/// funny sets on api.scryfall.com, `is:extra e:<code>` returned either the entire set or
+/// zero printings. PH23 and HHO now have mixed results. See [`FUNNY_EXTRA_EXCEPTIONS`].
 ///
 ///   whole set extra   cmb1 121  cmb2 121  h17 4  hho 21  ph17 3  ph18 4  ph19 7  ph20 3  ph21 4
 ///                     ph22 5  ph23 2  phtr 3  punk 52  ulst 62  unk 512
 ///   whole set served  ptg 0  sunf 0  ugl 0  und 0  unf 0  unh 0  ust 0
 ///
-/// NOTHING ON THE PRINTING PREDICTS THE SPLIT, and that is a measurement rather than a shrug. The
+/// The survey found no printing field that predicted the split between those sets. The
 /// ulst rows (The List's Unstable reprints) were diffed field by field against their own ust twins
 /// over the whole 2026-08-16 bulk: of the 40-odd keys, the only values ulst holds that no
 /// ust/und/unh/unf/ugl row holds are `highres_image: false` and `image_status: "lowres"` — scan
@@ -1944,6 +1943,10 @@ const FUNNY_EXTRA_SETS: &[&str] = &[
     "cmb1", "cmb2", "h17", "hho", "ph17", "ph18", "ph19", "ph20", "ph21", "ph22", "ph23", "phtr", "punk", "ulst",
     "unk",
 ];
+
+/// On 2026-12-25, `-is:extra` across all 15 sets above returned only Southport Keep and
+/// Feldon's Candy Cane. Match the full collector number because HHO #26p is still an extra.
+const FUNNY_EXTRA_EXCEPTIONS: &[(&str, &str)] = &[("ph23", "4"), ("hho", "26")];
 
 /// "Legal in NO format" — no entry of `legalities` is `legal` or `restricted`. Shared by the extras
 /// class and the funny class, both of which hinge on it. Fallible on purpose: `legalities` is the
@@ -2139,14 +2142,14 @@ fn extras_class(card: &Map<String, Value>) -> Result<bool, TransformError> {
     // one level down. It costs nothing today: of the 57 funny printings another rule would call
     // extra (punk 52 planar, cmb1/cmb2 1 vanguard each, hho/h17 1 token each) every single one is
     // already in a listed set, so the two rules agree wherever they overlap.
-    //
-    // PH23 gained a third printing since the survey above. On 2026-12-25 Scryfall returned
-    // only #1 and #2 for `e:ph23 is:extra`; #4 (Southport Keep) appears in bare `atag:dragon`.
     let funny = card.get("set_type").and_then(Value::as_str) == Some(FUNNY_SET_TYPE);
     if funny
         && let Some(set) = card.get("set").and_then(Value::as_str)
         && FUNNY_EXTRA_SETS.contains(&set)
-        && !(set == "ph23" && card.get("collector_number").and_then(Value::as_str) == Some("4"))
+        && !card
+            .get("collector_number")
+            .and_then(Value::as_str)
+            .is_some_and(|number| FUNNY_EXTRA_EXCEPTIONS.contains(&(set, number)))
     {
         return Ok(true);
     }
@@ -5872,39 +5875,43 @@ mod tests {
     }
 
     #[test]
-    fn ph23_southport_keep_is_visible_to_default_dragon_searches() {
-        let ph23 = |name, number: &str| {
+    fn funny_set_exceptions_are_visible_to_default_art_tag_searches() {
+        let printing = |name, set: &str, number: &str| {
             let mut card = minimal_card(name);
             card["set_type"] = json!("funny");
-            card["set"] = json!("ph23");
+            card["set"] = json!(set);
             card["collector_number"] = json!(number);
             card["legalities"] = json!({"vintage": "not_legal"});
             card
         };
-        for (name, number) in [("Mr. Monopoly, On the Go", "1"), ("Ormacar, Relic Wraith", "2")] {
-            assert!(transform(&ph23(name, number)).unwrap().unwrap().is_extra(), "{name}");
+        for (name, set, number) in [
+            ("Mr. Monopoly, On the Go", "ph23", "1"),
+            ("Ormacar, Relic Wraith", "ph23", "2"),
+            ("Heroes of Bloomburrow", "hho", "26p"),
+            ("Another Heroes printing", "ph22", "4"),
+        ] {
+            assert!(transform(&printing(name, set, number)).unwrap().unwrap().is_extra(), "{set}/{number}");
         }
 
-        let mut keep = ph23("Southport Keep", "4");
-        keep["type_line"] = json!("Legendary Land");
-        let art = "821e7b7e-dc00-47c0-8bfd-685b496dc93f";
-        keep["illustration_id"] = json!(art);
-        let tags = TagData::from_slug_maps(HashMap::new(), HashMap::from([(art.into(), vec!["dragon".into()])]));
-        let draft = transform(&keep).unwrap().unwrap();
-        assert!(!draft.is_extra());
-        let row = finalize(vec![draft], &tags).next().unwrap();
-        assert_eq!(row["card_art_tags"]["dragon"], true);
-        assert_eq!(row["card_is_tags"]["funny"], true);
-        assert!(row["card_is_tags"].get(EXTRA_IS_TAG).is_none());
+        for (name, set, number, kind, art, tag) in [
+            ("Southport Keep", "ph23", "4", "Legendary Land", "821e7b7e-dc00-47c0-8bfd-685b496dc93f", "dragon"),
+            ("Feldon's Candy Cane", "hho", "26", "Artifact", "7dc16387-2a4d-4521-a5b1-9a9d2cd376c3", "candy-cane"),
+        ] {
+            let mut card = printing(name, set, number);
+            card["type_line"] = json!(kind);
+            card["illustration_id"] = json!(art);
+            let tags = TagData::from_slug_maps(HashMap::new(), HashMap::from([(art.into(), vec![tag.into()])]));
+            let draft = transform(&card).unwrap().unwrap();
+            assert!(!draft.is_extra(), "{name}");
+            let row = finalize(vec![draft], &tags).next().unwrap();
+            assert_eq!(row["card_art_tags"][tag], true, "{name}");
+            assert_eq!(row["card_is_tags"]["funny"], true, "{name}");
+            assert!(row["card_is_tags"].get(EXTRA_IS_TAG).is_none(), "{name}");
 
-        // The same collector number in another Heroes set still follows its set default.
-        keep["set"] = json!("ph22");
-        assert!(transform(&keep).unwrap().unwrap().is_extra());
-
-        // Only the set rule is waived. Independent reasons to hide a printing still apply.
-        keep["set"] = json!("ph23");
-        keep["content_warning"] = json!(true);
-        assert!(transform(&keep).unwrap().unwrap().is_extra());
+            // Only the set rule is waived. Independent reasons to hide a printing still apply.
+            card["content_warning"] = json!(true);
+            assert!(transform(&card).unwrap().unwrap().is_extra(), "{name}");
+        }
     }
 
     /// The classes, one probe each, as `is:extra` rather than as a drop.
