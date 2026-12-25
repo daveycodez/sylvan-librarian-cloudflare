@@ -22,8 +22,10 @@ function buildPatterns() {
 		SMALL_LAST: new RegExp(`\\b(${SMALL})[${PUNCT}]?$`, "i"),
 		// Note: case-sensitive in Python (compiled without re.I).
 		SUBPHRASE: new RegExp(`([:.;?!\\-–‒—―][ ])(${SMALL})`, "g"),
-		// Python '.' matches everything except \n (not JS's wider line-terminator set).
-		MAC_MC: /^([Mm]c|MC)(\w[^\n]+)/,
+		// Python's is `^([Mm]c|MC)(\w.+)`, applied again to what follows the Mc. This is the whole run of
+		// them (mcmcdonald), so that a run costs its length and not its square. Python '.' matches
+		// everything except \n (not JS's wider line-terminator set).
+		MAC_MC: /^(?:(?:[Mm]c|MC)(?=\w[^\n]))+/,
 		MR_MRS_MS_DR: /^((m((rs?)|s))|Dr)$/i,
 		INLINE_PERIOD: /\w[.]\w/i,
 		UC_ELSEWHERE: new RegExp(`^[${PUNCT}]*?[a-zA-Z]+[A-Z]+?`),
@@ -47,16 +49,15 @@ const FOLDED: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
- * The text as the patterns read it: an ASCII string of the same length in UTF-16 units, so an
- * offset in one is an offset in the other.
+ * The text as the patterns read it: of the same length in UTF-16 units, so an offset in one is an
+ * offset in the other, and with nothing outside ASCII but the dashes and quotes of PUNCT.
  *
  * WHY NOT \p{L} IN THE PATTERNS. V8 builds such a class through ICU for every pattern that spells
  * one, and case-closes it for the ones that ignore case: ~3.5ms of CPU (node 26, local) on the
  * first accented name of an isolate. The patterns ask only one thing of a character outside ASCII,
  * whether it is a word character, so it is answered here and they stay in ASCII, where JS's \w and
  * \b are Python's. A word character becomes `0` and any other \x01, neither of which a pattern
- * spells; an astral character becomes two of them. The dashes and quotes of PUNCT stand for
- * themselves.
+ * spells; an astral character becomes two of them.
  */
 function shapeOf(text: string): string {
 	if (!/[\u0080-\uffff]/.test(text)) return text;
@@ -112,10 +113,12 @@ export function titlecase(text: string, smallFirstLast = true): string {
 				continue;
 			}
 
-			// The pattern wants a word character and at least one more after it, and one astral
-			// character alone is two units of the shape.
-			if (P.MAC_MC.test(shape) && codePoints(word).length > 3) {
-				tcLine.push(`${pyCapitalize(word.slice(0, 2))}${titlecase(word.slice(2), true)}`);
+			// An Mc wants a word character and at least one more after it, and one astral character
+			// alone is two units of the shape.
+			let macs = P.MAC_MC.exec(shape)?.[0].length ?? 0;
+			if (macs > 0 && word.length === macs + 2 && (word.codePointAt(macs) as number) > 0xffff) macs -= 2;
+			if (macs > 0) {
+				tcLine.push("Mc".repeat(macs / 2) + titlecase(word.slice(macs), true));
 				continue;
 			}
 
@@ -176,7 +179,8 @@ export function titlecase(text: string, smallFirstLast = true): string {
 
 		if (smallFirstLast && tcLine.length > 0) {
 			const head = tcLine[0] as string;
-			const first = P.SMALL_FIRST.exec(foldedShapeOf(head));
+			const headShape = foldedShapeOf(head);
+			const first = P.SMALL_FIRST.exec(headShape);
 			if (first) {
 				const start = (first[1] as string).length;
 				const end = first[0].length;
@@ -184,7 +188,7 @@ export function titlecase(text: string, smallFirstLast = true): string {
 			}
 			const last = tcLine.length - 1;
 			const tail = tcLine[last] as string;
-			const final = P.SMALL_LAST.exec(foldedShapeOf(tail));
+			const final = P.SMALL_LAST.exec(tail === head ? headShape : foldedShapeOf(tail));
 			if (final) tcLine[last] = tail.slice(0, final.index) + pyCapitalize(tail.slice(final.index));
 		}
 

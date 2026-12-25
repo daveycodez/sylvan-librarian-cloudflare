@@ -248,9 +248,9 @@ export function foldAccents(value: string): string {
  *
  * ASCII and accented Latin are answered without a property class: they are nearly every character of
  * a card or artist name, and U+00C0 to U+024F is letters but for × and ÷. Past them, the letters are
- * the class the lexer has already asked about the same text (isAlphaCp), because V8 builds each
- * class through ICU when it first runs: one of letters AND numbers was another ~0.6ms (node 26,
- * local) on an isolate's first name in Japanese or Cyrillic.
+ * the class the lexer asks about a bare word (isAlphaCp), because V8 builds each class through ICU
+ * when it first runs: one of letters AND numbers was another ~0.6ms (node 26, local) on an
+ * isolate's first name in Japanese or Cyrillic.
  */
 export function isAlnumChar(ch: string): boolean {
 	const cp = ch.codePointAt(0) as number;

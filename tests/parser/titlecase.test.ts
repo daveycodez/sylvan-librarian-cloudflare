@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { collateName, isAlnumChar } from "../../src/parser/pystr";
+import { collateName, isAlnumChar, isAlphaCp } from "../../src/parser/pystr";
 import { titlecase } from "../../src/parser/titlecase";
 import { referenceTitlecase } from "./titlecase-reference";
 
@@ -276,6 +276,37 @@ describe("titlecase", () => {
 		expect(collateName("Lim-Dûl's 2× 火_𐐨 😀Vault")).toBe("LimDûls2火𐐨Vault");
 	});
 
+	test("a run of Mc is answered as the reference does, whatever it runs into", () => {
+		const ends = [
+			"",
+			"a",
+			"ab",
+			"é",
+			"aé",
+			"𐐨",
+			"𐐨a",
+			"the",
+			"a-the",
+			"/of",
+			"-mcmcé",
+			".b",
+			"‘of",
+			"'the",
+			"\u0345",
+			"\u0345a",
+		];
+		const runs = ["mc", "MC", "Mc", "mcmc", "McMCmc", "mC", "mcmC", "MCMC", "mc".repeat(40)];
+		const texts = runs.flatMap((run) => ends.map((end) => run + end));
+		expect(differences([...texts, ...texts.map((s) => `of ${s} the`), ...texts.map((s) => `é/${s}`)])).toEqual([]);
+	});
+
+	test("a long run of Mc does not nest a call for each", () => {
+		// Far past what the recursion could hold, and past any query's length limit.
+		for (const end of ["ab", "aé"]) {
+			expect(titlecase("mc".repeat(100_000) + end)).toBe("Mc".repeat(100_000) + titlecase(end));
+		}
+	});
+
 	test("smallFirstLast = false leaves a small word at either end small", () => {
 		expect(titlecase("the", false)).toBe("the");
 		expect(titlecase("the é", false)).toBe("the É");
@@ -294,6 +325,8 @@ describe("titlecase", () => {
 
 	test.serial("a name in any script runs the lexer's class of letters, and no other", async () => {
 		await withFreshModule((fresh, executed) => {
+			// The recorder keeps the pattern itself, so a second one spelled the same would show.
+			expect(isAlphaCp(0x7a32)).toBe(true);
 			expect(fresh("the 稲妻/mc𐐨x of жук")).toBe("The 稲妻/Mc𐐀x of Жук");
 			const unicode = [...executed].filter((pattern) => pattern.unicode);
 			expect(unicode.map(String)).toEqual(["/^\\p{L}$/u"]);
