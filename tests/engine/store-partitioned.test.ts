@@ -415,12 +415,15 @@ function rawArchive(marker: number): Uint8Array {
 	return bytes;
 }
 
-async function publishV2(builtAt = "100"): Promise<{
+async function publishV2(
+	builtAt = "100",
+	marker = 7,
+): Promise<{
 	entries: Map<string, Uint8Array | string>;
 	manifest: StoreManifest;
 	raw: Uint8Array[];
 }> {
-	const raw = [rawArchive(7), rawArchive(9)];
+	const raw = [rawArchive(marker), rawArchive(9)];
 	const gz = await Promise.all(raw.map((r) => gzipBytes(r)));
 	const partitions = raw.map((r, k) => ({
 		store_key: `card-store-v1-${builtAt}-p${k}.store`,
@@ -751,7 +754,7 @@ describe("prepare/commit at the loader level", () => {
 			// Model a dead request context: the old read never times out and interrupting
 			// it cannot resume its continuation. Only the waiting load's timer still works.
 			const wait = spyOn(cache.PrefetchReads.prototype, "wait").mockImplementation((read) => read);
-			const interrupt = spyOn(cache.PrefetchReads.prototype, "yieldToColdLoad");
+			const interrupt = spyOn(cache.PrefetchReads.prototype, "yieldToLoad");
 			store.setLoadDeadlineForTests(caller === "cold" ? 3000 : 150);
 			try {
 				const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
@@ -779,6 +782,156 @@ describe("prepare/commit at the loader level", () => {
 			}
 		}, 2000);
 	}
+
+	// Freeze timers created by the original DO instance, then restore normal timers for
+	// the new one. The old IO can be released AFTER recovery to exercise the fences too.
+	function withoutOwnerTimers<T>(start: () => T): T {
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation((() => undefined) as unknown as typeof setTimeout);
+		try {
+			return start();
+		} finally {
+			timer.mockRestore();
+		}
+	}
+
+	for (const caller of ["cold", "swap"] as const) {
+		test(`reset during overlap: a waiting ${caller} load loses its own timer`, async () => {
+			const storage = fakeStorage();
+			const ctx = ctxFor(`engine-overlap-${caller}-p0`, 0, storage);
+			const old = await publishV2("100");
+			const pending = await publishV2("101");
+			const fresh = await publishV2("102", 42);
+			if (caller === "swap") await store.getEngine(fakeEnv(old.entries).env, ctx);
+
+			let resume!: (body: ReadableStream<Uint8Array>) => void;
+			const blocked = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+				resume = resolve;
+			});
+			const stalled = { STORE_KV: { get: () => blocked } } as unknown as Env;
+			const stale = fakeEnv(pending.entries);
+			const next = fakeEnv(fresh.entries);
+			store.setLoadDeadlineForTests(200);
+			try {
+				const [prepare, previous] = withoutOwnerTimers(() => {
+					const preparing =
+						caller === "cold"
+							? store.prefetchStore(stalled, ctx, pending.manifest)
+							: store.refreshNow(stalled, ctx, pending.manifest);
+					const waiting =
+						caller === "cold" ? store.getEngine(stale.env, ctx) : store.swapToStore(stale.env, ctx, pending.manifest);
+					return [preparing, waiting.catch((err: unknown) => err)] as const;
+				});
+				expect(store.currentManifest(ctx.label)?.built_at).toBe(caller === "swap" ? "100" : undefined);
+				const recover = async () => {
+					if (caller === "swap") {
+						await store.settleInFlightLoad(ctx.label);
+						await store.swapToStore(next.env, ctx, fresh.manifest);
+					}
+					return store.getEngine(next.env, ctx);
+				};
+				const [first, joined] = await Promise.all([recover(), recover()]);
+				expect(first).toBe(joined);
+				expect(await first.cardCount()).toBe(42);
+				expect(store.currentManifest(ctx.label)?.built_at).toBe("102");
+				expect(next.chunkReads()).toHaveLength(1);
+
+				// A late owner must not start a load, even if its prepare finishes successfully.
+				const cancel = mock(() => {});
+				resume(new ReadableStream({ type: "bytes", cancel }));
+				expect(await prepare).toBe(false);
+				expect(await previous).toBeInstanceOf(store.StoreLoadStalledError);
+				expect(cancel).toHaveBeenCalledTimes(1);
+				expect(stale.reads).toHaveLength(0);
+				expect(await recover()).toBe(first);
+				expect(await first.cardCount()).toBe(42);
+				expect(next.chunkReads()).toHaveLength(1);
+				expect(store.currentManifest(ctx.label)?.built_at).toBe("102");
+			} finally {
+				store.setLoadDeadlineForTests(20_000);
+			}
+		}, 2000);
+	}
+
+	test("reset during archive IO: a late KV chunk cannot replace the new cache or Wasm", async () => {
+		const storage = fakeStorage();
+		const ctx = ctxFor("engine-active-reset-p0", 0, storage);
+		const stale = await publishV2("140");
+		const fresh = await publishV2("141", 42);
+		const next = fakeEnv(fresh.entries);
+		let resume!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		const original = fakeEnv(stale.entries);
+		const kv = original.env.STORE_KV as unknown as { get(key: string, opts?: unknown): Promise<unknown> };
+		const get = kv.get.bind(kv);
+		kv.get = async (key, opts) => {
+			const result = await get(key, opts);
+			if (key.startsWith("store:card-")) await blocked;
+			return result;
+		};
+		store.setLoadDeadlineForTests(150);
+		try {
+			const previous = withoutOwnerTimers(() => store.getEngine(original.env, ctx)).catch((err: unknown) => err);
+			await Bun.sleep(0);
+			expect(original.chunkReads()).toHaveLength(1);
+			await store.swapToStore(next.env, ctx, fresh.manifest);
+			const current = await store.getEngine(next.env, ctx);
+			expect(await current.cardCount()).toBe(42);
+			const sql = spyOn(storage.sql, "exec");
+			resume();
+			expect(await previous).toBeInstanceOf(store.StoreLoadStalledError);
+			expect(sql).not.toHaveBeenCalled();
+			sql.mockRestore();
+			expect(await store.getEngine(next.env, ctx)).toBe(current);
+			expect(await current.cardCount()).toBe(42);
+			expect(store.currentManifest(ctx.label)?.built_at).toBe("141");
+			expect(next.chunkReads()).toHaveLength(1);
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+	}, 2000);
+
+	test("a racing commit bounds a trickling prepare and still gets its own load budget", async () => {
+		const old = await publishV2("130");
+		const fresh = await publishV2("131", 42);
+		const ctx = ctxFor("engine-stream-trickle-p0", 0, fakeStorage());
+		// Enough bytes that even the test timeout cannot exhaust the declared length.
+		const part = fresh.manifest.partitions?.[0];
+		if (!part) throw new Error("missing partition");
+		const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+		const gz = await gzipBytes(bytes);
+		part.store_gzip_bytes = gz.length;
+		part.store_bytes = bytes.length;
+		fresh.entries.set(chunkKey(part.store_key, 0), gz);
+		await store.getEngine(fakeEnv(old.entries).env, ctx);
+		const cancel = mock(() => {});
+		const body = new ReadableStream({
+			type: "bytes",
+			async pull(controller) {
+				await Bun.sleep(35);
+				if (!cancel.mock.calls.length) controller.enqueue(Uint8Array.of(1));
+			},
+			cancel,
+		});
+		const stalled = { STORE_KV: { get: async () => body } } as unknown as Env;
+		const next = fakeEnv(fresh.entries);
+		store.setLoadDeadlineForTests(120);
+		try {
+			const prepare = store.prefetchStore(stalled, ctx, fresh.manifest);
+			const swap = store.swapToStore(next.env, ctx, fresh.manifest);
+			await Bun.sleep(200);
+			expect(store.currentManifest(ctx.label)?.built_at).toBe("130");
+			expect(cancel).not.toHaveBeenCalled();
+			expect(await swap).toBe(true);
+			expect(await prepare).toBe(false);
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(next.chunkReads()).toHaveLength(1);
+			expect(store.currentManifest(ctx.label)?.built_at).toBe("131");
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+	}, 2000);
 
 	test("a GET that outlives prepare is cancelled when its body arrives after fallback", async () => {
 		const { entries, manifest } = await publishV2("127");

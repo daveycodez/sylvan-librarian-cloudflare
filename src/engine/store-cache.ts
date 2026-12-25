@@ -338,8 +338,8 @@ export class PrefetchReads {
 		}
 	}
 
-	yieldToColdLoad(): void {
-		this.interrupt?.(new Error("archive prefetch yielded to a cold load"));
+	yieldToLoad(): void {
+		this.interrupt?.(new Error("archive prefetch yielded to a waiting load"));
 	}
 }
 
