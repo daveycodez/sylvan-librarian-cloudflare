@@ -637,28 +637,116 @@ describe("prepare/commit at the loader level", () => {
 		expect(store.tryGetLoadedEngine(ctx.label)).not.toBe(warm);
 	});
 
-	test("a stalled prepare cancels the stream and the swap falls back to KV", async () => {
+	test("prepare keeps a slow stream that progresses beyond the idle deadline", async () => {
 		const { entries, manifest, raw } = await publishV2("124");
-		const ctx = ctxFor("engine-stream-stall-p0", 0, fakeStorage());
-		const { env, chunkReads } = fakeEnv(entries);
-		let cancelled = false;
+		const ctx = ctxFor("engine-stream-slow-p0", 0, fakeStorage());
+		const part = manifest.partitions?.[0];
+		if (!part) throw new Error("missing partition");
+		const bytes = entries.get(chunkKey(part.store_key, 0)) as Uint8Array;
+		let at = 0;
 		const stream = new ReadableStream({
 			type: "bytes",
-			cancel() {
-				cancelled = true;
+			async pull(controller) {
+				await Bun.sleep(40);
+				controller.enqueue(bytes.slice(at, at + 4));
+				at += 4;
+				if (at >= bytes.length) controller.close();
 			},
 		});
-		const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
-		store.setLoadDeadlineForTests(50);
+		const slow = {
+			STORE_KV: {
+				async get() {
+					await Bun.sleep(80);
+					return stream;
+				},
+			},
+		} as unknown as Env;
+		store.setLoadDeadlineForTests(150);
 		try {
-			expect(await store.prefetchStore(stalled, ctx, manifest)).toBe(false);
-			expect(cancelled).toBe(true);
+			const started = Date.now();
+			expect(await store.prefetchStore(slow, ctx, manifest)).toBe(true);
+			expect(Date.now() - started).toBeGreaterThan(150);
 		} finally {
 			store.setLoadDeadlineForTests(20_000);
 		}
-		expect(await store.swapToStore(env, ctx, manifest)).toBe(true);
-		expect(chunkReads()).toHaveLength(1);
+		const swap = fakeEnv(entries);
+		expect(await store.swapToStore(swap.env, ctx, manifest)).toBe(true);
+		expect(swap.chunkReads()).toHaveLength(0);
 		expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+	});
+
+	for (const caller of ["swap", "cold request", "cold request joining a swap"] as const) {
+		test(`a ${caller} gets a fresh KV deadline after a stalled prepare`, async () => {
+			const old = await publishV2("124");
+			const { entries, manifest, raw } = await publishV2("125");
+			const ctx = ctxFor(`engine-stream-stall-${caller.replaceAll(" ", "-")}-p0`, 0, fakeStorage());
+			await store.getEngine(fakeEnv(old.entries).env, ctx);
+			let cancelled = false;
+			const stream = new ReadableStream({
+				type: "bytes",
+				cancel() {
+					cancelled = true;
+				},
+			});
+			const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
+			const { env, chunkReads } = fakeEnv(entries);
+			const kv = env.STORE_KV as unknown as { get: (key: string, opts?: { type?: string }) => Promise<unknown> };
+			const get = kv.get.bind(kv);
+			kv.get = async (key, opts) => {
+				if (opts?.type === "arrayBuffer") {
+					expect(cancelled).toBe(true);
+					await Bun.sleep(70);
+				}
+				return get(key, opts);
+			};
+			// The swap alone should wait out the idle limit and still have time to load.
+			// A caller without a live instance should take over well before the idle limit.
+			store.setLoadDeadlineForTests(caller === "swap" ? 150 : 3000);
+			try {
+				const preparing = store.prefetchStore(stalled, ctx, manifest);
+				await Bun.sleep(10);
+				expect(stream.locked).toBe(true);
+				const swapping = caller === "cold request" ? undefined : store.swapToStore(env, ctx, manifest);
+				if (caller !== "swap") {
+					const inst = instanceFor(ctx.label);
+					inst.generation += 1;
+					inst.loaded = null;
+					const started = Date.now();
+					await Promise.all([store.getEngine(env, ctx), store.getEngine(env, ctx)]);
+					expect(Date.now() - started).toBeLessThan(2000);
+				}
+				if (swapping) expect(await swapping).toBe(true);
+				expect(await preparing).toBe(false);
+				expect(cancelled).toBe(true);
+				expect(chunkReads()).toHaveLength(1);
+				expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+			} finally {
+				store.setLoadDeadlineForTests(20_000);
+			}
+		});
+	}
+
+	test("a GET that outlives prepare is cancelled when its body arrives after fallback", async () => {
+		const { entries, manifest } = await publishV2("127");
+		const ctx = ctxFor("engine-stream-late-p0", 0, fakeStorage());
+		let deliver!: (body: ReadableStream<Uint8Array>) => void;
+		const pending = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+			deliver = resolve;
+		});
+		const stalled = { STORE_KV: { get: () => pending } } as unknown as Env;
+		store.setLoadDeadlineForTests(50);
+		try {
+			expect(await store.prefetchStore(stalled, ctx, manifest)).toBe(false);
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+		const swap = fakeEnv(entries);
+		expect(await store.swapToStore(swap.env, ctx, manifest)).toBe(true);
+		expect(swap.chunkReads()).toHaveLength(1);
+		const cancel = mock(() => {});
+		deliver(new ReadableStream({ type: "bytes", cancel }));
+		await Bun.sleep(0);
+		expect(cancel).toHaveBeenCalledTimes(1);
 	});
 
 	test("swapToStore then loads from the local copy, not KV", async () => {

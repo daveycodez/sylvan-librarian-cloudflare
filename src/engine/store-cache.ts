@@ -301,6 +301,35 @@ export function cacheWriter(storage: ArchiveCacheStorage, key: string, expectedB
 }
 
 /**
+ * Prepare does one GET or stream read at a time. Give each its own idle budget so a large
+ * archive keeps making progress without a wall-clock cutoff. A cold request can interrupt
+ * the current wait, but still waits for the writer to abort before touching the same rows.
+ */
+export class PrefetchReads {
+	private interrupt?: (error: Error) => void;
+
+	constructor(private readonly idleMs: number) {}
+
+	async wait<T>(operation: Promise<T>): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const stalled = new Promise<never>((_, reject) => {
+			this.interrupt = reject;
+			timer = setTimeout(() => reject(new Error("archive prefetch stalled")), this.idleMs);
+		});
+		try {
+			return await Promise.race([operation, stalled]);
+		} finally {
+			clearTimeout(timer);
+			this.interrupt = undefined;
+		}
+	}
+
+	yieldToColdLoad(): void {
+		this.interrupt?.(new Error("archive prefetch yielded to a cold load"));
+	}
+}
+
+/**
  * Fill the cache by draining `body` — the standalone path, for a prefetch that has no load to tee
  * into (see refreshNow, which fills under the OLD store before swapping).
  *
@@ -312,16 +341,18 @@ export async function fillCache(
 	key: string,
 	body: ReadableStream<Uint8Array>,
 	expectedBytes: number,
+	reads?: PrefetchReads,
 ): Promise<number> {
 	const writer = cacheWriter(storage, key, expectedBytes);
 	const reader = body.getReader();
 	try {
 		for (;;) {
-			const { done, value } = await reader.read();
+			const { done, value } = await (reads ? reads.wait(reader.read()) : reader.read());
 			if (done) break;
 			writer.write(value);
 		}
 	} catch (err) {
+		void reader.cancel().catch(() => {});
 		writer.abort();
 		throw err;
 	} finally {
@@ -493,7 +524,8 @@ export function compressedCacheKeys(archiveKey: string, chunkCount: number): str
 
 /**
  * Stage one KV byte stream while the active store still serves. A BYOB read transfers the buffer,
- * so reuse the returned view's backing store. Workers can coalesce small reads with readAtLeast.
+ * so reuse the returned view's backing store. Read available bytes immediately: waiting for a
+ * full buffer with readAtLeast would hide progress on a slow connection.
  * Only the archive total is known up front. Check the remainder before publishing the last meta.
  */
 export async function fillCompressedChunk(
@@ -503,7 +535,7 @@ export async function fillCompressedChunk(
 	body: ReadableStream<Uint8Array>,
 	remaining: number,
 	last: boolean,
-	deadline?: Promise<never>,
+	reads?: PrefetchReads,
 ): Promise<number> {
 	const key = compressedChunkKey(archiveKey, seq);
 	const reader = body.getReader({ mode: "byob" });
@@ -513,8 +545,8 @@ export async function fillCompressedChunk(
 		let buffer = new Uint8Array(256 * 1024);
 		let seen = 0;
 		for (;;) {
-			const read = reader.readAtLeast ? reader.readAtLeast(buffer.length, buffer) : reader.read(buffer);
-			const { done, value } = await (deadline ? Promise.race([read, deadline]) : read);
+			const read = reader.read(buffer);
+			const { done, value } = await (reads ? reads.wait(read) : read);
 			if (done) break;
 			seen += value.byteLength;
 			if (seen > remaining) throw new Error(`compressed cache chunk ${key} exceeds the archive length`);

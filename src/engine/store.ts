@@ -69,6 +69,7 @@ import {
 	isLz4Cached,
 	lz4CacheKey,
 	namesCacheKey,
+	PrefetchReads,
 	pruneCacheOlderThan,
 	putCompressedChunk,
 	putNames,
@@ -152,7 +153,12 @@ interface LabelState {
 	 * phase while the first attempt is still fetching would otherwise run two fills of one archive
 	 * side by side — each dropping and rewriting the other's chunks (x1).
 	 */
-	prefetching: { storeKey: string; done: Promise<boolean> } | null;
+	prefetching: {
+		storeKey: string;
+		done: Promise<boolean>;
+		reads: PrefetchReads;
+		grace?: ReturnType<typeof setTimeout>;
+	} | null;
 	/** The last request-path load that failed, while its backoff window is open. See getEngine. */
 	lastLoadFailure: { at: number; message: string } | null;
 }
@@ -178,10 +184,9 @@ const LOAD_BACKOFF_MS = 5_000;
  * 2026-09-23 06:45–07:33 incident on DeckGen: requests routed to one object hung for 30s+ for half
  * an hour while every other object served, and the next deploy cleared it.
  *
- * A healthy load is 0.2–2s from the local cache and a few seconds from KV cold, so 20s only ever
- * catches a stall. The abandoned load is FENCED (LoadFence): if its stalled read ever resumes, it
- * throws at its next step instead of writing into the wasm instance the next load is using, and it
- * can never become the object's store.
+ * A healthy load is usually 0.2–2s from the local cache and a few seconds from KV cold. Slow KV
+ * loads can exceed 20s (x51 below). The abandoned load is fenced (LoadFence). If its stalled
+ * read resumes, it throws before writing into the next load's Wasm instance or installing a store.
  */
 let loadDeadlineMs = 20_000;
 
@@ -220,6 +225,18 @@ function startLoad(
 	label: string | undefined,
 	run: (fence: LoadFence) => Promise<Engine>,
 ): Promise<Engine> {
+	// Reserve the single-flight slot immediately, but start the load clock only once prepare
+	// has committed or aborted its rows. A KV fallback needs the entire load budget.
+	const preparing = state.prefetching;
+	const start = () => loadWithDeadline(label, run);
+	const loading = (preparing ? preparing.done.then(start) : start()).finally(() => {
+		if (state.loading === loading) state.loading = null;
+	});
+	state.loading = loading;
+	return loading;
+}
+
+function loadWithDeadline(label: string | undefined, run: (fence: LoadFence) => Promise<Engine>): Promise<Engine> {
 	const fence: LoadFence = { abandoned: false, label: label || "default" };
 	const inner = run(fence);
 	// A load abandoned by its deadline may still reject later; nobody awaits it by then.
@@ -242,12 +259,7 @@ function startLoad(
 			);
 		}, loadDeadlineMs);
 	});
-	const loading: Promise<Engine> = Promise.race([inner, deadline]).finally(() => {
-		clearTimeout(timer);
-		if (state.loading === loading) state.loading = null;
-	});
-	state.loading = loading;
-	return loading;
+	return Promise.race([inner, deadline]).finally(() => clearTimeout(timer));
 }
 const states = new Map<string, LabelState>();
 
@@ -1348,12 +1360,6 @@ async function speculativeLocalFeed(
 
 async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fence?: LoadFence): Promise<Engine> {
 	const state = stateFor(ctx?.label);
-	// A straggler swap or cold wake must not tee into a chunk being streamed by prepare.
-	// Wait inside the load deadline. Warm requests keep using the active store throughout prepare.
-	if (state.prefetching) {
-		await state.prefetching.done;
-		checkFence(fence);
-	}
 	// The one place wasm is first touched, so the one place that has to bring it
 	// up — one INSTANCE per label, because colocated partition objects share this
 	// module (see wasm-shim.ts). Isolates that only parse and RPC never reach
@@ -1775,10 +1781,14 @@ export async function prefetchStore(env: Env, ctx: LoadContext, manifest: StoreM
 	}
 	// Conversely, leave an in-flight load in sole charge of its cache writes.
 	if (state.loading) return false;
-	const done = prefetchOnce(env, ctx, ctx.storage, source).finally(() => {
-		if (state.prefetching?.done === done) state.prefetching = null;
+	const reads = new PrefetchReads(loadDeadlineMs);
+	const done = prefetchOnce(env, ctx, ctx.storage, source, reads).finally(() => {
+		if (state.prefetching?.done === done) {
+			clearTimeout(state.prefetching.grace);
+			state.prefetching = null;
+		}
 	});
-	state.prefetching = { storeKey: source.storeKey, done };
+	state.prefetching = { storeKey: source.storeKey, done, reads };
 	return done;
 }
 
@@ -1787,6 +1797,7 @@ async function prefetchOnce(
 	ctx: LoadContext,
 	storage: ArchiveCacheStorage,
 	source: ArchiveSource,
+	reads: PrefetchReads,
 ): Promise<boolean> {
 	try {
 		ensureCacheSchema(storage);
@@ -1808,21 +1819,17 @@ async function prefetchOnce(
 				// the recorded build. Filling beside it held two builds in every warm object of every
 				// region at once, and SQLite kept that mark. See pruneCacheOlderThan.
 				dropOlderBuilds(ctx, storage, cacheKeysOf(source), source.storeKey);
-				// A load can be waiting for this writer. Bound both the initial GET and each
-				// subsequent read by one deadline so a stalled prepare cannot strand the label.
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const deadline = new Promise<never>((_, reject) => {
-					timer = setTimeout(() => reject(new Error("gzip prefetch stalled")), loadDeadlineMs);
-				});
-				try {
-					let remaining = source.gzipBytes;
-					for (let seq = 0; seq < chunkCount; seq++) {
-						const body = await Promise.race([fetchStoredChunk(env, source.storeKey, seq), deadline]);
-						const last = seq === chunkCount - 1;
-						remaining -= await fillCompressedChunk(storage, source.storeKey, seq, body, remaining, last, deadline);
-					}
-				} finally {
-					clearTimeout(timer);
+				let remaining = source.gzipBytes;
+				for (let seq = 0; seq < chunkCount; seq++) {
+					const get = fetchStoredChunk(env, source.storeKey, seq);
+					const body = await reads.wait(get).catch((err) => {
+						// KV GET has no abort signal. If it lost the race, release its connection
+						// when the body arrives without holding up the fallback.
+						void get.then((late) => late.cancel()).catch(() => {});
+						throw err;
+					});
+					const last = seq === chunkCount - 1;
+					remaining -= await fillCompressedChunk(storage, source.storeKey, seq, body, remaining, last, reads);
 				}
 			}
 			const dropped = pruneCacheOlderThan(storage, cacheKeysOf(source), builtAt);
@@ -1832,7 +1839,7 @@ async function prefetchOnce(
 			);
 		} else {
 			dropOlderBuilds(ctx, storage, [source.storeKey], source.storeKey);
-			const rows = await fillCache(storage, source.storeKey, kvSourceStream(env, source), source.storeBytes);
+			const rows = await fillCache(storage, source.storeKey, kvSourceStream(env, source), source.storeBytes, reads);
 			const dropped = pruneCacheOlderThan(storage, [source.storeKey], builtAt);
 			console.log(
 				`${tag(ctx)}prefetched ${source.storeKey} (${rows} rows) before swapping` +
@@ -1916,6 +1923,10 @@ export async function getEngine(env: Env, ctx: LoadContext): Promise<Engine> {
 			},
 		);
 	}
+	// If the instance was lost during prepare, no store can serve this caller. Allow a nearly
+	// finished prepare 250 ms to complete, even if this request joins an already waiting swap.
+	const preparing = state.prefetching;
+	if (preparing) preparing.grace ??= setTimeout(() => preparing.reads.yieldToColdLoad(), 250);
 	return state.loading as Promise<Engine>;
 }
 
