@@ -53,6 +53,7 @@ const SHAPES: Record<string, (k: number) => string> = {
 			{ length: 20 },
 			(_, i) => `oracleid:00000000-0000-4000-8000-${String(i * 37 + k).padStart(12, "0")}`,
 		).join(" or "),
+	"30 groups of a word and a number": (k) => Array.from({ length: 30 }, (_, i) => `(spell ${i + k})`).join(" or "),
 	"30 names as words": (k) =>
 		`(${names(30, k)
 			.map((n) => `(${n})`)
@@ -138,7 +139,7 @@ if (first === "--sample") {
 		samples.forEach((runs, i) => {
 			const us = (from: number, to: number) => Math.round(median(runs.map((r) => mean(r.slice(from, to)))));
 			console.log(
-				`${shape.padEnd(22)} ${String(files[i]).padEnd(24)} us: 1st ${us(0, 1)}  2nd ${us(1, 2)}  2-20 ${us(1, 20)}  warm ${us(40, REQUESTS)}`,
+				`${shape.padEnd(34)} ${String(files[i]).padEnd(24)} us: 1st ${us(0, 1)}  2nd ${us(1, 2)}  2-20 ${us(1, 20)}  warm ${us(40, REQUESTS)}`,
 			);
 		});
 	}

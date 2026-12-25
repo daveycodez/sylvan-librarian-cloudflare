@@ -1026,6 +1026,31 @@ export function prefixGameValues(query: Query): Query {
 	return flattenNestedOperations(new Query(root));
 }
 
+/** The aliases a pass below reads: `is:`, `not:`, `has:`, `game:` and whatever else has an expansion. */
+const REWRITTEN_ALIASES: ReadonlySet<string> = new Set([
+	"is",
+	"not",
+	"has",
+	"game",
+	...[...DERIVED_EXPANSIONS.keys()].map((key) => key.slice(0, key.indexOf("\u0000"))),
+]);
+
+/**
+ * Whether any leaf is one a pass of `rewriteQuery` could touch: a directive, a regex, or a term under
+ * one of the aliases above. Each pass walks the whole tree and returns it untouched for any other, so
+ * a list of words was walked six times for nothing.
+ */
+export function hasRewritableLeaf(node: QueryNode): boolean {
+	if (node instanceof AndNode || node instanceof OrNode) return node.operands.some(hasRewritableLeaf);
+	if (node instanceof NotNode) return hasRewritableLeaf(node.operand);
+	if (node instanceof DirectiveNode) return true;
+	if (!(node instanceof BinaryOperatorNode)) return false;
+	return (
+		node.rhs instanceof RegexValueNode ||
+		(node.lhs instanceof CardAttributeNode && REWRITTEN_ALIASES.has(node.lhs.originalAttribute))
+	);
+}
+
 const REWRITE_PASSES: ReadonlyArray<(q: Query) => Query> = [
 	prefixGameValues,
 	negateNotPrefix,
@@ -1065,6 +1090,9 @@ function operandDedupKey(node: QueryNode): string {
 	return `leaf:${leafHashKey(node)}`;
 }
 
+/** `leafHashKey` of an attribute, by its FieldInfo, which fixes the column and so the whole key. */
+const FIELD_KEYS = new WeakMap<FieldInfo, string>();
+
 /** The raw-field key of one non-compound node: upstream's `hash(node)`, spelled structurally. */
 function leafHashKey(node: QueryNode): string {
 	if (node instanceof BinaryOperatorNode) {
@@ -1085,7 +1113,12 @@ function leafHashKey(node: QueryNode): string {
 		// is the (aliases, parser class) pair, so plain synonyms (`c`/`color`, `t`/`type`) still key
 		// alike and a genuinely repeated filter still collapses.
 		const field = node.fieldInfos[0] as FieldInfo;
-		return `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(field.parserClass)},${JSON.stringify(field.searchAliases)})`;
+		let key = FIELD_KEYS.get(field);
+		if (key === undefined) {
+			key = `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(field.parserClass)},${JSON.stringify(field.searchAliases)})`;
+			FIELD_KEYS.set(field, key);
+		}
+		return key;
 	}
 	if (node instanceof NumericValueNode) {
 		// Python: hash(2) == hash(2.0) and 2 == 2.0, so an integral float keys as its int.
@@ -1189,6 +1222,7 @@ export function flattenAndDeduplicateCompounds(queryIn: Query): Query {
 
 /** Apply every post-parse AST rewrite, in order. The single seam both parsers call. */
 export function rewriteQuery(queryIn: Query): Query {
+	if (!hasRewritableLeaf(queryIn.root)) return queryIn;
 	// The `is:` check reads the very leaves expandDerivedPredicates replaces, so it runs first.
 	// Strip next: a directive is not a filter, so no pass should ever see one. Both the pairs and
 	// the warnings are attached AFTER, because each pass returns a fresh Query.

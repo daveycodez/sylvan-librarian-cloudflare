@@ -237,6 +237,16 @@ function pad2(v: bigint): string {
 	return s.length < 2 ? `0${s}` : s;
 }
 
+/**
+ * Whether `tok` is the word `and` / `or`, in any case. Asked up to three times of every word, so by
+ * length first; no character outside ASCII upper-cases to one of these letters.
+ */
+function isConnector(tok: Token, connector: "AND" | "OR"): boolean {
+	if (tok.type !== TT.WORD) return false;
+	const word = tok.value as string;
+	return word.length === connector.length && word.toUpperCase() === connector;
+}
+
 /** Recursive descent parser for Scryfall query syntax. */
 export class Parser {
 	private pos = 0;
@@ -285,7 +295,7 @@ export class Parser {
 
 	parseExpr(): QueryNode {
 		const operands = [this.parseAndExpr()];
-		while (this.peek().type === TT.WORD && pyUpper(this.peek().value as string) === "OR") {
+		while (isConnector(this.peek(), "OR")) {
 			this.consume();
 			operands.push(this.parseAndExpr());
 		}
@@ -299,7 +309,7 @@ export class Parser {
 		const operands = [this.parseFactor()];
 		this.skipStraySlashes();
 		while (this.canStartFactor()) {
-			if (this.peek().type === TT.WORD && pyUpper(this.peek().value as string) === "AND") {
+			if (isConnector(this.peek(), "AND")) {
 				this.consume();
 				this.skipStraySlashes();
 			}
@@ -338,7 +348,7 @@ export class Parser {
 			return false;
 		}
 		if (tok.type === TT.WORD) {
-			return pyUpper(tok.value as string) !== "OR"; // AND is consumed inline; OR ends the and_expr
+			return !isConnector(tok, "OR"); // AND is consumed inline; OR ends the and_expr
 		}
 		if (tok.type === TT.MINUS) {
 			return tok.spaceBefore; // space before - = negation prefix; no-space = trailing arith

@@ -98,15 +98,21 @@ export function foldTypographicQuotes(query: string): string {
 	return query.replace(TYPOGRAPHIC_QUOTE, (ch) => TYPOGRAPHIC_QUOTES.get(ch) as string);
 }
 
+/** A letter outside ASCII. The sets above hold the ASCII ones, so no space or parenthesis asks the Unicode tables. */
+function isNonAsciiLetter(c: string): boolean {
+	const cp = c.codePointAt(0) as number;
+	return cp > 0x7f && isAlphaCp(cp);
+}
+
 /** ASCII identifier start, or any Unicode letter — accented card names, e.g. Éowyn (#649). */
 function isWordStart(c: string): boolean {
-	return WORD_START.has(c) || isAlphaCp(c.codePointAt(0) as number);
+	return WORD_START.has(c) || isNonAsciiLetter(c);
 }
 
 /** ASCII identifier continuation, or any Unicode letter (#649). Exported for the balancer and the
  * compat term policy, which must agree with the lexer on what an apostrophe inside a word is. */
 export function isWordCont(c: string): boolean {
-	return WORD_CONT.has(c) || isAlphaCp(c.codePointAt(0) as number);
+	return WORD_CONT.has(c) || isNonAsciiLetter(c);
 }
 
 /**

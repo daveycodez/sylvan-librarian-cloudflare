@@ -123,30 +123,33 @@ function namesFaceStat(value: unknown): boolean {
  */
 export function scryfallNegations<T>(tree: T): T {
 	if (Array.isArray(tree)) {
-		let changed = false;
-		const out = tree.map((item) => {
-			const next = scryfallNegations(item);
-			if (next !== item) changed = true;
-			return next;
-		});
-		return (changed ? out : tree) as T;
+		let out: unknown[] | null = null;
+		for (let i = 0; i < tree.length; i++) {
+			const next = scryfallNegations(tree[i]);
+			if (next === tree[i]) continue;
+			out ??= [...tree];
+			out[i] = next;
+		}
+		return (out ?? tree) as T;
 	}
 	if (tree === null || typeof tree !== "object") return tree;
 	const node = tree as unknown as Node;
 	const kwargs = node.kwargs;
 	if (kwargs === null || typeof kwargs !== "object") return tree;
-	let changed = false;
-	const nextKwargs: Node = {};
-	for (const [key, value] of Object.entries(kwargs as Node)) {
+	// Copied only once something under it changed: most queries negate no group, and this walks them all.
+	let nextKwargs: Node | null = null;
+	for (const key of Object.keys(kwargs)) {
+		const value = (kwargs as Node)[key];
 		const next = scryfallNegations(value);
-		if (next !== value) changed = true;
+		if (next === value) continue;
+		nextKwargs ??= { ...(kwargs as Node) };
 		nextKwargs[key] = next;
 	}
 	const renamed = node.node_type === "NotNode" && namesFaceStat(node);
-	if (!changed && !renamed) return tree;
+	if (nextKwargs === null && !renamed) return tree;
 	return {
 		...node,
 		node_type: renamed ? "ScryfallNotNode" : node.node_type,
-		kwargs: changed ? nextKwargs : kwargs,
+		kwargs: nextKwargs ?? kwargs,
 	} as T;
 }
