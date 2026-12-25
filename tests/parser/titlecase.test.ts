@@ -6,7 +6,15 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { collateName, isAlnumChar, isAlphaCp } from "../../src/parser/pystr";
+import {
+	ALPHA_ADD,
+	ALPHA_DEL,
+	CASE_IGNORABLE_ADD,
+	CASE_IGNORABLE_DEL,
+	CASED_ADD,
+	CASED_DEL,
+} from "../../src/parser/py-unicode-data";
+import { collateName, isAlnumChar, isAlphaCp, isCased, isCaseIgnorable, pyLower } from "../../src/parser/pystr";
 import { titlecase } from "../../src/parser/titlecase";
 import { referenceTitlecase } from "./titlecase-reference";
 
@@ -276,6 +284,41 @@ describe("titlecase", () => {
 		expect(collateName("Lim-Dûl's 2× 火_𐐨 😀Vault")).toBe("LimDûls2火𐐨Vault");
 	});
 
+	test("the letter and case predicates are their class and Python's exceptions on every code point", () => {
+		type Runs = ReadonlyArray<readonly [number, number]>;
+		const listed = (runs: Runs, cp: number) => runs.some(([from, to]) => cp >= from && cp <= to);
+		const predicates: ReadonlyArray<readonly [(cp: number) => boolean, RegExp, Runs, Runs]> = [
+			[isAlphaCp, /\p{L}/u, ALPHA_ADD, ALPHA_DEL],
+			[isCased, /\p{Cased}/u, CASED_ADD, CASED_DEL],
+			[isCaseIgnorable, /\p{Case_Ignorable}/u, CASE_IGNORABLE_ADD, CASE_IGNORABLE_DEL],
+		];
+		const different: string[] = [];
+		for (const [predicate, property, add, del] of predicates) {
+			for (let cp = 0; cp < 0x110000; cp++) {
+				const expected = listed(add, cp) || (!listed(del, cp) && property.test(String.fromCodePoint(cp)));
+				if (predicate(cp) !== expected) different.push(`${property} U+${cp.toString(16)}`);
+			}
+		}
+		expect(different).toEqual([]);
+	});
+
+	test("a capital sigma is final after a cased letter and before none, past what case ignores", () => {
+		// From CPython 3.13's str.lower().
+		for (const [input, expected] of [
+			["ΟΔΟΣ ΣΑΣ", "οδος σας"],
+			["Σ", "σ"],
+			["ΑΣ'", "ας'"],
+			["ΑΣ'Α", "ασ'α"],
+			["Α.Σ", "α.ς"],
+			["日Σ", "日σ"],
+			["AΣ日", "aς日"],
+			["Α\u0301Σ—Α", "α\u0301ς—α"],
+			["ΑーΣ", "αーς"],
+		] as const) {
+			expect([input, pyLower(input)]).toEqual([input, expected]);
+		}
+	});
+
 	test("a run of Mc is answered as the reference does, whatever it runs into", () => {
 		const ends = [
 			"",
@@ -323,13 +366,16 @@ describe("titlecase", () => {
 		});
 	});
 
-	test.serial("a name in any script runs the lexer's class of letters, and no other", async () => {
+	test.serial("a name in a common script runs no class, and one in another only the lexer's", async () => {
 		await withFreshModule((fresh, executed) => {
 			// The recorder keeps the pattern itself, so a second one spelled the same would show.
-			expect(isAlphaCp(0x7a32)).toBe(true);
-			expect(fresh("the 稲妻/mc𐐨x of жук")).toBe("The 稲妻/Mc𐐀x of Жук");
-			const unicode = [...executed].filter((pattern) => pattern.unicode);
-			expect(unicode.map(String)).toEqual(["/^\\p{L}$/u"]);
+			const unicode = () => [...executed].filter((pattern) => pattern.unicode).map(String);
+			expect(fresh("the 稲妻/ウルザ・ー of жук 闪电 번개 οδος ọ")).toBe("The 稲妻/ウルザ・ー of Жук 闪电 번개 Οδος Ọ");
+			expect(fresh("ΟΔΟΣ ΣΑΣ ΤΗΣ")).toBe("Οδος Σας Της");
+			expect(unicode()).toEqual([]);
+			expect(isAlphaCp(0x10d0)).toBe(true);
+			expect(fresh("the mc𐐨x")).toBe("The Mc𐐀x");
+			expect(unicode()).toEqual(["/^\\p{L}$/u"]);
 		});
 	});
 });

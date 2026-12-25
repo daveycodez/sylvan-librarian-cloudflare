@@ -60,6 +60,7 @@ import {
 } from "../../parser/db-info";
 import { LexError } from "../../parser/errors";
 import type { DirectiveFound } from "../../parser/nodes";
+import { isAlnumChar } from "../../parser/pystr";
 import { patternExceedsBudget, toJsValidationPattern } from "../../parser/regex-budget";
 import {
 	NEW_FLAG_IS_VALUES,
@@ -3850,7 +3851,15 @@ function gluedRest(rest: string): string | null {
  * `+`, which Scryfall keeps in a name (`+2` is +2 Mace's 1 there, `fire+` and `1+` 404), and nothing
  * that opens a string, a group, a mana symbol or a comparison.
  */
-const BARE_WORDS_RE = /^-?(?!-)[\p{L}\p{N}_.~*/,[\]-]+$/u;
+export const BARE_WORDS_RE = {
+	test(text: string): boolean {
+		if (!BARE_WORDS_SHAPE_RE.test(text)) return false;
+		for (const ch of text) if (ch > "\x7f" && !isAlnumChar(ch)) return false;
+		return true;
+	},
+};
+/** The piece with any character outside ASCII let through: V8 builds `\p{L}\p{N}` through ICU on first use. */
+const BARE_WORDS_SHAPE_RE = /^-?(?!-)[\w.~*/,[\]\u0080-\uffff-]+$/;
 /** What the parser could read as arithmetic or a number: a digit, a slash, a star or a hyphen. */
 const MAY_READ_AS_VALUE_RE = /[\d/*-]/;
 /** Every character `collateName` deletes (pystr.ts): what a `name:` word may shed unchanged. */

@@ -12,7 +12,7 @@ import { describe, expect, test } from "bun:test";
 import { canonicalStringify, type FilterValue, parseScryfallQuery } from "../../src/parser";
 import { LexError } from "../../src/parser/errors";
 import { TT, tokenize } from "../../src/parser/tokenizer";
-import { SCRYFALL_LEX, scryfallTermPolicy } from "../../src/routes/scryfall-compat/query-terms";
+import { BARE_WORDS_RE, SCRYFALL_LEX, scryfallTermPolicy } from "../../src/routes/scryfall-compat/query-terms";
 import { FakeEngine, json, makeCtx, testDispatch } from "./harness";
 
 const BRACKETS = "Invalid regular expression: brackets [] not balanced.";
@@ -258,4 +258,20 @@ describe("a bare number is a name word, and a slash ends a bare word", () => {
 		expect(tree("name:15")).toBe(tree("name:1.5"));
 		expect(tree("name:23")).toBe(tree("name:2*3"));
 	});
+});
+
+test("BARE_WORDS_RE accepts what its pattern with the Unicode classes spelled out does", () => {
+	const spelled = /^-?(?!-)[\p{L}\p{N}_.~*/,[\]-]+$/u;
+	const different: string[] = [];
+	const check = (text: string) => {
+		if (BARE_WORDS_RE.test(text) !== spelled.test(text)) different.push(text);
+	};
+	for (let cp = 0; cp < 0x110000; cp++) {
+		const ch = String.fromCodePoint(cp);
+		check(ch);
+		check(`-a${ch}/1`);
+	}
+	const alphabet = [...'-_.~*/,[]a1+ :"é稲𐐨½—\n', "\u0301", "\ud800", "\udc00", ""];
+	for (const a of alphabet) for (const b of alphabet) for (const c of alphabet) check(a + b + c);
+	expect(different).toEqual([]);
 });
