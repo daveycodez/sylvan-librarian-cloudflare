@@ -281,6 +281,13 @@ describe("/search applies the extras gate", () => {
 		for (const q of ["t:token", "layout:normal", "is:extra", "e:lea"]) {
 			expect(gatesClosed(await treeFor(engine, q)).variation, q).toBe(true);
 		}
+		// Wherever the term stands, and however it is spelled.
+		for (const term of ["is:variation", "IS:Variation", "-is:variation", "not:variation", "is=variation"]) {
+			for (const q of [`bolt or (elf ${term})`, `-(elf or ${term}) t:goblin`, `t:token (bolt (elf -(${term} b)))`]) {
+				const tree = await treeFor(engine, q);
+				expect(tree.split('"variation"').length - 1, q).toBe(1);
+			}
+		}
 	});
 
 	test("the explanation describes the query, not the gate", async () => {

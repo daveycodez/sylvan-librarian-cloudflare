@@ -45,7 +45,9 @@
 
 import {
 	bangIsEqualsAfter,
+	bareReading,
 	foldTypographicQuotes,
+	MAX_ARITH_CHAIN,
 	ParseError,
 	parseScryfallQuery,
 	regexPlainLiteral,
@@ -70,6 +72,7 @@ import {
 } from "../../parser/rewrite";
 import { isKnownSetCode } from "../../parser/set-dates.gen";
 import {
+	isAsciiAlnum,
 	isScryfallWordCont,
 	isUnclosedOpener,
 	isWordCont,
@@ -329,6 +332,15 @@ function classifyDisplayOption(keyword: string, rawValue: string): LeafVerdict {
 }
 
 /**
+ * `<display keyword>:` anywhere in the text, with what the lexer skips between the two. Every display
+ * option has one, so a query without it needs no lexing to know it carries none.
+ */
+const MAY_HOLD_DISPLAY_OPTION_RE = new RegExp(
+	`(?:${[...DIRECTIVE_TABLES.keys(), INCLUDE_KEYWORD, ...DISPLAY_MODE_KEYWORDS].join("|")})[\\s,]*:`,
+	"i",
+);
+
+/**
  * Scryfall rejects display directives inside groups before validating their values.
  * Measured 2026-09-27 for every alias in DIRECTIVE_TABLES, including a negated sort
  * and an unknown value. A dangling `sort:` and `sort=value` are not directives.
@@ -336,7 +348,7 @@ function classifyDisplayOption(keyword: string, rawValue: string): LeafVerdict {
  */
 export function hasNestedScryfallDisplayOption(query: string): boolean {
 	// Nothing is nested without a parenthesis.
-	if (!query.includes("(")) return false;
+	if (!query.includes("(") || !MAY_HOLD_DISPLAY_OPTION_RE.test(query)) return false;
 	let tokens: Token[];
 	try {
 		tokens = tokenize(foldTypographicQuotes(query), SCRYFALL_LEX);
@@ -3479,12 +3491,18 @@ function opensPattern(src: readonly string[], pos: number): boolean {
  * symbols — the same regions `scanPieces` steps over, for the same reason.
  */
 function unbalancedParens(source: string): boolean {
+	if (!source.includes("(") && !source.includes(")")) return false;
 	const src = [...source];
 	const n = src.length;
 	let depth = 0;
 	let inWord = false;
 	for (let pos = 0; pos < n; pos++) {
 		const c = src[pos] as string;
+		// Most characters: one that opens and closes nothing needs no other question.
+		if (isAsciiAlnum(c)) {
+			inWord = true;
+			continue;
+		}
 		if (c === "'" && apostropheInWord(src, pos)) continue;
 		if ((c === '"' || c === "'") && quoteIsCharacter(src, pos, inWord)) continue;
 		inWord = isScryfallWordCont(c) || (inWord && c === ",");
@@ -3548,6 +3566,11 @@ function scanPieces(source: string): Piece[] {
 		let inWord = false;
 		while (pos < n) {
 			const c = src[pos] as string;
+			if (isAsciiAlnum(c)) {
+				inWord = true;
+				pos++;
+				continue;
+			}
 			if (c === "'" && apostropheInWord(src, pos)) {
 				pos++;
 				continue;
@@ -3864,9 +3887,26 @@ const BARE_WORDS_SHAPE_RE = /^-?(?!-)[\w.~*/,[\]\u0080-\uffff-]+$/;
 const MAY_READ_AS_VALUE_RE = /[\d/*-]/;
 /** Every character `collateName` deletes (pystr.ts): what a `name:` word may shed unchanged. */
 const COLLATED_AWAY_RE = /[^\p{L}\p{Nd}\p{Nl}\p{No}]/gu;
+/** A word the collation leaves alone, which most are. */
+const ASCII_ALNUM_RE = /^[A-Za-z0-9]+$/;
 
-/** Whether the parser reads `text` as a filter — not as a number, an arithmetic value or a syntax error. */
-function readsAsFilter(text: string): boolean {
+/**
+ * What the parser reads `text` as, where its tokens say so without a parse — which a list of thirty
+ * numbers would otherwise run thirty of: a filter or not, null when it has to be asked. A piece no
+ * longer than the longest arithmetic chain cannot hold one past it, nor meet the parser's other budgets.
+ */
+export function knownReading(text: string): boolean | null {
+	if (text.length > MAX_ARITH_CHAIN) return null;
+	try {
+		return bareReading(tokenize(text, SCRYFALL_LEX));
+	} catch (error) {
+		if (error instanceof LexError) return null;
+		throw error;
+	}
+}
+
+/** Whether the parser, asked, reads `text` as a filter — not as a number, an arithmetic value or a syntax error. */
+export function readsAsFilter(text: string): boolean {
 	try {
 		return !usesValueAsPredicate(parseScryfallQuery(text, undefined, SCRYFALL_LEX));
 	} catch (error) {
@@ -3906,15 +3946,18 @@ function readsAsFilter(text: string): boolean {
  * `~` is the character the name collation does not delete (card-query-nodes.ts).
  */
 function bareValueWords(text: string): string | null {
-	if (!BARE_WORDS_RE.test(text)) return null;
 	const negated = text.startsWith("-");
 	const body = negated ? text.slice(1) : text;
-	if (!MAY_READ_AS_VALUE_RE.test(body) || readsAsFilter(text)) return null;
+	// Cheapest first: most words hold no digit, and BARE_WORDS_RE's `\p` classes cost V8 an ICU set on
+	// first use. Every spelling with a known reading is one it accepts.
+	if (!MAY_READ_AS_VALUE_RE.test(body)) return null;
+	if (knownReading(text) ?? (!BARE_WORDS_RE.test(text) || readsAsFilter(text))) return null;
 	const words = body.split(/\/+/).filter((word) => word !== "");
 	if (words.length === 0) return null;
 	return words
 		.map((word, i) => {
-			const term = word.includes("~") ? word : `name:${word.replace(COLLATED_AWAY_RE, "") || "*"}`;
+			const collated = ASCII_ALNUM_RE.test(word) ? word : word.replace(COLLATED_AWAY_RE, "");
+			const term = word.includes("~") ? word : `name:${collated || "*"}`;
 			return negated && i === 0 ? `-${term}` : term;
 		})
 		.join(" ");
@@ -4695,6 +4738,8 @@ interface PolicyScan {
 
 /** A piece of nothing but slashes — see policyLevel. */
 const STRAY_SLASHES_RE = /^\/+$/;
+/** A bare word of ASCII letters, negated or not: a term every rule in this file keeps as typed. */
+const PLAIN_WORD_RE = /^-?[A-Za-z]+$/;
 
 function policyLevel(source: string, scan: PolicyScan): string | null {
 	const pieces = scanPieces(source);
@@ -4719,6 +4764,10 @@ function policyLevel(source: string, scan: PolicyScan): string | null {
 			kept.push({ ...piece, text: `${piece.prefix ?? ""}(${inner})` });
 			continue;
 		}
+		if (PLAIN_WORD_RE.test(piece.text)) {
+			kept.push(piece);
+			continue;
+		}
 		// A piece of nothing but slashes is no term, and no warning either: api.scryfall.com
 		// 2026-10-04 answers `fire // ice`, `fire /` and `(fire / ice)` as `fire ice`, `fire` and
 		// `(fire ice)` with an ABSENT `warnings` key, and `/` or `//` alone is "All of your terms
@@ -4732,7 +4781,8 @@ function policyLevel(source: string, scan: PolicyScan): string | null {
 		const words = bareValueWords(piece.text);
 		if (words !== null) {
 			changed = true;
-			const inner = policyLevel(words, scan);
+			// `name:` and a collated word is kept as written; one holding a `~` is still as typed.
+			const inner = words.includes("~") ? policyLevel(words, scan) : words;
 			if (inner !== null) kept.push({ kind: "leaf", text: inner });
 			continue;
 		}

@@ -35,7 +35,7 @@ import {
 	type ValueNode,
 } from "./nodes";
 import { collateName, foldAccents, PyNumber, pyLower, pyStrip, pyStrTitle } from "./pystr";
-import { titlecase } from "./titlecase";
+import { titlecaseTerm } from "./titlecase";
 
 export { foldAccents };
 
@@ -68,6 +68,47 @@ export function getRarityNumber(rarity: string): number {
 	return intVal;
 }
 
+/** What an alias resolves to under one parser class. */
+interface ResolvedAttribute {
+	readonly originalAttribute: string;
+	readonly fieldInfos: readonly FieldInfo[];
+	readonly attributeName: string;
+}
+
+/**
+ * The aliases resolved so far, per class: a list of thirty words names `name` sixty times. Only an
+ * alias that resolved, in the lower case the table spells it, so it never outgrows that table.
+ */
+const RESOLVED_ATTRIBUTES = new Map<ParserClass, Map<string, ResolvedAttribute>>();
+
+function resolveAttribute(alias: string, matchedParserClass: ParserClass): ResolvedAttribute {
+	const known = RESOLVED_ATTRIBUTES.get(matchedParserClass)?.get(alias);
+	if (known !== undefined) return known;
+	const originalAttribute = pyLower(alias);
+	const fieldInfos = (ALIAS_TO_FIELD_INFOS.get(originalAttribute) ?? []).filter(
+		(f) => f.parserClass === matchedParserClass,
+	);
+	// Python: `(field_info,) = self.field_infos` — must match exactly one.
+	if (fieldInfos.length !== 1) {
+		throw new ParseError(
+			fieldInfos.length === 0
+				? "not enough values to unpack (expected 1, got 0)"
+				: "too many values to unpack (expected 1)",
+		);
+	}
+	const attributeName = pyLower((fieldInfos[0] as FieldInfo).dbColumnName);
+	const resolved = { originalAttribute, fieldInfos, attributeName };
+	if (originalAttribute === alias) {
+		let ofClass = RESOLVED_ATTRIBUTES.get(matchedParserClass);
+		if (ofClass === undefined) {
+			ofClass = new Map();
+			RESOLVED_ATTRIBUTES.set(matchedParserClass, ofClass);
+		}
+		ofClass.set(alias, resolved);
+	}
+	return resolved;
+}
+
 /** Card-specific attribute node with field mapping. */
 export class CardAttributeNode extends QueryNode {
 	override readonly nodeType: string = "CardAttributeNode";
@@ -81,19 +122,11 @@ export class CardAttributeNode extends QueryNode {
 
 	constructor(attributeName: string, matchedParserClass: ParserClass) {
 		super();
-		this.originalAttribute = pyLower(attributeName);
+		const resolved = resolveAttribute(attributeName, matchedParserClass);
+		this.originalAttribute = resolved.originalAttribute;
 		this.matchedParserClass = matchedParserClass;
-		const aliasFieldInfos = ALIAS_TO_FIELD_INFOS.get(pyLower(attributeName)) ?? [];
-		this.fieldInfos = aliasFieldInfos.filter((f) => f.parserClass === matchedParserClass);
-		// Python: `(field_info,) = self.field_infos` — must match exactly one.
-		if (this.fieldInfos.length !== 1) {
-			throw new ParseError(
-				this.fieldInfos.length === 0
-					? "not enough values to unpack (expected 1, got 0)"
-					: "too many values to unpack (expected 1)",
-			);
-		}
-		this.attributeName = pyLower((this.fieldInfos[0] as FieldInfo).dbColumnName);
+		this.fieldInfos = resolved.fieldInfos;
+		this.attributeName = resolved.attributeName;
 	}
 
 	override kwargs(): Record<string, FilterValue> {
@@ -391,6 +424,8 @@ export class ExactNameNode extends QueryNode {
 		return { value: collateName(foldAccents(pyLower(this.value))) };
 	}
 }
+
+const ASCII_ALNUM_RE = /^[A-Za-z0-9]*$/;
 
 function rhsStringValue(rhs: QueryNode): string {
 	const value = (rhs as ValueNode).value;
@@ -742,7 +777,7 @@ export class CardBinaryOperatorNode extends BinaryOperatorNode {
 		}
 
 		if ((attr === "card_name" || attr === "card_artist") && this.rhs instanceof StringValueNode) {
-			const value = titlecase(this.rhs.value);
+			const value = titlecaseTerm(this.rhs.value);
 			// A BARE `name:` word is COLLATED — diacritics folded (#649) AND every
 			// non-alphanumeric character removed — because that is the string Scryfall matches a
 			// bare word against. A QUOTED value (and a plain-literal regex lowered to one) is
@@ -792,7 +827,9 @@ export class CardBinaryOperatorNode extends BinaryOperatorNode {
 				!this.rhs.literal &&
 				!value.includes("~")
 			) {
-				return { node_type: "CollatedNameValueNode", kwargs: { value: collateName(foldAccents(value)) } };
+				// Nothing to fold or delete in a word of ASCII letters and digits, which most are.
+				const collated = ASCII_ALNUM_RE.test(value) ? value : collateName(foldAccents(value));
+				return { node_type: "CollatedNameValueNode", kwargs: { value: collated } };
 			}
 			return { node_type: "StringValueNode", kwargs: { value } };
 		}

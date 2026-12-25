@@ -368,7 +368,9 @@ both ends and the sockets included). So anything the router runs over the whole
 tree has to be cheap per character: the hash that picks a gather's coordinator
 reads each character in 32-bit arithmetic and makes a `BigInt` only of the
 result, and the last tree parsed, up to 65,536 characters, is kept for the
-request's next reader.
+request's next reader. The same goes for each term: the Scryfall policy runs the
+parser on a bare word only where its tokens do not already say what the
+parser would, and a query no rewrite applies to is not walked by each of them.
 `scripts/bench-search-routing.ts` measures that work, two builds side by side.
 
 ## Upstream tracking

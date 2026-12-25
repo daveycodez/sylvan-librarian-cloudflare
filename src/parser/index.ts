@@ -38,13 +38,14 @@ export type {
 	LoweredRegexTerm,
 	QueryTerm,
 } from "./nodes";
-export { bangIsEqualsAfter, parseQuery } from "./parser";
+export { bangIsEqualsAfter, bareReading, parseQuery } from "./parser";
 export { PyNumber } from "./pystr";
 export {
 	boundedQueryLogContext,
 	checkQueryByteLength,
 	checkSearchParamLengths,
 	InvalidRegexPatternError,
+	MAX_ARITH_CHAIN,
 	MAX_QUERY_UTF8_BYTES,
 	QUERY_REGEX_REJECTED_MESSAGE,
 	QUERY_TOO_LONG_MESSAGE,

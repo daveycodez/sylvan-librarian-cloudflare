@@ -42,6 +42,7 @@ import {
 import { parseQuery } from "./parser";
 import { pyLower } from "./pystr";
 import { canonicalStringify } from "./serialize";
+import { isAsciiAlnum } from "./tokenizer";
 
 // (original alias, lowercased value) -> expansion DSL string. Mirrors
 // rewrite._DERIVED_EXPANSIONS exactly (validated upstream against Scryfall).
@@ -692,10 +693,6 @@ function expand(
 // backslash does not turn the alias back into a character.
 const REGEX_METACHARS = new Set(".*+?()[]{}|^$~");
 
-function isAsciiAlnum(c: string): boolean {
-	return /^[0-9A-Za-z]$/.test(c);
-}
-
 /**
  * The exact substring an unanchored, metacharacter-free regex matches, else null.
  * Mirrors rewrite._regex_plain_literal (and the engine's regex_tier classification).
@@ -1026,6 +1023,31 @@ export function prefixGameValues(query: Query): Query {
 	return flattenNestedOperations(new Query(root));
 }
 
+/** The aliases a pass below reads: `is:`, `not:`, `has:`, `game:` and whatever else has an expansion. */
+const REWRITTEN_ALIASES: ReadonlySet<string> = new Set([
+	"is",
+	"not",
+	"has",
+	"game",
+	...[...DERIVED_EXPANSIONS.keys()].map((key) => key.slice(0, key.indexOf("\u0000"))),
+]);
+
+/**
+ * Whether any leaf is one a pass of `rewriteQuery` could touch: a directive, a regex, or a term under
+ * one of the aliases above. Each pass walks the whole tree and returns it untouched for any other, so
+ * a list of words was walked six times for nothing.
+ */
+export function hasRewritableLeaf(node: QueryNode): boolean {
+	if (node instanceof AndNode || node instanceof OrNode) return node.operands.some(hasRewritableLeaf);
+	if (node instanceof NotNode) return hasRewritableLeaf(node.operand);
+	if (node instanceof DirectiveNode) return true;
+	if (!(node instanceof BinaryOperatorNode)) return false;
+	return (
+		node.rhs instanceof RegexValueNode ||
+		(node.lhs instanceof CardAttributeNode && REWRITTEN_ALIASES.has(node.lhs.originalAttribute))
+	);
+}
+
 const REWRITE_PASSES: ReadonlyArray<(q: Query) => Query> = [
 	prefixGameValues,
 	negateNotPrefix,
@@ -1051,19 +1073,22 @@ const REWRITE_PASSES: ReadonlyArray<(q: Query) => Query> = [
  * upstream, `name:fire name:"fire"` collapsed upstream and not here. Every leaf class the parser
  * emits is enumerated below; anything else falls back to its canonical JSON.
  */
-function operandDedupKey(node: QueryNode): string {
-	if (node instanceof AndNode || node instanceof OrNode) {
-		const inner = node.operands.map(operandDedupKey).sort();
-		// Deduped before joining, so a compound that itself repeats an operand keys the same as one
-		// that does not -- the set, not the multiset, exactly as `frozenset` gives upstream.
-		const unique = [...new Set(inner)];
-		return `${node.nodeType}(${unique.join(",")})`;
+function dedupKeyOf(item: Normalized): string {
+	if (item.key === undefined) {
+		const { node, operands } = item;
+		if (operands !== undefined) {
+			item.key = `${node.nodeType}(${operands.map(dedupKeyOf).sort().join(",")})`;
+		} else if (node instanceof NotNode) {
+			item.key = `NotNode(${dedupKeyOf(item.operand as Normalized)})`;
+		} else {
+			item.key = `leaf:${leafHashKey(node)}`;
+		}
 	}
-	if (node instanceof NotNode) {
-		return `NotNode(${operandDedupKey(node.operand)})`;
-	}
-	return `leaf:${leafHashKey(node)}`;
+	return item.key;
 }
+
+/** `leafHashKey` of an attribute, by its FieldInfo, which fixes the column and so the whole key. */
+const FIELD_KEYS = new WeakMap<FieldInfo, string>();
 
 /** The raw-field key of one non-compound node: upstream's `hash(node)`, spelled structurally. */
 function leafHashKey(node: QueryNode): string {
@@ -1085,7 +1110,12 @@ function leafHashKey(node: QueryNode): string {
 		// is the (aliases, parser class) pair, so plain synonyms (`c`/`color`, `t`/`type`) still key
 		// alike and a genuinely repeated filter still collapses.
 		const field = node.fieldInfos[0] as FieldInfo;
-		return `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(field.parserClass)},${JSON.stringify(field.searchAliases)})`;
+		let key = FIELD_KEYS.get(field);
+		if (key === undefined) {
+			key = `${node.nodeType}(${JSON.stringify(node.attributeName)},${JSON.stringify(field.parserClass)},${JSON.stringify(field.searchAliases)})`;
+			FIELD_KEYS.set(field, key);
+		}
+		return key;
 	}
 	if (node instanceof NumericValueNode) {
 		// Python: hash(2) == hash(2.0) and 2 == 2.0, so an integral float keys as its int.
@@ -1111,48 +1141,56 @@ function legalityStatusOf(originalAttribute: string): string {
 	return originalAttribute === "banned" || originalAttribute === "restricted" ? originalAttribute : "legal";
 }
 
-/** Drop duplicate operands, keeping the first. Order-insensitive within one compound. */
-function deduplicateOperandList(operands: readonly QueryNode[]): QueryNode[] {
-	const seen = new Set<string>();
-	const unique: QueryNode[] = [];
-	for (const operand of operands) {
-		const key = operandDedupKey(operand);
-		if (seen.has(key)) continue;
-		seen.add(key);
-		unique.push(operand);
-	}
-	return unique;
+/**
+ * A subtree with nothing left to flatten or drop, and what its dedup key is made of. The key is kept
+ * once asked for: worked out afresh at each level, a leaf was keyed once per compound above it.
+ */
+interface Normalized {
+	readonly node: QueryNode;
+	readonly changed: boolean;
+	/** What an AND or OR holds, no two keyed alike. */
+	readonly operands?: readonly Normalized[];
+	/** What a NOT negates. */
+	readonly operand?: Normalized;
+	key?: string;
 }
 
 /** Bottom-up flatten, dedupe, and unwrap singleton And/Or nodes. */
-function normalizeCompoundOperands(node: QueryNode): { node: QueryNode; changed: boolean } {
+function normalizeCompoundOperands(node: QueryNode): Normalized {
 	if (node instanceof AndNode || node instanceof OrNode) {
 		const ctor = node instanceof AndNode ? AndNode : OrNode;
 		let changed = false;
-		const operands: QueryNode[] = [];
+		// Drop duplicate operands, keeping the first. Order-insensitive within one compound.
+		const seen = new Set<string>();
+		const operands: Normalized[] = [];
+		const add = (item: Normalized): void => {
+			const key = dedupKeyOf(item);
+			if (seen.has(key)) {
+				changed = true;
+				return;
+			}
+			seen.add(key);
+			operands.push(item);
+		};
 		for (const operand of node.operands) {
 			const normalized = normalizeCompoundOperands(operand);
-			changed ||= normalized.changed;
 			// Same-type children merge upward: the pass runs bottom-up, so a child that BECAME this
 			// type during its own normalization is absorbed here rather than needing a second sweep.
 			if (normalized.node instanceof ctor) {
-				operands.push(...(normalized.node as AndNode | OrNode).operands);
 				changed = true;
+				for (const item of normalized.operands as readonly Normalized[]) add(item);
 			} else {
-				operands.push(normalized.node);
+				changed ||= normalized.changed;
+				add(normalized);
 			}
 		}
-		const deduped = deduplicateOperandList(operands);
-		if (deduped.length !== operands.length) changed = true;
-		if (deduped.length <= 1) {
-			return deduped.length === 1 ? { node: deduped[0] as QueryNode, changed: true } : { node, changed };
-		}
-		if (!changed) return { node, changed: false };
-		return { node: new ctor(deduped), changed: true };
+		if (operands.length === 1) return { ...(operands[0] as Normalized), changed: true };
+		if (!changed || operands.length === 0) return { node, changed, operands };
+		return { node: new ctor(operands.map((item) => item.node)), changed: true, operands };
 	}
 	if (node instanceof NotNode) {
-		const normalized = normalizeCompoundOperands(node.operand);
-		return normalized.changed ? { node: new NotNode(normalized.node), changed: true } : { node, changed: false };
+		const operand = normalizeCompoundOperands(node.operand);
+		return { node: operand.changed ? new NotNode(operand.node) : node, changed: operand.changed, operand };
 	}
 	return { node, changed: false };
 }
@@ -1189,6 +1227,13 @@ export function flattenAndDeduplicateCompounds(queryIn: Query): Query {
 
 /** Apply every post-parse AST rewrite, in order. The single seam both parsers call. */
 export function rewriteQuery(queryIn: Query): Query {
+	if (!hasRewritableLeaf(queryIn.root)) {
+		// What the passes would have attached: nothing, whatever an earlier rewrite of this Query left.
+		queryIn.directives = [];
+		queryIn.warnings = [];
+		queryIn.loweredRegexTerms = [];
+		return queryIn;
+	}
 	// The `is:` check reads the very leaves expandDerivedPredicates replaces, so it runs first.
 	// Strip next: a directive is not a filter, so no pass should ever see one. Both the pairs and
 	// the warnings are attached AFTER, because each pass returns a fresh Query.

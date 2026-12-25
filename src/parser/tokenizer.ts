@@ -98,15 +98,21 @@ export function foldTypographicQuotes(query: string): string {
 	return query.replace(TYPOGRAPHIC_QUOTE, (ch) => TYPOGRAPHIC_QUOTES.get(ch) as string);
 }
 
+/** A letter outside ASCII. The sets above hold the ASCII ones, so no space or parenthesis asks the Unicode tables. */
+function isNonAsciiLetter(c: string): boolean {
+	const cp = c.codePointAt(0) as number;
+	return cp > 0x7f && isAlphaCp(cp);
+}
+
 /** ASCII identifier start, or any Unicode letter — accented card names, e.g. Éowyn (#649). */
 function isWordStart(c: string): boolean {
-	return WORD_START.has(c) || isAlphaCp(c.codePointAt(0) as number);
+	return WORD_START.has(c) || isNonAsciiLetter(c);
 }
 
 /** ASCII identifier continuation, or any Unicode letter (#649). Exported for the balancer and the
  * compat term policy, which must agree with the lexer on what an apostrophe inside a word is. */
 export function isWordCont(c: string): boolean {
-	return WORD_CONT.has(c) || isAlphaCp(c.codePointAt(0) as number);
+	return WORD_CONT.has(c) || isNonAsciiLetter(c);
 }
 
 /**
@@ -217,9 +223,14 @@ function closedRegex(src: readonly string[], start: number): { closeIndex: numbe
 	return { closeIndex, content: sawEscape ? content.replaceAll("\\/", "/") : content };
 }
 
+/** A letter or digit of ASCII: a word character on every surface. */
+export function isAsciiAlnum(c: string): boolean {
+	return (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || (c >= "A" && c <= "Z");
+}
+
 /** A word character on the Scryfall-compatible surface (`LexOptions.scryfallWords`), quotes and braces aside. */
 export function isScryfallWordCont(c: string): boolean {
-	return SCRYFALL_WORD_PUNCTUATION.has(c) || isWordCont(c);
+	return WORD_CONT.has(c) || SCRYFALL_WORD_PUNCTUATION.has(c) || isNonAsciiLetter(c);
 }
 
 /**

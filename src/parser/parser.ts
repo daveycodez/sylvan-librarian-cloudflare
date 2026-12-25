@@ -237,6 +237,43 @@ function pad2(v: bigint): string {
 	return s.length < 2 ? `0${s}` : s;
 }
 
+/**
+ * Whether `tok` is the word `and` / `or`, in any case. Asked up to three times of every word, so by
+ * length first; no character outside ASCII upper-cases to one of these letters.
+ */
+function isConnector(tok: Token, connector: "AND" | "OR"): boolean {
+	if (tok.type !== TT.WORD) return false;
+	const word = tok.value as string;
+	return word.length === connector.length && word.toUpperCase() === connector;
+}
+
+/**
+ * What the grammar makes of a bare piece, where its tokens alone say so: true for a filter, false for
+ * a value or a syntax error, null when it has to be parsed. Two shapes are answered:
+ *
+ *   `2`, `-1.5`, `1/1`, `2021-02-03`     numbers joined by single `/` and `-` are arithmetic
+ *   `2rr`, `t-rex`, `will-o-the-wisp`    words joined by single hyphens are one name word
+ *
+ * parseWordPrimary refuses a connector and starts arithmetic at a NUMERIC alias; from any other word
+ * it goes to parseHyphenatedName, which glues every hyphenated word and number behind it.
+ */
+export function bareReading(tokens: readonly Token[]): boolean | null {
+	let i = tokens[0]?.type === TT.MINUS ? 1 : 0;
+	const first = tokens[i] as Token;
+	const isWord = first.type === TT.WORD;
+	if (isWord) {
+		if (isConnector(first, "AND") || isConnector(first, "OR")) return null;
+		if (ALIAS_TO_PC.get(pyLower(first.value as string)) === PC.NUMERIC) return null;
+	} else if (first.type !== TT.NUMBER) return null;
+	for (;;) {
+		const joint = tokens[++i] as Token;
+		if (joint.type === TT.EOF) return isWord;
+		if (joint.spaceBefore || !(joint.type === TT.MINUS || (joint.type === TT.SLASH && !isWord))) return null;
+		const next = tokens[++i] as Token;
+		if (next.spaceBefore || !(next.type === TT.NUMBER || (next.type === TT.WORD && isWord))) return null;
+	}
+}
+
 /** Recursive descent parser for Scryfall query syntax. */
 export class Parser {
 	private pos = 0;
@@ -285,7 +322,7 @@ export class Parser {
 
 	parseExpr(): QueryNode {
 		const operands = [this.parseAndExpr()];
-		while (this.peek().type === TT.WORD && pyUpper(this.peek().value as string) === "OR") {
+		while (isConnector(this.peek(), "OR")) {
 			this.consume();
 			operands.push(this.parseAndExpr());
 		}
@@ -299,7 +336,7 @@ export class Parser {
 		const operands = [this.parseFactor()];
 		this.skipStraySlashes();
 		while (this.canStartFactor()) {
-			if (this.peek().type === TT.WORD && pyUpper(this.peek().value as string) === "AND") {
+			if (isConnector(this.peek(), "AND")) {
 				this.consume();
 				this.skipStraySlashes();
 			}
@@ -338,7 +375,7 @@ export class Parser {
 			return false;
 		}
 		if (tok.type === TT.WORD) {
-			return pyUpper(tok.value as string) !== "OR"; // AND is consumed inline; OR ends the and_expr
+			return !isConnector(tok, "OR"); // AND is consumed inline; OR ends the and_expr
 		}
 		if (tok.type === TT.MINUS) {
 			return tok.spaceBefore; // space before - = negation prefix; no-space = trailing arith

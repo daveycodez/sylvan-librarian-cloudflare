@@ -198,3 +198,18 @@ export function titlecase(text: string, smallFirstLast = true): string {
 	}
 	return processed.join("\n");
 }
+
+/**
+ * A lone word of ASCII letters and digits, no capital past the first character, that is neither a Mc
+ * name nor all consonants (an acronym). Every other rule above needs a space, punctuation or a second
+ * capital, or comes to a capital first letter: a small word standing alone is a first word.
+ */
+const PLAIN_TERM = /^(?![Mm]c)(?=.*[AEIOUYaeiouy\d])[A-Za-z\d][a-z\d]*$/;
+
+/**
+ * `titlecase` for the value of one search term, which is nearly always a plain word: one test instead
+ * of a dozen, and an isolate asked only for such words never builds the patterns.
+ */
+export function titlecaseTerm(value: string): string {
+	return PLAIN_TERM.test(value) ? value.charAt(0).toUpperCase() + value.slice(1) : titlecase(value);
+}

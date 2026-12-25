@@ -9,44 +9,26 @@
 import type { FilterValue } from "./nodes";
 import { PyNumber } from "./pystr";
 
+/**
+ * Each level is a concatenation of its children, which V8 keeps as a rope and writes out ONCE, when
+ * something first reads the characters — so the cost stays linear in nesting depth, and an arithmetic
+ * chain nests one level per operator. (Joining an array per level re-copied the subtree every time:
+ * ~31ms for a 1,600-term chain of 200KB.)
+ */
 export function canonicalStringify(value: FilterValue): string {
-	// One flat list of pieces, joined ONCE. Building each level's `{…}` by joining
-	// its children's strings re-copies the whole subtree per level, which is
-	// quadratic in nesting depth — and an arithmetic chain nests one level per
-	// operator (a 1,600-term chain took ~31ms here for 200KB of output).
-	const out: string[] = [];
-	write(value, out);
-	return out.join("");
-}
-
-function write(value: FilterValue, out: string[]): void {
-	if (typeof value === "string") {
-		// JSON.stringify's string escaping matches Python json.dumps(ensure_ascii=False)
-		// for all well-formed strings (control chars via \b\t\n\f\r/\u00XX, " and \).
-		out.push(JSON.stringify(value));
-		return;
-	}
-	if (value instanceof PyNumber) {
-		out.push(value.toString());
-		return;
-	}
+	// JSON.stringify's string escaping matches Python json.dumps(ensure_ascii=False)
+	// for all well-formed strings (control chars via \b\t\n\f\r/\u00XX, " and \).
+	if (typeof value === "string") return JSON.stringify(value);
+	if (value instanceof PyNumber) return value.toString();
+	let out = "";
 	if (Array.isArray(value)) {
-		out.push("[");
-		for (let i = 0; i < value.length; i++) {
-			if (i > 0) out.push(",");
-			write(value[i] as FilterValue, out);
-		}
-		out.push("]");
-		return;
+		for (const item of value) out += out === "" ? canonicalStringify(item) : `,${canonicalStringify(item)}`;
+		return `[${out}]`;
 	}
 	const record = value as unknown as Record<string, FilterValue>;
-	const keys = Object.keys(record).sort();
-	out.push("{");
-	for (let i = 0; i < keys.length; i++) {
-		const k = keys[i] as string;
-		if (i > 0) out.push(",");
-		out.push(JSON.stringify(k), ":");
-		write(record[k] as FilterValue, out);
+	for (const key of Object.keys(record).sort()) {
+		const member = `${JSON.stringify(key)}:${canonicalStringify(record[key] as FilterValue)}`;
+		out += out === "" ? member : `,${member}`;
 	}
-	out.push("}");
+	return `{${out}}`;
 }
