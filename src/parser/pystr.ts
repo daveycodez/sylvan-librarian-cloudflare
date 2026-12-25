@@ -61,12 +61,87 @@ export function fromCodePoints(cps: readonly number[]): string {
 // module for collateName/foldAccents and never test a code point's case at all.
 let reCased: RegExp | null = null;
 let reCaseIgnorable: RegExp | null = null;
-let reAlpha: RegExp | null = null;
+let reLetter: RegExp | null = null;
+let reNumber: RegExp | null = null;
+
+/** What a run of KNOWN_RUNS holds: nothing alphanumeric, numbers, letters, or cased letters. */
+const OTHER = 0;
+const NUMBER = 1;
+const LETTER = 2;
+const CASED = 3;
+
+/**
+ * What the property classes say of the characters names are written in, so that one in Japanese,
+ * Russian or Greek runs none of them: a class is ~0.3ms (node 26, local) the first time an isolate
+ * asks it about a string outside Latin-1. ASCII, Latin and its accents, Greek, Cyrillic, Hebrew, Arabic,
+ * kana, Han and Hangul, and the punctuation between their words. Every CASED letter here is also not
+ * case-ignorable. A character in no run is asked of the class, and tests/parser/titlecase.test.ts
+ * asks the class about every character that is in one.
+ */
+const KNOWN_RUNS: ReadonlyArray<readonly [from: number, to: number, kind: number]> = [
+	[0x00, 0x2f, OTHER],
+	[0x30, 0x39, NUMBER],
+	[0x3a, 0x40, OTHER],
+	[0x41, 0x5a, CASED],
+	[0x5b, 0x60, OTHER],
+	[0x61, 0x7a, CASED],
+	[0x7b, 0xa9, OTHER],
+	[0xc0, 0xd6, CASED],
+	[0xd7, 0xd7, OTHER],
+	[0xd8, 0xf6, CASED],
+	[0xf7, 0xf7, OTHER],
+	[0xf8, 0x1ba, CASED],
+	[0x1bb, 0x1bb, LETTER],
+	[0x1bc, 0x1bf, CASED],
+	[0x1c0, 0x1c3, LETTER],
+	[0x1c4, 0x24f, CASED],
+	[0x300, 0x344, OTHER],
+	[0x346, 0x36f, OTHER], // U+0345 is cased, and no letter
+	[0x388, 0x38a, CASED],
+	[0x38e, 0x3a1, CASED],
+	[0x3a3, 0x3f5, CASED],
+	[0x3f7, 0x481, CASED],
+	[0x48a, 0x52f, CASED],
+	[0x5d0, 0x5ea, LETTER],
+	[0x620, 0x64a, LETTER],
+	[0x1e00, 0x1eff, CASED],
+	[0x2010, 0x2027, OTHER],
+	[0x3000, 0x3004, OTHER],
+	[0x3005, 0x3006, LETTER],
+	[0x3008, 0x3020, OTHER],
+	[0x3041, 0x3096, LETTER],
+	[0x30a1, 0x30fa, LETTER],
+	[0x30fb, 0x30fb, OTHER],
+	[0x30fc, 0x30ff, LETTER],
+	[0x3400, 0x4dbf, LETTER],
+	[0x4e00, 0x9fff, LETTER],
+	[0xac00, 0xd7a3, LETTER],
+];
+
+function knownKind(cp: number): number | undefined {
+	let lo = 0;
+	let hi = KNOWN_RUNS.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		const run = KNOWN_RUNS[mid] as readonly [number, number, number];
+		if (cp < run[0]) hi = mid - 1;
+		else if (cp > run[1]) lo = mid + 1;
+		else return run[2];
+	}
+	return undefined;
+}
+
+function isInLetterClass(ch: string): boolean {
+	reLetter ??= /^\p{L}$/u;
+	return reLetter.test(ch);
+}
 
 /** Mirrors CPython's _PyUnicode_IsCased. */
 export function isCased(cp: number): boolean {
 	if (inRanges(CASED_ADD, cp)) return true;
 	if (inRanges(CASED_DEL, cp)) return false;
+	const kind = knownKind(cp);
+	if (kind !== undefined) return kind === CASED;
 	reCased ??= /\p{Cased}/u;
 	return reCased.test(String.fromCodePoint(cp));
 }
@@ -75,6 +150,8 @@ export function isCased(cp: number): boolean {
 export function isCaseIgnorable(cp: number): boolean {
 	if (inRanges(CASE_IGNORABLE_ADD, cp)) return true;
 	if (inRanges(CASE_IGNORABLE_DEL, cp)) return false;
+	if (cp < 0x80) return cp === 0x27 || cp === 0x2e || cp === 0x3a || cp === 0x5e || cp === 0x60; // ' . : ^ `
+	if (knownKind(cp) === CASED) return false;
 	reCaseIgnorable ??= /\p{Case_Ignorable}/u;
 	return reCaseIgnorable.test(String.fromCodePoint(cp));
 }
@@ -83,8 +160,8 @@ export function isCaseIgnorable(cp: number): boolean {
 export function isAlphaCp(cp: number): boolean {
 	if (inRanges(ALPHA_ADD, cp)) return true;
 	if (inRanges(ALPHA_DEL, cp)) return false;
-	reAlpha ??= /^\p{L}$/u;
-	return reAlpha.test(String.fromCodePoint(cp));
+	const kind = knownKind(cp);
+	return kind === undefined ? isInLetterClass(String.fromCodePoint(cp)) : kind >= LETTER;
 }
 
 /** Mirrors Python str.isalpha() for a single-character string. */
@@ -238,8 +315,20 @@ export function foldAccents(value: string): string {
 	return out;
 }
 
-/** Python's `str.isalnum()` per character: category L*, Nd, Nl or No. Built on first use. */
-let alnumRe: RegExp | null = null;
+/**
+ * Python's `str.isalnum()` for one character: category L*, Nd, Nl or No.
+ */
+export function isAlnumChar(ch: string): boolean {
+	const cp = ch.codePointAt(0) as number;
+	// Nearly every character of a name, so without the search: U+00C0 to U+024F is letters but for × and ÷.
+	if (cp < 0x80) return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+	if (cp >= 0xc0 && cp <= 0x24f) return cp !== 0xd7 && cp !== 0xf7;
+	const kind = knownKind(cp);
+	if (kind !== undefined) return kind !== OTHER;
+	if (isInLetterClass(ch)) return true;
+	reNumber ??= /^\p{N}$/u;
+	return reNumber.test(ch);
+}
 
 /**
  * Mirrors api.parsing.card_query_nodes.collate_name: every non-alphanumeric character removed.
@@ -255,11 +344,9 @@ let alnumRe: RegExp | null = null;
  * Python parser and compared byte-for-byte.
  */
 export function collateName(value: string): string {
-	alnumRe ??= /[\p{L}\p{Nd}\p{Nl}\p{No}]/u;
-	const re = alnumRe;
 	let out = "";
 	for (const ch of value) {
-		if (re.test(ch)) out += ch;
+		if (isAlnumChar(ch)) out += ch;
 	}
 	return out;
 }
