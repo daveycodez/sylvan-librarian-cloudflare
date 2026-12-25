@@ -45,7 +45,9 @@
 
 import {
 	bangIsEqualsAfter,
+	bareReading,
 	foldTypographicQuotes,
+	MAX_ARITH_CHAIN,
 	ParseError,
 	parseScryfallQuery,
 	regexPlainLiteral,
@@ -69,6 +71,7 @@ import {
 } from "../../parser/rewrite";
 import { isKnownSetCode } from "../../parser/set-dates.gen";
 import {
+	isAsciiAlnum,
 	isScryfallWordCont,
 	isUnclosedOpener,
 	isWordCont,
@@ -3494,6 +3497,11 @@ function unbalancedParens(source: string): boolean {
 	let inWord = false;
 	for (let pos = 0; pos < n; pos++) {
 		const c = src[pos] as string;
+		// Most characters: one that opens and closes nothing needs no other question.
+		if (isAsciiAlnum(c)) {
+			inWord = true;
+			continue;
+		}
 		if (c === "'" && apostropheInWord(src, pos)) continue;
 		if ((c === '"' || c === "'") && quoteIsCharacter(src, pos, inWord)) continue;
 		inWord = isScryfallWordCont(c) || (inWord && c === ",");
@@ -3557,6 +3565,11 @@ function scanPieces(source: string): Piece[] {
 		let inWord = false;
 		while (pos < n) {
 			const c = src[pos] as string;
+			if (isAsciiAlnum(c)) {
+				inWord = true;
+				pos++;
+				continue;
+			}
 			if (c === "'" && apostropheInWord(src, pos)) {
 				pos++;
 				continue;
@@ -3869,22 +3882,18 @@ const COLLATED_AWAY_RE = /[^\p{L}\p{Nd}\p{Nl}\p{No}]/gu;
 const ASCII_ALNUM_RE = /^[A-Za-z0-9]+$/;
 
 /**
- * The two bare spellings whose reading is known without a parse, which a list of thirty numbers would
- * otherwise run thirty of: numbers joined by nothing but `/` and `-` are a value or a syntax error
- * (`2`, `-1.5`, `1/1`, `2021-02-03`), and words joined by `-` one name word (`spell2`, `2rr`,
- * `will-o-the-wisp`) unless the first is a connector or an alias arithmetic could start with.
+ * What the parser reads `text` as, where its tokens say so without a parse — which a list of thirty
+ * numbers would otherwise run thirty of: a filter or not, null when it has to be asked. A piece no
+ * longer than the longest arithmetic chain cannot hold one past it, nor meet the parser's other budgets.
  */
-const NUMBERS_ONLY_RE = /^-?\d+(?:\.\d+)?(?:[/-]\d+(?:\.\d+)?)*$/;
-const HYPHENATED_WORD_RE = /^-?(\d*[A-Za-z_]\w*)(?:-\w+)*$/;
-/** Longer pieces go to the parser, whose budgets on length and arithmetic refuse some of them. */
-const KNOWN_READING_MAX_CHARS = 48;
-
-/** What the parser reads `text` as, where that needs no parse: a filter or not, null when it has to be asked. */
 export function knownReading(text: string): boolean | null {
-	if (text.length > KNOWN_READING_MAX_CHARS) return null;
-	if (NUMBERS_ONLY_RE.test(text)) return false;
-	const first = HYPHENATED_WORD_RE.exec(text)?.[1];
-	return first !== undefined && !CONNECTORS.has(first.toLowerCase()) && !bangIsEqualsAfter(first) ? true : null;
+	if (text.length > MAX_ARITH_CHAIN) return null;
+	try {
+		return bareReading(tokenize(text, SCRYFALL_LEX));
+	} catch (error) {
+		if (error instanceof LexError) return null;
+		throw error;
+	}
 }
 
 /** Whether the parser, asked, reads `text` as a filter — not as a number, an arithmetic value or a syntax error. */

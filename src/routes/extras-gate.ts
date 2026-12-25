@@ -250,27 +250,6 @@ const EXTRAS_TYPE_TRIGGERS: ReadonlySet<string> = new Set([
  */
 const VARIATION_IS_TAG = "variation";
 
-/** Whether the parse tree names `is:<tag>` anywhere — under `or`, `and` and negation alike. */
-function mentionsIsTag(node: unknown, tag: string): boolean {
-	if (!node || typeof node !== "object") return false;
-	if (Array.isArray(node)) return node.some((item) => mentionsIsTag(item, tag));
-	const n = node as { node_type?: string; kwargs?: Record<string, unknown> };
-	if (n.node_type === "CardBinaryOperatorNode") {
-		const lhs = n.kwargs?.lhs as { node_type?: string; kwargs?: Record<string, unknown> } | undefined;
-		const attr =
-			lhs?.node_type === "CardAttributeNode" ? (lhs.kwargs?.attribute_name as string | undefined) : undefined;
-		const rhs = n.kwargs?.rhs;
-		if (
-			attr === "card_is_tags" &&
-			Array.isArray(rhs) &&
-			rhs.some((v) => typeof v === "string" && v.toLowerCase() === tag)
-		) {
-			return true;
-		}
-	}
-	return Object.values(n.kwargs ?? {}).some((value) => mentionsIsTag(value, tag));
-}
-
 /**
  * Scryfall's `include_extras` AUTO-ENABLE, read off the parse tree.
  *
@@ -445,6 +424,8 @@ function walkExtrasTriggers(
 			if (original === "banned") out.forced = true;
 			if (values.includes("premodern")) out.forced = true;
 		}
+		// `is:variation` anywhere — under `or`, `and` and negation alike — opens the variations gate.
+		if (attr === "card_is_tags" && Array.isArray(rhs) && values.includes(VARIATION_IS_TAG)) out.variations = true;
 		if (attr === "card_types" || attr === "card_subtypes" || attr === "card_is_tags") {
 			// The six `t:` values are suppressed by a `-` on the leaf, and so is `is:funny`; the
 			// other value-specific `is:` triggers are not (`-is:extra`, `-is:glossy`, `-is:oversized`
@@ -565,7 +546,12 @@ function walkExtrasTriggers(
 			for (const value of values) out.sets.push(value);
 		}
 	}
-	for (const value of Object.values(n.kwargs ?? {})) walkExtrasTriggers(value, out, lowered, derived);
+	// An attribute names a column and holds nothing to look at, and neither does a plain string.
+	for (const value of Object.values(n.kwargs ?? {})) {
+		if (typeof value !== "object" || (value as { node_type?: string } | null)?.node_type === "CardAttributeNode")
+			continue;
+		walkExtrasTriggers(value, out, lowered, derived);
+	}
 }
 
 /**
@@ -734,8 +720,7 @@ export async function applyExtrasGate(
 		extrasForced = triggers.sets.some((code) => withExtras.has(code) && !quiet.includes(code));
 	}
 	const includeExtras = extrasForced || requested.includeExtras === true;
-	const includeVariations =
-		triggers.variations || mentionsIsTag(tree, VARIATION_IS_TAG) || requested.includeVariations === true;
+	const includeVariations = triggers.variations || requested.includeVariations === true;
 	return {
 		tree: withoutIsTags(tree, [
 			...(includeExtras ? [] : [EXTRA_IS_TAG]),

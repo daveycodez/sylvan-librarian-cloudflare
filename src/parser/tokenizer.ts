@@ -223,9 +223,14 @@ function closedRegex(src: readonly string[], start: number): { closeIndex: numbe
 	return { closeIndex, content: sawEscape ? content.replaceAll("\\/", "/") : content };
 }
 
+/** A letter or digit of ASCII: a word character on every surface. */
+export function isAsciiAlnum(c: string): boolean {
+	return (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || (c >= "A" && c <= "Z");
+}
+
 /** A word character on the Scryfall-compatible surface (`LexOptions.scryfallWords`), quotes and braces aside. */
 export function isScryfallWordCont(c: string): boolean {
-	return SCRYFALL_WORD_PUNCTUATION.has(c) || isWordCont(c);
+	return WORD_CONT.has(c) || SCRYFALL_WORD_PUNCTUATION.has(c) || isNonAsciiLetter(c);
 }
 
 /**

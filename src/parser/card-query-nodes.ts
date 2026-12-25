@@ -35,7 +35,7 @@ import {
 	type ValueNode,
 } from "./nodes";
 import { collateName, foldAccents, PyNumber, pyLower, pyStrip, pyStrTitle } from "./pystr";
-import { titlecase } from "./titlecase";
+import { titlecaseTerm } from "./titlecase";
 
 export { foldAccents };
 
@@ -777,7 +777,7 @@ export class CardBinaryOperatorNode extends BinaryOperatorNode {
 		}
 
 		if ((attr === "card_name" || attr === "card_artist") && this.rhs instanceof StringValueNode) {
-			const value = titlecase(this.rhs.value);
+			const value = titlecaseTerm(this.rhs.value);
 			// A BARE `name:` word is COLLATED — diacritics folded (#649) AND every
 			// non-alphanumeric character removed — because that is the string Scryfall matches a
 			// bare word against. A QUOTED value (and a plain-literal regex lowered to one) is

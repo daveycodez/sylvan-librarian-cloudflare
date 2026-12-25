@@ -39,6 +39,9 @@ function inRanges(ranges: ReadonlyArray<readonly [number, number]>, cp: number):
 	return false;
 }
 
+/** Case is one-to-one in ASCII, where JS and Python agree on it. */
+const NON_ASCII = /[\u0080-\uffff]/;
+
 /** Code points of a string (Python strings index by code point, JS by UTF-16 unit). */
 export function codePoints(s: string): number[] {
 	const out: number[] = [];
@@ -131,6 +134,7 @@ function titleCp(cp: number): string {
 
 /** Mirrors Python str.lower() (full case mappings + Final_Sigma). */
 export function pyLower(s: string): string {
+	if (!NON_ASCII.test(s)) return s.toLowerCase();
 	const cps = codePoints(s);
 	let out = "";
 	for (let i = 0; i < cps.length; i++) out += lowerCp(cps, i);
@@ -139,6 +143,7 @@ export function pyLower(s: string): string {
 
 /** Mirrors Python str.upper() (full case mappings). */
 export function pyUpper(s: string): string {
+	if (!NON_ASCII.test(s)) return s.toUpperCase();
 	let out = "";
 	for (const ch of s) out += upperCp(ch.codePointAt(0) as number);
 	return out;
@@ -168,6 +173,8 @@ export function pyCapitalize(s: string): string {
 
 /** Mirrors Python str.strip() with no arguments (Python's whitespace set, not JS trim's). */
 export function pyStrip(s: string): string {
+	// Nothing at either end to take off, as nearly always; no space is outside the BMP.
+	if (s !== "" && !PY_SPACE.has(s.charCodeAt(0)) && !PY_SPACE.has(s.charCodeAt(s.length - 1))) return s;
 	const cps = codePoints(s);
 	let start = 0;
 	let end = cps.length;

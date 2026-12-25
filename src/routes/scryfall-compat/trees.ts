@@ -140,6 +140,7 @@ export function scryfallNegations<T>(tree: T): T {
 	let nextKwargs: Node | null = null;
 	for (const key of Object.keys(kwargs)) {
 		const value = (kwargs as Node)[key];
+		if (typeof value !== "object") continue; // an operator or a column name
 		const next = scryfallNegations(value);
 		if (next === value) continue;
 		nextKwargs ??= { ...(kwargs as Node) };
