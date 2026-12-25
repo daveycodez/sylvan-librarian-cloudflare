@@ -1222,7 +1222,13 @@ export function flattenAndDeduplicateCompounds(queryIn: Query): Query {
 
 /** Apply every post-parse AST rewrite, in order. The single seam both parsers call. */
 export function rewriteQuery(queryIn: Query): Query {
-	if (!hasRewritableLeaf(queryIn.root)) return queryIn;
+	if (!hasRewritableLeaf(queryIn.root)) {
+		// What the passes would have attached: nothing, whatever an earlier rewrite of this Query left.
+		queryIn.directives = [];
+		queryIn.warnings = [];
+		queryIn.loweredRegexTerms = [];
+		return queryIn;
+	}
 	// The `is:` check reads the very leaves expandDerivedPredicates replaces, so it runs first.
 	// Strip next: a directive is not a filter, so no pass should ever see one. Both the pairs and
 	// the warnings are attached AFTER, because each pass returns a fresh Query.

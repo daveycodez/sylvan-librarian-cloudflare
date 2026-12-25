@@ -17,6 +17,7 @@ import {
 	lowerLiteralRegexes,
 	negateNotPrefix,
 	prefixGameValues,
+	rewriteQuery,
 	unsupportedIsWarnings,
 } from "../../src/parser/rewrite";
 import {
@@ -156,6 +157,18 @@ describe("rewriteQuery's early return", () => {
 			expect(parsed.expandedDerivedTerms).toEqual([]);
 		}
 		expect(skipped).toBeGreaterThan(500);
+	});
+
+	test("clears what an earlier rewrite of the same query attached, as the passes do", () => {
+		const directive = rewriteQuery(parseQuery("bolt unique:prints"));
+		expect(directive.directives).toHaveLength(1);
+		expect(rewriteQuery(directive).directives).toEqual([]);
+		const regex = rewriteQuery(parseQuery("o:/abc/"));
+		expect(regex.loweredRegexTerms).toHaveLength(1);
+		expect(rewriteQuery(regex).loweredRegexTerms).toEqual([]);
+		const plain = parseQuery("bolt");
+		plain.warnings = ["left by an earlier rewrite"];
+		expect(rewriteQuery(plain).warnings).toEqual([]);
 	});
 
 	test("is not taken for a leaf a pass reads, however deep", () => {
