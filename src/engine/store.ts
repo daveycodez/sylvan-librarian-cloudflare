@@ -157,7 +157,7 @@ interface LabelState {
 		storeKey: string;
 		done: Promise<boolean>;
 		reads: PrefetchReads;
-		grace?: ReturnType<typeof setTimeout>;
+		onColdRequest?: () => void;
 	} | null;
 	/** The last request-path load that failed, while its backoff window is open. See getEngine. */
 	lastLoadFailure: { at: number; message: string } | null;
@@ -215,6 +215,51 @@ function checkFence(fence: LoadFence | undefined): void {
 	}
 }
 
+// Resetting a DO can leave the old prepare promise in module state after its timers and
+// continuations have died. Every waiter needs a way out owned by its own request context.
+// Allow a live writer time to cancel its stream and clean up partial rows first.
+const PREFETCH_CLEANUP_MS = 100;
+const COLD_PREFETCH_GRACE_MS = 250;
+
+function waitForPrefetch(
+	state: LabelState,
+	preparing: NonNullable<LabelState["prefetching"]>,
+	forLoad = false,
+): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout>;
+	const fallback = new Promise<boolean>((resolve) => {
+		const abandon = () => {
+			if (state.prefetching === preparing) {
+				// Fence before releasing the slot. Never wait for the old context to acknowledge.
+				preparing.reads.abandoned = true;
+				state.prefetching = null;
+			}
+			resolve(false);
+		};
+		const checkIdle = () => {
+			const left = preparing.reads.idleRemaining() + PREFETCH_CLEANUP_MS;
+			if (state.prefetching !== preparing || left <= 0) abandon();
+			else timer = setTimeout(checkIdle, left);
+		};
+		checkIdle();
+		if (forLoad) {
+			// A cold caller can also join a swap that is already waiting for prepare.
+			preparing.onColdRequest = () => {
+				preparing.onColdRequest = undefined;
+				clearTimeout(timer);
+				timer = setTimeout(() => {
+					timer = setTimeout(abandon, PREFETCH_CLEANUP_MS);
+					preparing.reads.yieldToColdLoad();
+				}, COLD_PREFETCH_GRACE_MS);
+			};
+		}
+	});
+	return Promise.race([preparing.done, fallback]).finally(() => {
+		clearTimeout(timer);
+		if (forLoad) preparing.onColdRequest = undefined;
+	});
+}
+
 /**
  * Start `run` as the label's one in-flight load, bounded by the load deadline. Both starters —
  * a request (getEngine) and a publish swap (swapToStore) — go through here, so neither can wedge
@@ -229,7 +274,7 @@ function startLoad(
 	// has committed or aborted its rows. A KV fallback needs the entire load budget.
 	const preparing = state.prefetching;
 	const start = () => loadWithDeadline(label, run);
-	const loading = (preparing ? preparing.done.then(start) : start()).finally(() => {
+	const loading = (preparing ? waitForPrefetch(state, preparing, true).then(start) : start()).finally(() => {
 		if (state.loading === loading) state.loading = null;
 	});
 	state.loading = loading;
@@ -1776,17 +1821,14 @@ export async function prefetchStore(env: Env, ctx: LoadContext, manifest: StoreM
 	for (;;) {
 		const inFlight = state.prefetching;
 		if (!inFlight) break;
-		if (inFlight.storeKey === source.storeKey) return inFlight.done;
-		await inFlight.done.catch(() => false);
+		const held = await waitForPrefetch(state, inFlight);
+		if (inFlight.storeKey === source.storeKey) return held;
 	}
 	// Conversely, leave an in-flight load in sole charge of its cache writes.
 	if (state.loading) return false;
 	const reads = new PrefetchReads(loadDeadlineMs);
 	const done = prefetchOnce(env, ctx, ctx.storage, source, reads).finally(() => {
-		if (state.prefetching?.done === done) {
-			clearTimeout(state.prefetching.grace);
-			state.prefetching = null;
-		}
+		if (state.prefetching?.done === done) state.prefetching = null;
 	});
 	state.prefetching = { storeKey: source.storeKey, done, reads };
 	return done;
@@ -1830,6 +1872,7 @@ async function prefetchOnce(
 					});
 					const last = seq === chunkCount - 1;
 					remaining -= await fillCompressedChunk(storage, source.storeKey, seq, body, remaining, last, reads);
+					reads.checkActive();
 				}
 			}
 			const dropped = pruneCacheOlderThan(storage, cacheKeysOf(source), builtAt);
@@ -1840,6 +1883,7 @@ async function prefetchOnce(
 		} else {
 			dropOlderBuilds(ctx, storage, [source.storeKey], source.storeKey);
 			const rows = await fillCache(storage, source.storeKey, kvSourceStream(env, source), source.storeBytes, reads);
+			reads.checkActive();
 			const dropped = pruneCacheOlderThan(storage, [source.storeKey], builtAt);
 			console.log(
 				`${tag(ctx)}prefetched ${source.storeKey} (${rows} rows) before swapping` +
@@ -1925,8 +1969,7 @@ export async function getEngine(env: Env, ctx: LoadContext): Promise<Engine> {
 	}
 	// If the instance was lost during prepare, no store can serve this caller. Allow a nearly
 	// finished prepare 250 ms to complete, even if this request joins an already waiting swap.
-	const preparing = state.prefetching;
-	if (preparing) preparing.grace ??= setTimeout(() => preparing.reads.yieldToColdLoad(), 250);
+	state.prefetching?.onColdRequest?.();
 	return state.loading as Promise<Engine>;
 }
 

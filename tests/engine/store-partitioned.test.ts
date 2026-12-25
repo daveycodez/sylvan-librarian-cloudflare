@@ -15,7 +15,7 @@
 //     (its probe tests use query-string imports), all of which this mock
 //     re-exports unchanged.
 
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -661,16 +661,18 @@ describe("prepare/commit at the loader level", () => {
 				},
 			},
 		} as unknown as Env;
+		const swap = fakeEnv(entries);
 		store.setLoadDeadlineForTests(150);
 		try {
 			const started = Date.now();
-			expect(await store.prefetchStore(slow, ctx, manifest)).toBe(true);
-			expect(Date.now() - started).toBeGreaterThan(150);
+			const preparing = store.prefetchStore(slow, ctx, manifest);
+			const swapping = store.swapToStore(swap.env, ctx, manifest);
+			expect(await preparing).toBe(true);
+			expect(Date.now() - started).toBeGreaterThan(250);
+			expect(await swapping).toBe(true);
 		} finally {
 			store.setLoadDeadlineForTests(20_000);
 		}
-		const swap = fakeEnv(entries);
-		expect(await store.swapToStore(swap.env, ctx, manifest)).toBe(true);
 		expect(swap.chunkReads()).toHaveLength(0);
 		expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
 	});
@@ -724,6 +726,58 @@ describe("prepare/commit at the loader level", () => {
 				store.setLoadDeadlineForTests(20_000);
 			}
 		});
+	}
+
+	for (const caller of ["cold", "swap"] as const) {
+		test(`a ${caller} load escapes a reset prepare and fences its late cache access`, async () => {
+			const { entries, manifest, raw } = await publishV2("128");
+			const storage = fakeStorage();
+			const ctx = ctxFor(`engine-reset-${caller}-p0`, 0, storage);
+			const { env, chunkReads } = fakeEnv(entries);
+			const part = manifest.partitions?.[0];
+			if (!part?.store_gzip_bytes) throw new Error("missing gzip partition");
+			const bytes = entries.get(chunkKey(part.store_key, 0)) as Uint8Array;
+			let resume!: () => void;
+			const stream = new ReadableStream({
+				type: "bytes",
+				start(controller) {
+					resume = () => {
+						if (caller === "swap") return controller.error(new Error("late failure"));
+						controller.enqueue(bytes.slice());
+						controller.close();
+					};
+				},
+			});
+			// Model a dead request context: the old read never times out and interrupting
+			// it cannot resume its continuation. Only the waiting load's timer still works.
+			const wait = spyOn(cache.PrefetchReads.prototype, "wait").mockImplementation((read) => read);
+			const interrupt = spyOn(cache.PrefetchReads.prototype, "yieldToColdLoad");
+			store.setLoadDeadlineForTests(caller === "cold" ? 3000 : 150);
+			try {
+				const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
+				const preparing = store.prefetchStore(stalled, ctx, manifest);
+				await Bun.sleep(0);
+				expect(stream.locked).toBe(true);
+				const load = caller === "cold" ? store.getEngine(env, ctx) : store.swapToStore(env, ctx, manifest);
+				await Promise.all([load, store.settleInFlightLoad(ctx.label)]);
+				expect(interrupt).toHaveBeenCalledTimes(caller === "cold" ? 1 : 0);
+				expect(chunkReads()).toHaveLength(1);
+				expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+				expect(stream.locked).toBe(true);
+
+				// Neither a late successful read nor a late abort may touch the replacement rows.
+				const sql = spyOn(storage.sql, "exec");
+				resume();
+				expect(await preparing).toBe(false);
+				expect(sql).not.toHaveBeenCalled();
+				sql.mockRestore();
+				expect(cache.isCompressedCached(storage, part.store_key, 1, part.store_gzip_bytes)).toBe(true);
+			} finally {
+				wait.mockRestore();
+				interrupt.mockRestore();
+				store.setLoadDeadlineForTests(20_000);
+			}
+		}, 2000);
 	}
 
 	test("a GET that outlives prepare is cancelled when its body arrives after fallback", async () => {

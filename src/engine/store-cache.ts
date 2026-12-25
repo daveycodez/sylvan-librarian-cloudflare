@@ -303,12 +303,23 @@ export function cacheWriter(storage: ArchiveCacheStorage, key: string, expectedB
 /**
  * Prepare does one GET or stream read at a time. Give each its own idle budget so a large
  * archive keeps making progress without a wall-clock cutoff. A cold request can interrupt
- * the current wait, but still waits for the writer to abort before touching the same rows.
+ * the current wait. If a reset killed that continuation, the waiter fences the writer instead.
  */
 export class PrefetchReads {
 	private interrupt?: (error: Error) => void;
+	private lastProgress = Date.now();
+	abandoned = false;
 
 	constructor(private readonly idleMs: number) {}
+
+	/** The waiter checks this on its own clock, independently of the reader's timer. */
+	idleRemaining(): number {
+		return this.lastProgress + this.idleMs - Date.now();
+	}
+
+	checkActive(): void {
+		if (this.abandoned) throw new Error("archive prefetch abandoned");
+	}
 
 	async wait<T>(operation: Promise<T>): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -317,7 +328,10 @@ export class PrefetchReads {
 			timer = setTimeout(() => reject(new Error("archive prefetch stalled")), this.idleMs);
 		});
 		try {
-			return await Promise.race([operation, stalled]);
+			const result = await Promise.race([operation, stalled]);
+			this.checkActive();
+			this.lastProgress = Date.now();
+			return result;
 		} finally {
 			clearTimeout(timer);
 			this.interrupt = undefined;
@@ -348,12 +362,14 @@ export async function fillCache(
 	try {
 		for (;;) {
 			const { done, value } = await (reads ? reads.wait(reader.read()) : reader.read());
+			reads?.checkActive();
 			if (done) break;
 			writer.write(value);
 		}
 	} catch (err) {
 		void reader.cancel().catch(() => {});
-		writer.abort();
+		// Abort deletes rows by key. A replacement load may already own them.
+		if (!reads?.abandoned) writer.abort();
 		throw err;
 	} finally {
 		reader.releaseLock();
@@ -541,12 +557,14 @@ export async function fillCompressedChunk(
 	const reader = body.getReader({ mode: "byob" });
 	let writer: CacheWriter | undefined;
 	try {
+		reads?.checkActive();
 		writer = cacheWriter(storage, key, last ? remaining : null);
 		let buffer = new Uint8Array(256 * 1024);
 		let seen = 0;
 		for (;;) {
 			const read = reader.read(buffer);
 			const { done, value } = await (reads ? reads.wait(read) : read);
+			reads?.checkActive();
 			if (done) break;
 			seen += value.byteLength;
 			if (seen > remaining) throw new Error(`compressed cache chunk ${key} exceeds the archive length`);
@@ -558,7 +576,7 @@ export async function fillCompressedChunk(
 	} catch (err) {
 		// A stalled upstream must not delay cleanup or block the commit fallback.
 		void reader.cancel().catch(() => {});
-		writer?.abort();
+		if (!reads?.abandoned) writer?.abort();
 		throw err;
 	} finally {
 		reader.releaseLock();
