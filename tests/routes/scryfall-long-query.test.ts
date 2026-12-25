@@ -159,7 +159,7 @@ describe("rewriteQuery's early return", () => {
 		expect(skipped).toBeGreaterThan(500);
 	});
 
-	test("clears what an earlier rewrite of the same query attached, as the passes do", () => {
+	test("clears or keeps what an earlier rewrite of the same query attached, as the passes do", () => {
 		const directive = rewriteQuery(parseQuery("bolt unique:prints"));
 		expect(directive.directives).toHaveLength(1);
 		expect(rewriteQuery(directive).directives).toEqual([]);
@@ -169,6 +169,12 @@ describe("rewriteQuery's early return", () => {
 		const plain = parseQuery("bolt");
 		plain.warnings = ["left by an earlier rewrite"];
 		expect(rewriteQuery(plain).warnings).toEqual([]);
+		// The one record the passes carry over: the extras gate reads which terms `is:split` stood for.
+		const derived = rewriteQuery(parseQuery("is:split"));
+		const expanded = derived.expandedDerivedTerms;
+		expect(expanded).toHaveLength(1);
+		expect(hasRewritableLeaf(derived.root)).toBe(false);
+		expect(rewriteQuery(derived).expandedDerivedTerms).toBe(expanded);
 	});
 
 	test("is not taken for a leaf a pass reads, however deep", () => {
