@@ -1,12 +1,14 @@
 /**
- * titlecase() against CPython, and its ASCII patterns against its Unicode ones.
+ * titlecase() against CPython, and against patterns that spell Python's Unicode classes out.
  *
- * ASCII text takes a second set of patterns that costs V8 ~3ms less to build
- * (src/parser/titlecase.ts). The two sets have to be the same function on that text.
+ * Its own patterns are ASCII and read a stand-in for the text, which costs V8 ~3.5ms less on the
+ * first accented name (src/parser/titlecase.ts). The two have to be the same function.
  */
 
 import { describe, expect, test } from "bun:test";
+import { collateName, isAlnumChar } from "../../src/parser/pystr";
 import { titlecase } from "../../src/parser/titlecase";
+import { referenceTitlecase } from "./titlecase-reference";
 
 /** [input, titlecase(input)] from CPython 3.13, titlecase 2.4.1, no `regex` package installed. */
 const PYTHON: ReadonlyArray<readonly [string, string]> = [
@@ -107,38 +109,116 @@ const PYTHON: ReadonlyArray<readonly [string, string]> = [
 	["𐐨a", "𐐀a"],
 	["1² the", "1² The"],
 	["éa the", "Éa The"],
+	["mcé", "Mcé"],
+	["mcéa", "McÉa"],
+	["mc𝒜", "Mc𝒜"],
+	["mc𝒜b", "Mc𝒜b"],
+	["Mc“the", "Mc“The"],
+	["MC𐐨X", "Mc𐐀X"],
+	["d'𐐨a", "d'𐐀a"],
+	["l‘été", "l‘Été"],
+	["o'été's", "O'Été's"],
+	["é.é", "é.é"],
+	["𐐨.a", "𐐨.A"],
+	["a.𐐨", "A.𐐨"],
+	["𐐨", "𐐀"],
+	["“𐐨the”", "“𐐀the”"],
+	["𝒜 the 𝒜", "𝒜 the 𝒜"],
+	["the😀", "The😀"],
+	["😀the", "😀The"],
+	["of 😀 the", "Of 😀 The"],
+	["е\u0301the", "Е\u0301The"],
+	["e\u0301clair of the", "E\u0301clair of The"],
+	["the\u0301 x", "The\u0301 X"],
+	["x of\u0301", "X Of\u0301"],
+	["a\u0301.b", "A\u0301.b"],
+	["K the", "K The"],
+	["mr\u017f x", "Mr\u017f X"],
+	["of a\u017f", "Of A\u017f"],
+	["k\u017f\u017f", "KSS"],
+	["BK\u017f", "BK\u017f"],
+	["\u017f the", "S The"],
+	["ÉCLAIR OF THE", "Éclair of The"],
+	["ÉCLAIR U.S. V. THE", "Éclair U.S. V. The"],
+	["İSTANBUL OF THE", "İstanbul of The"],
+	["ΟΔΟΣ THE ΣΑΣ", "Οδος the Σας"],
+	["ⅷ the", "Ⅷ The"],
+	["ⓐ the", "ⓐ The"],
+	["v. é", "V. É"],
+	["é v.", "É V."],
+	["é vs. the", "É vs. The"],
+	["via/é-the", "Via/É-The"],
+	["é-mcdonald/of-é", "É-McDonald/of-É"],
+	["—the—", "—The—"],
+	["é: the é", "É: The É"],
+	["é — of é", "É — Of É"],
+	["dr é", "Dr É"],
+	["mrs. é", "Mrs. É"],
+	["é\u2028the", "É\u2028The"],
+	["é\u00a0of", "É\u00a0Of"],
+	["é\nthe of", "É\nThe Of"],
+	["THE É\nof", "The É\nOf"],
+	["the٣", "The٣"],
+	["٣the", "٣the"],
+	["ªthe", "ªthe"],
+	["×the", "×The"],
+	["a×b", "A×b"],
+	["稲妻 of", "稲妻 Of"],
+	["the稲妻", "The稲妻"],
+	["of/稲妻-the", "Of/稲妻-The"],
+	["ﬁre of", "FIre Of"],
+	["ǆungla and", "Ǆungla And"],
+	["ŉ of", "ʼN Of"],
 ];
 
-/**
- * Lines are cased one by one, but the pattern set is chosen from the whole text: an accented
- * second line makes the Unicode set answer for an ASCII first line.
- */
-function throughUnicode(line: string): string {
-	const cased = titlecase(`${line}\né`);
-	expect(cased.endsWith("\nÉ")).toBe(true);
-	return cased.slice(0, -2);
+/** The texts of `texts` that titlecase() and the reference answer differently, with either ending. */
+function differences(texts: Iterable<string>): string[] {
+	const different: string[] = [];
+	for (const s of texts) {
+		if (titlecase(s) !== referenceTitlecase(s) || titlecase(s, false) !== referenceTitlecase(s, false)) {
+			different.push(s);
+		}
+	}
+	return different;
+}
+
+/** Each way a pattern can meet a character: alone, at either edge of a small word, after Mc, ... */
+function around(c: string): string[] {
+	return [
+		c,
+		`${c}the`,
+		`the${c}`,
+		`of ${c}the${c}`,
+		`mc${c}`,
+		`MC${c}of`,
+		`d'${c}`,
+		`o'${c}s's`,
+		`x${c}y`,
+		`${c}.b`,
+		`A.${c}`,
+		`BC${c}`,
+		`${c}-an/${c}`,
+	];
 }
 
 /**
- * Runs `use` on a copy of the module that has built no patterns yet, with every `new RegExp` it
- * makes recorded. The callers are `test.serial`: they replace a global. A new query string each time, because bun keeps the module of one it has seen.
+ * Runs `use` on a copy of the module that has built no patterns yet, and records every pattern that
+ * is executed meanwhile: a class costs nothing until its pattern first runs. The callers are
+ * `test.serial`, because they replace a global. A new query string each time, because bun keeps the
+ * module of one it has seen.
  */
-async function withFreshModule(
-	use: (fresh: typeof titlecase, built: ReadonlyArray<{ source: string; flags: string }>) => void,
-): Promise<void> {
-	const built: { source: string; flags: string }[] = [];
-	const RealRegExp = globalThis.RegExp;
-	globalThis.RegExp = new Proxy(RealRegExp, {
-		construct(target, args) {
-			built.push({ source: String(args[0]), flags: String(args[1] ?? "") });
-			return Reflect.construct(target, args);
-		},
-	});
+async function withFreshModule(use: (fresh: typeof titlecase, executed: ReadonlySet<RegExp>) => void): Promise<void> {
+	const executed = new Set<RegExp>();
+	const realExec = RegExp.prototype.exec;
+	RegExp.prototype.exec = function (this: RegExp, text: string) {
+		executed.add(this);
+		return realExec.call(this, text);
+	};
 	try {
 		const path = `../../src/parser/titlecase.ts?fresh=${crypto.randomUUID()}`;
-		use(((await import(path)) as { titlecase: typeof titlecase }).titlecase, built);
+		use(((await import(path)) as { titlecase: typeof titlecase }).titlecase, executed);
 	} finally {
-		globalThis.RegExp = RealRegExp;
+		RegExp.prototype.exec = realExec;
 	}
 }
 
@@ -147,23 +227,53 @@ describe("titlecase", () => {
 		for (const cases of [PYTHON, PYTHON.toReversed(), PYTHON]) {
 			for (const [input, expected] of cases) expect([input, titlecase(input)]).toEqual([input, expected]);
 		}
+		for (const [input, expected] of PYTHON) expect([input, referenceTitlecase(input)]).toEqual([input, expected]);
 	});
 
-	test("the ASCII and Unicode patterns agree on every ASCII pair, and on every three of a chosen alphabet", () => {
+	test("answers what the reference does on every ASCII pair, and on every three of a chosen alphabet", () => {
+		const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
 		const alphabet = [..."aoOdMcrstvB1_ -./'!?:"];
-		const different: string[] = [];
-		const check = (s: string) => {
-			if (titlecase(s) !== throughUnicode(s)) different.push(s);
-		};
-		// No line breaks: throughUnicode() reads one line. Python's cases cover those.
-		const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).filter((c) => !/[\r\n]/.test(c));
-		for (const a of ascii) for (const b of ascii) check(a + b);
-		for (const a of alphabet) {
-			for (const b of alphabet) {
-				for (const c of alphabet) check(a + b + c);
-			}
+		expect(differences(ascii.flatMap((a) => ascii.map((b) => a + b)))).toEqual([]);
+		expect(differences(ascii.flatMap(around))).toEqual([]);
+		expect(differences(alphabet.flatMap((a) => alphabet.flatMap((b) => alphabet.map((c) => a + b + c))))).toEqual([]);
+	});
+
+	test("answers what the reference does on every three of a mixed alphabet", () => {
+		// Accented, combining, caseless, astral, a lone surrogate, marks of PUNCT, a sigma, and the
+		// three characters case folding moves: ſ, the Kelvin sign, the combining iota.
+		const single = "aMcdvs. -'éßΣ日𐐨😀“‘—";
+		const alphabet = [...single, "of", "the", "\u0301", "\u017f", "\u212a", "\u0345", "\ud801"];
+		expect(differences(alphabet.flatMap((a) => alphabet.flatMap((b) => alphabet.map((c) => a + b + c))))).toEqual([]);
+	});
+
+	test("answers what the reference does beside characters of every script", () => {
+		const cps: number[] = [];
+		for (let cp = 0x80; cp < 0x3100; cp++) cps.push(cp);
+		for (let cp = 0x3100; cp < 0x110000; cp += 89) cps.push(cp);
+		expect(differences(cps.flatMap((cp) => around(String.fromCodePoint(cp))))).toEqual([]);
+	});
+
+	test("only ſ, the Kelvin sign and the combining iota fold into what a pattern spells", () => {
+		const word = /[\p{L}\p{N}_]/u;
+		const foldedWord = /[\p{L}\p{N}_]/iu;
+		const foldedAscii = /[a-z]/iu;
+		const found: number[] = [];
+		for (let cp = 0x80; cp < 0x110000; cp++) {
+			const ch = String.fromCodePoint(cp);
+			if (word.test(ch) !== foldedWord.test(ch) || foldedAscii.test(ch)) found.push(cp);
+		}
+		expect(found).toEqual([0x017f, 0x0345, 0x212a]);
+	});
+
+	test("isAlnumChar is the property class on every code point", () => {
+		const alnum = /[\p{L}\p{Nd}\p{Nl}\p{No}]/u;
+		const different: number[] = [];
+		for (let cp = 0; cp < 0x110000; cp++) {
+			const ch = String.fromCodePoint(cp);
+			if (isAlnumChar(ch) !== alnum.test(ch)) different.push(cp);
 		}
 		expect(different).toEqual([]);
+		expect(collateName("Lim-Dûl's 2× 火_𐐨 😀Vault")).toBe("LimDûls2火𐐨Vault");
 	});
 
 	test("smallFirstLast = false leaves a small word at either end small", () => {
@@ -171,45 +281,22 @@ describe("titlecase", () => {
 		expect(titlecase("the é", false)).toBe("the É");
 	});
 
-	test("the ASCII and Unicode patterns agree on every ASCII character beside a word", () => {
-		const different: string[] = [];
-		for (let i = 0; i < 128; i++) {
-			const c = String.fromCharCode(i);
-			// A line break would move the word to a line of its own; Python's cases cover those.
-			if (c === "\n" || c === "\r") continue;
-			for (const s of [`${c}the`, `the${c}`, `x${c}y`, `of ${c}the${c}`, `mc${c}of`, `o'${c}s`, `A.${c}`]) {
-				if (titlecase(s) !== throughUnicode(s)) different.push(s);
-			}
-		}
-		expect(different).toEqual([]);
-	});
-
-	test.serial("importing the module builds nothing, and ASCII text never builds a Unicode class", async () => {
-		await withFreshModule((fresh, built) => {
-			expect(built).toEqual([]);
+	test.serial("importing the module runs no pattern, and an accented Latin name no Unicode class", async () => {
+		await withFreshModule((fresh, executed) => {
+			expect(executed.size).toBe(0);
 			expect(fresh("mcdonald of the-end")).toBe("McDonald of the-End");
-			const ascii = built.length;
-			expect(ascii).toBeGreaterThan(0);
-			expect(built.filter((pattern) => pattern.source.includes("\\p{"))).toEqual([]);
-			expect(fresh("lightning bolt")).toBe("Lightning Bolt");
-			expect(built.length).toBe(ascii);
-			expect(fresh("lim-dûl")).toBe("Lim-Dûl");
-			expect(built.some((pattern) => pattern.source.includes("\\p{"))).toBe(true);
+			expect(fresh("éclair of lim-dûl's mcévoy")).toBe("Éclair of Lim-Dûl's McÉvoy");
+			// More than its patterns run; that they are among them shows literals are recorded too.
+			expect([...executed].some((pattern) => pattern.source === "\\w[.]\\w")).toBe(true);
+			expect([...executed].filter((pattern) => pattern.unicode)).toEqual([]);
 		});
 	});
 
-	// One text for each place titlecase() calls itself on a piece that is ASCII alone.
-	for (const [text, cased] of [
-		["é-end", "É-End"],
-		["é/end", "É/End"],
-		["é mcdonald", "É McDonald"],
-	] as const) {
-		test.serial(`the ASCII piece of ${text} keeps the Unicode patterns of the whole`, async () => {
-			await withFreshModule((fresh, built) => {
-				expect(fresh(text)).toBe(cased);
-				expect(built.length).toBeGreaterThan(0);
-				expect(built.filter((pattern) => !pattern.flags.includes("u"))).toEqual([]);
-			});
+	test.serial("a name in any script runs the lexer's class of letters, and no other", async () => {
+		await withFreshModule((fresh, executed) => {
+			expect(fresh("the 稲妻/mc𐐨x of жук")).toBe("The 稲妻/Mc𐐀x of Жук");
+			const unicode = [...executed].filter((pattern) => pattern.unicode);
+			expect(unicode.map(String)).toEqual(["/^\\p{L}$/u"]);
 		});
-	}
+	});
 });

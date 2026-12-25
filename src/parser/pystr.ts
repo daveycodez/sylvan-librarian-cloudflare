@@ -61,7 +61,13 @@ export function fromCodePoints(cps: readonly number[]): string {
 // module for collateName/foldAccents and never test a code point's case at all.
 let reCased: RegExp | null = null;
 let reCaseIgnorable: RegExp | null = null;
-let reAlpha: RegExp | null = null;
+let reLetter: RegExp | null = null;
+let reNumber: RegExp | null = null;
+
+function isLetter(ch: string): boolean {
+	reLetter ??= /^\p{L}$/u;
+	return reLetter.test(ch);
+}
 
 /** Mirrors CPython's _PyUnicode_IsCased. */
 export function isCased(cp: number): boolean {
@@ -83,8 +89,7 @@ export function isCaseIgnorable(cp: number): boolean {
 export function isAlphaCp(cp: number): boolean {
 	if (inRanges(ALPHA_ADD, cp)) return true;
 	if (inRanges(ALPHA_DEL, cp)) return false;
-	reAlpha ??= /^\p{L}$/u;
-	return reAlpha.test(String.fromCodePoint(cp));
+	return isLetter(String.fromCodePoint(cp));
 }
 
 /** Mirrors Python str.isalpha() for a single-character string. */
@@ -238,8 +243,23 @@ export function foldAccents(value: string): string {
 	return out;
 }
 
-/** Python's `str.isalnum()` per character: category L*, Nd, Nl or No. Built on first use. */
-let alnumRe: RegExp | null = null;
+/**
+ * Python's `str.isalnum()` for one character: category L*, Nd, Nl or No.
+ *
+ * ASCII and accented Latin are answered without a property class: they are nearly every character of
+ * a card or artist name, and U+00C0 to U+024F is letters but for × and ÷. Past them, the letters are
+ * the class the lexer has already asked about the same text (isAlphaCp), because V8 builds each
+ * class through ICU when it first runs: one of letters AND numbers was another ~0.6ms (node 26,
+ * local) on an isolate's first name in Japanese or Cyrillic.
+ */
+export function isAlnumChar(ch: string): boolean {
+	const cp = ch.codePointAt(0) as number;
+	if (cp < 0x80) return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+	if (cp >= 0xc0 && cp <= 0x24f) return cp !== 0xd7 && cp !== 0xf7;
+	if (isLetter(ch)) return true;
+	reNumber ??= /^\p{N}$/u;
+	return reNumber.test(ch);
+}
 
 /**
  * Mirrors api.parsing.card_query_nodes.collate_name: every non-alphanumeric character removed.
@@ -255,11 +275,9 @@ let alnumRe: RegExp | null = null;
  * Python parser and compared byte-for-byte.
  */
 export function collateName(value: string): string {
-	alnumRe ??= /[\p{L}\p{Nd}\p{Nl}\p{No}]/u;
-	const re = alnumRe;
 	let out = "";
 	for (const ch of value) {
-		if (re.test(ch)) out += ch;
+		if (isAlnumChar(ch)) out += ch;
 	}
 	return out;
 }
