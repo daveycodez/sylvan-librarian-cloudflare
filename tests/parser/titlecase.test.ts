@@ -211,11 +211,21 @@ function around(c: string): string[] {
 
 /**
  * Runs `use` on a copy of the module that has built no patterns yet, and records every pattern that
- * is executed meanwhile: a class costs nothing until its pattern first runs. The callers are
- * `test.serial`, because they replace a global. A new query string each time, because bun keeps the
- * module of one it has seen.
+ * is executed meanwhile, as a class costs nothing until its pattern first runs, and the source of
+ * every `new RegExp`. The callers are `test.serial`, because they replace globals. A new query string
+ * each time, because bun keeps the module of one it has seen.
  */
-async function withFreshModule(use: (fresh: typeof titlecase, executed: ReadonlySet<RegExp>) => void): Promise<void> {
+async function withFreshModule(
+	use: (fresh: typeof titlecase, executed: ReadonlySet<RegExp>, built: readonly string[]) => void,
+): Promise<void> {
+	const built: string[] = [];
+	const RealRegExp = globalThis.RegExp;
+	globalThis.RegExp = new Proxy(RealRegExp, {
+		construct(target, args) {
+			built.push(String(args[0]));
+			return Reflect.construct(target, args);
+		},
+	});
 	const executed = new Set<RegExp>();
 	const realExec = RegExp.prototype.exec;
 	RegExp.prototype.exec = function (this: RegExp, text: string) {
@@ -224,8 +234,9 @@ async function withFreshModule(use: (fresh: typeof titlecase, executed: Readonly
 	};
 	try {
 		const path = `../../src/parser/titlecase.ts?fresh=${crypto.randomUUID()}`;
-		use(((await import(path)) as { titlecase: typeof titlecase }).titlecase, executed);
+		use(((await import(path)) as { titlecase: typeof titlecase }).titlecase, executed, built);
 	} finally {
+		globalThis.RegExp = RealRegExp;
 		RegExp.prototype.exec = realExec;
 	}
 }
@@ -354,6 +365,23 @@ describe("titlecase", () => {
 		expect(titlecase("the", false)).toBe("the");
 		expect(titlecase("the é", false)).toBe("the É");
 	});
+
+	test.serial(
+		"importing the module builds no pattern, and the first text builds them for every later one",
+		async () => {
+			await withFreshModule((fresh, _executed, built) => {
+				expect(built).toEqual([]);
+				expect(fresh("lightning bolt")).toBe("Lightning Bolt");
+				const first = [...built];
+				expect(first.length).toBeGreaterThan(0);
+				expect(new Set(first).size).toBe(first.length);
+				// Every way a call reaches the patterns again: Mc, a slash, a hyphen, all capitals, other scripts.
+				for (const text of ["mcdonald", "fire/ice of the-end", "SWORD OF THE AGES", "éclair", "稲妻", "mc𐐨x"])
+					fresh(text);
+				expect(built).toEqual(first);
+			});
+		},
+	);
 
 	test.serial("importing the module runs no pattern, and an accented Latin name no Unicode class", async () => {
 		await withFreshModule((fresh, executed) => {
