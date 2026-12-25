@@ -15,7 +15,7 @@
 //     (its probe tests use query-string imports), all of which this mock
 //     re-exports unchanged.
 
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -37,6 +37,7 @@ const MANIFEST_READ = formatManifestKey();
 // ── The wasm fake: one instance per label, like the real shim ─────────────────
 
 interface FakeInstance {
+	lastEncodedFrame?: Uint8Array;
 	staged: Uint8Array[];
 	expected: number;
 	loaded: Uint8Array | null;
@@ -138,7 +139,8 @@ function handleFor(label: string) {
 			const bytes = inst.loaded;
 			if (!bytes || index * FAKE_LZ4_BLOCK >= bytes.length) return new Uint8Array(0);
 			const body = bytes.subarray(index * FAKE_LZ4_BLOCK, (index + 1) * FAKE_LZ4_BLOCK);
-			return Uint8Array.from([0x4c, body.length, sum8(body), ...body]);
+			inst.lastEncodedFrame = Uint8Array.from([0x4c, body.length, sum8(body), ...body]);
+			return inst.lastEncodedFrame;
 		},
 		unload_store() {
 			inst.loaded = null;
@@ -262,6 +264,15 @@ function fakeEnv(entries: Map<string, Uint8Array | string>, putFailures = 0) {
 				reads.push(key);
 				const value = entries.get(key);
 				if (value === undefined) return null;
+				if (opts?.type === "stream") {
+					return new ReadableStream({
+						type: "bytes",
+						start(controller) {
+							controller.enqueue((value as Uint8Array).slice());
+							controller.close();
+						},
+					});
+				}
 				if (opts?.type === "arrayBuffer") {
 					const bytes = value as Uint8Array;
 					const buf = new ArrayBuffer(bytes.byteLength);
@@ -286,6 +297,7 @@ function fakeEnv(entries: Map<string, Uint8Array | string>, putFailures = 0) {
  * at once, and the most cached bytes. Updated on every row insert and delete.
  */
 interface CacheMeter {
+	lastBlobRead?: Uint8Array;
 	peakBuilds: number;
 	peakBytes: number;
 	resetPeak(): void;
@@ -343,7 +355,9 @@ function fakeStorage(): ArchiveCacheStorage {
 			}
 			if (q.startsWith("SELECT bytes")) {
 				const one = rows.get(b[0] as string)?.get(b[1] as number);
-				return out(one ? [{ bytes: one }] : []);
+				// SQLite returns a fresh result buffer, independent of the stored bytes.
+				meter.lastBlobRead = one?.slice();
+				return out(one ? [{ bytes: meter.lastBlobRead }] : []);
 			}
 			if (q.startsWith("SELECT archive_key")) {
 				return out([...meta.keys()].map((archive_key) => ({ archive_key })));
@@ -362,7 +376,7 @@ function fakeStorage(): ArchiveCacheStorage {
 					rows.set(b[0] as string, list);
 				}
 				if (list.has(b[1] as number)) throw new Error("UNIQUE constraint failed");
-				list.set(b[1] as number, new Uint8Array(b[2] as ArrayBuffer));
+				list.set(b[1] as number, new Uint8Array(b[2] as ArrayBuffer).slice());
 				return out([]);
 			}
 			if (q.startsWith("DELETE FROM archive_cache_meta")) {
@@ -401,12 +415,15 @@ function rawArchive(marker: number): Uint8Array {
 	return bytes;
 }
 
-async function publishV2(builtAt = "100"): Promise<{
+async function publishV2(
+	builtAt = "100",
+	marker = 7,
+): Promise<{
 	entries: Map<string, Uint8Array | string>;
 	manifest: StoreManifest;
 	raw: Uint8Array[];
 }> {
-	const raw = [rawArchive(7), rawArchive(9)];
+	const raw = [rawArchive(marker), rawArchive(9)];
 	const gz = await Promise.all(raw.map((r) => gzipBytes(r)));
 	const partitions = raw.map((r, k) => ({
 		store_key: `card-store-v1-${builtAt}-p${k}.store`,
@@ -608,6 +625,337 @@ describe("prepare/commit at the loader level", () => {
 		expect(instanceFor("engine-prep-p1").loaded ?? null).toBeNull();
 	});
 
+	test("a swap racing prepare waits for its stream while requests still see the old store", async () => {
+		const old = await publishV2("122");
+		const fresh = await publishV2("123");
+		const ctx = ctxFor("engine-stream-race-p0", 0, fakeStorage());
+		const warm = await store.getEngine(fakeEnv(old.entries).env, ctx);
+		const { env, chunkReads } = fakeEnv(fresh.entries);
+		const preparing = store.prefetchStore(env, ctx, fresh.manifest);
+		expect(await store.getEngine(env, ctx)).toBe(warm);
+		const swapping = store.swapToStore(env, ctx, fresh.manifest);
+		expect(await preparing).toBe(true);
+		expect(await swapping).toBe(true);
+		expect(chunkReads()).toHaveLength(1);
+		expect(store.tryGetLoadedEngine(ctx.label)).not.toBe(warm);
+	});
+
+	test("prepare keeps a slow stream that progresses beyond the idle deadline", async () => {
+		const { entries, manifest, raw } = await publishV2("124");
+		const ctx = ctxFor("engine-stream-slow-p0", 0, fakeStorage());
+		const part = manifest.partitions?.[0];
+		if (!part) throw new Error("missing partition");
+		const bytes = entries.get(chunkKey(part.store_key, 0)) as Uint8Array;
+		let at = 0;
+		const stream = new ReadableStream({
+			type: "bytes",
+			async pull(controller) {
+				await Bun.sleep(40);
+				controller.enqueue(bytes.slice(at, at + 4));
+				at += 4;
+				if (at >= bytes.length) controller.close();
+			},
+		});
+		const slow = {
+			STORE_KV: {
+				async get() {
+					await Bun.sleep(80);
+					return stream;
+				},
+			},
+		} as unknown as Env;
+		const swap = fakeEnv(entries);
+		store.setLoadDeadlineForTests(150);
+		try {
+			const started = Date.now();
+			const preparing = store.prefetchStore(slow, ctx, manifest);
+			const swapping = store.swapToStore(swap.env, ctx, manifest);
+			expect(await preparing).toBe(true);
+			expect(Date.now() - started).toBeGreaterThan(250);
+			expect(await swapping).toBe(true);
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+		expect(swap.chunkReads()).toHaveLength(0);
+		expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+	});
+
+	for (const caller of ["swap", "cold request", "cold request joining a swap"] as const) {
+		test(`a ${caller} gets a fresh KV deadline after a stalled prepare`, async () => {
+			const old = await publishV2("124");
+			const { entries, manifest, raw } = await publishV2("125");
+			const ctx = ctxFor(`engine-stream-stall-${caller.replaceAll(" ", "-")}-p0`, 0, fakeStorage());
+			await store.getEngine(fakeEnv(old.entries).env, ctx);
+			let cancelled = false;
+			const stream = new ReadableStream({
+				type: "bytes",
+				cancel() {
+					cancelled = true;
+				},
+			});
+			const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
+			const { env, chunkReads } = fakeEnv(entries);
+			const kv = env.STORE_KV as unknown as { get: (key: string, opts?: { type?: string }) => Promise<unknown> };
+			const get = kv.get.bind(kv);
+			kv.get = async (key, opts) => {
+				if (opts?.type === "arrayBuffer") {
+					expect(cancelled).toBe(true);
+					await Bun.sleep(70);
+				}
+				return get(key, opts);
+			};
+			// The swap alone should wait out the idle limit and still have time to load.
+			// A caller without a live instance should take over well before the idle limit.
+			store.setLoadDeadlineForTests(caller === "swap" ? 150 : 3000);
+			try {
+				const preparing = store.prefetchStore(stalled, ctx, manifest);
+				await Bun.sleep(10);
+				expect(stream.locked).toBe(true);
+				const swapping = caller === "cold request" ? undefined : store.swapToStore(env, ctx, manifest);
+				if (caller !== "swap") {
+					const inst = instanceFor(ctx.label);
+					inst.generation += 1;
+					inst.loaded = null;
+					const started = Date.now();
+					await Promise.all([store.getEngine(env, ctx), store.getEngine(env, ctx)]);
+					expect(Date.now() - started).toBeLessThan(2000);
+				}
+				if (swapping) expect(await swapping).toBe(true);
+				expect(await preparing).toBe(false);
+				expect(cancelled).toBe(true);
+				expect(chunkReads()).toHaveLength(1);
+				expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+			} finally {
+				store.setLoadDeadlineForTests(20_000);
+			}
+		});
+	}
+
+	for (const caller of ["cold", "swap"] as const) {
+		test(`a ${caller} load escapes a reset prepare and fences its late cache access`, async () => {
+			const { entries, manifest, raw } = await publishV2("128");
+			const storage = fakeStorage();
+			const ctx = ctxFor(`engine-reset-${caller}-p0`, 0, storage);
+			const { env, chunkReads } = fakeEnv(entries);
+			const part = manifest.partitions?.[0];
+			if (!part?.store_gzip_bytes) throw new Error("missing gzip partition");
+			const bytes = entries.get(chunkKey(part.store_key, 0)) as Uint8Array;
+			let resume!: () => void;
+			const stream = new ReadableStream({
+				type: "bytes",
+				start(controller) {
+					resume = () => {
+						if (caller === "swap") return controller.error(new Error("late failure"));
+						controller.enqueue(bytes.slice());
+						controller.close();
+					};
+				},
+			});
+			// Model a dead request context: the old read never times out and interrupting
+			// it cannot resume its continuation. Only the waiting load's timer still works.
+			const wait = spyOn(cache.PrefetchReads.prototype, "wait").mockImplementation((read) => read);
+			const interrupt = spyOn(cache.PrefetchReads.prototype, "yieldToLoad");
+			store.setLoadDeadlineForTests(caller === "cold" ? 3000 : 150);
+			try {
+				const stalled = { STORE_KV: { get: async () => stream } } as unknown as Env;
+				const preparing = store.prefetchStore(stalled, ctx, manifest);
+				await Bun.sleep(0);
+				expect(stream.locked).toBe(true);
+				const load = caller === "cold" ? store.getEngine(env, ctx) : store.swapToStore(env, ctx, manifest);
+				await Promise.all([load, store.settleInFlightLoad(ctx.label)]);
+				expect(interrupt).toHaveBeenCalledTimes(caller === "cold" ? 1 : 0);
+				expect(chunkReads()).toHaveLength(1);
+				expect(instanceFor(ctx.label).loaded).toEqual(raw[0] as Uint8Array);
+				expect(stream.locked).toBe(true);
+
+				// Neither a late successful read nor a late abort may touch the replacement rows.
+				const sql = spyOn(storage.sql, "exec");
+				resume();
+				expect(await preparing).toBe(false);
+				expect(sql).not.toHaveBeenCalled();
+				sql.mockRestore();
+				expect(cache.isCompressedCached(storage, part.store_key, 1, part.store_gzip_bytes)).toBe(true);
+			} finally {
+				wait.mockRestore();
+				interrupt.mockRestore();
+				store.setLoadDeadlineForTests(20_000);
+			}
+		}, 2000);
+	}
+
+	// Freeze timers created by the original DO instance, then restore normal timers for
+	// the new one. The old IO can be released AFTER recovery to exercise the fences too.
+	function withoutOwnerTimers<T>(start: () => T): T {
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation((() => undefined) as unknown as typeof setTimeout);
+		try {
+			return start();
+		} finally {
+			timer.mockRestore();
+		}
+	}
+
+	for (const caller of ["cold", "swap"] as const) {
+		test(`reset during overlap: a waiting ${caller} load loses its own timer`, async () => {
+			const storage = fakeStorage();
+			const ctx = ctxFor(`engine-overlap-${caller}-p0`, 0, storage);
+			const old = await publishV2("100");
+			const pending = await publishV2("101");
+			const fresh = await publishV2("102", 42);
+			if (caller === "swap") await store.getEngine(fakeEnv(old.entries).env, ctx);
+
+			let resume!: (body: ReadableStream<Uint8Array>) => void;
+			const blocked = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+				resume = resolve;
+			});
+			const stalled = { STORE_KV: { get: () => blocked } } as unknown as Env;
+			const stale = fakeEnv(pending.entries);
+			const next = fakeEnv(fresh.entries);
+			store.setLoadDeadlineForTests(200);
+			try {
+				const [prepare, previous] = withoutOwnerTimers(() => {
+					const preparing =
+						caller === "cold"
+							? store.prefetchStore(stalled, ctx, pending.manifest)
+							: store.refreshNow(stalled, ctx, pending.manifest);
+					const waiting =
+						caller === "cold" ? store.getEngine(stale.env, ctx) : store.swapToStore(stale.env, ctx, pending.manifest);
+					return [preparing, waiting.catch((err: unknown) => err)] as const;
+				});
+				expect(store.currentManifest(ctx.label)?.built_at).toBe(caller === "swap" ? "100" : undefined);
+				const recover = async () => {
+					if (caller === "swap") {
+						await store.settleInFlightLoad(ctx.label);
+						await store.swapToStore(next.env, ctx, fresh.manifest);
+					}
+					return store.getEngine(next.env, ctx);
+				};
+				const [first, joined] = await Promise.all([recover(), recover()]);
+				expect(first).toBe(joined);
+				expect(await first.cardCount()).toBe(42);
+				expect(store.currentManifest(ctx.label)?.built_at).toBe("102");
+				expect(next.chunkReads()).toHaveLength(1);
+
+				// A late owner must not start a load, even if its prepare finishes successfully.
+				const cancel = mock(() => {});
+				resume(new ReadableStream({ type: "bytes", cancel }));
+				expect(await prepare).toBe(false);
+				expect(await previous).toBeInstanceOf(store.StoreLoadStalledError);
+				expect(cancel).toHaveBeenCalledTimes(1);
+				expect(stale.reads).toHaveLength(0);
+				expect(await recover()).toBe(first);
+				expect(await first.cardCount()).toBe(42);
+				expect(next.chunkReads()).toHaveLength(1);
+				expect(store.currentManifest(ctx.label)?.built_at).toBe("102");
+			} finally {
+				store.setLoadDeadlineForTests(20_000);
+			}
+		}, 2000);
+	}
+
+	test("reset during archive IO: a late KV chunk cannot replace the new cache or Wasm", async () => {
+		const storage = fakeStorage();
+		const ctx = ctxFor("engine-active-reset-p0", 0, storage);
+		const stale = await publishV2("140");
+		const fresh = await publishV2("141", 42);
+		const next = fakeEnv(fresh.entries);
+		let resume!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		const original = fakeEnv(stale.entries);
+		const kv = original.env.STORE_KV as unknown as { get(key: string, opts?: unknown): Promise<unknown> };
+		const get = kv.get.bind(kv);
+		kv.get = async (key, opts) => {
+			const result = await get(key, opts);
+			if (key.startsWith("store:card-")) await blocked;
+			return result;
+		};
+		store.setLoadDeadlineForTests(150);
+		try {
+			const previous = withoutOwnerTimers(() => store.getEngine(original.env, ctx)).catch((err: unknown) => err);
+			await Bun.sleep(0);
+			expect(original.chunkReads()).toHaveLength(1);
+			await store.swapToStore(next.env, ctx, fresh.manifest);
+			const current = await store.getEngine(next.env, ctx);
+			expect(await current.cardCount()).toBe(42);
+			const sql = spyOn(storage.sql, "exec");
+			resume();
+			expect(await previous).toBeInstanceOf(store.StoreLoadStalledError);
+			expect(sql).not.toHaveBeenCalled();
+			sql.mockRestore();
+			expect(await store.getEngine(next.env, ctx)).toBe(current);
+			expect(await current.cardCount()).toBe(42);
+			expect(store.currentManifest(ctx.label)?.built_at).toBe("141");
+			expect(next.chunkReads()).toHaveLength(1);
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+	}, 2000);
+
+	test("a racing commit bounds a trickling prepare and still gets its own load budget", async () => {
+		const old = await publishV2("130");
+		const fresh = await publishV2("131", 42);
+		const ctx = ctxFor("engine-stream-trickle-p0", 0, fakeStorage());
+		// Enough bytes that even the test timeout cannot exhaust the declared length.
+		const part = fresh.manifest.partitions?.[0];
+		if (!part) throw new Error("missing partition");
+		const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+		const gz = await gzipBytes(bytes);
+		part.store_gzip_bytes = gz.length;
+		part.store_bytes = bytes.length;
+		fresh.entries.set(chunkKey(part.store_key, 0), gz);
+		await store.getEngine(fakeEnv(old.entries).env, ctx);
+		const cancel = mock(() => {});
+		const body = new ReadableStream({
+			type: "bytes",
+			async pull(controller) {
+				await Bun.sleep(35);
+				if (!cancel.mock.calls.length) controller.enqueue(Uint8Array.of(1));
+			},
+			cancel,
+		});
+		const stalled = { STORE_KV: { get: async () => body } } as unknown as Env;
+		const next = fakeEnv(fresh.entries);
+		store.setLoadDeadlineForTests(120);
+		try {
+			const prepare = store.prefetchStore(stalled, ctx, fresh.manifest);
+			const swap = store.swapToStore(next.env, ctx, fresh.manifest);
+			await Bun.sleep(200);
+			expect(store.currentManifest(ctx.label)?.built_at).toBe("130");
+			expect(cancel).not.toHaveBeenCalled();
+			expect(await swap).toBe(true);
+			expect(await prepare).toBe(false);
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(next.chunkReads()).toHaveLength(1);
+			expect(store.currentManifest(ctx.label)?.built_at).toBe("131");
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+	}, 2000);
+
+	test("a GET that outlives prepare is cancelled when its body arrives after fallback", async () => {
+		const { entries, manifest } = await publishV2("127");
+		const ctx = ctxFor("engine-stream-late-p0", 0, fakeStorage());
+		let deliver!: (body: ReadableStream<Uint8Array>) => void;
+		const pending = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+			deliver = resolve;
+		});
+		const stalled = { STORE_KV: { get: () => pending } } as unknown as Env;
+		store.setLoadDeadlineForTests(50);
+		try {
+			expect(await store.prefetchStore(stalled, ctx, manifest)).toBe(false);
+		} finally {
+			store.setLoadDeadlineForTests(20_000);
+		}
+		const swap = fakeEnv(entries);
+		expect(await store.swapToStore(swap.env, ctx, manifest)).toBe(true);
+		expect(swap.chunkReads()).toHaveLength(1);
+		const cancel = mock(() => {});
+		deliver(new ReadableStream({ type: "bytes", cancel }));
+		await Bun.sleep(0);
+		expect(cancel).toHaveBeenCalledTimes(1);
+	});
+
 	test("swapToStore then loads from the local copy, not KV", async () => {
 		const { entries, manifest, raw } = await publishV2("121");
 		const storage = fakeStorage();
@@ -762,6 +1110,9 @@ describe("the LZ4 cache (r3)", () => {
 		);
 		expect(cache.isLz4Cached(storage, keyOf(old.manifest, 1))).toBe(false);
 		expect(instanceFor("engine-lz4swap-p1").loaded).toEqual(fresh.raw[1] as Uint8Array);
+		// Retain references so this proves release without waiting for garbage collection.
+		expect(meterOf(storage).lastBlobRead?.buffer.byteLength).toBe(0);
+		expect(instanceFor("engine-lz4swap-p1").lastEncodedFrame?.buffer.byteLength).toBe(0);
 	});
 
 	test("a held LZ4 copy is read even after the gate turns LZ4 off", async () => {

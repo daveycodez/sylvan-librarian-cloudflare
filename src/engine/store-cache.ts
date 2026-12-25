@@ -238,10 +238,8 @@ export interface CacheWriter {
 }
 
 /**
- * `expectedBytes` null is for a copy whose length is only known once written — the LZ4 family,
- * encoded frame by frame. Its integrity rests on the frames instead (a per-frame checksum, and
- * the engine refusing a stream that does not decode to exactly the manifest's store_bytes), and
- * `commit()` still refuses an empty copy.
+ * A null expectedBytes means the size is unknown until EOF. The archive total checks gzip
+ * chunks, and checksummed frames plus the decoded length check LZ4. Empty copies are refused.
  */
 export function cacheWriter(storage: ArchiveCacheStorage, key: string, expectedBytes: number | null): CacheWriter {
 	ensureCacheSchema(storage);
@@ -254,8 +252,10 @@ export function cacheWriter(storage: ArchiveCacheStorage, key: string, expectedB
 	let seq = 0;
 	let written = 0;
 
-	const flush = (bytes: Uint8Array) => {
-		exec(storage, "INSERT INTO archive_cache (archive_key, seq, bytes) VALUES (?, ?, ?)", key, seq, exactBuffer(bytes));
+	// exec drains the synchronous SQLite cursor before returning, so the next row can overwrite
+	// this buffer. Only the tail needs an exact-size copy. This also bounds copies during LZ4 fill.
+	const flush = (bytes: ArrayBuffer) => {
+		exec(storage, "INSERT INTO archive_cache (archive_key, seq, bytes) VALUES (?, ?, ?)", key, seq, bytes);
 		seq += 1;
 		written += bytes.byteLength;
 	};
@@ -269,14 +269,14 @@ export function cacheWriter(storage: ArchiveCacheStorage, key: string, expectedB
 				filled += take;
 				off += take;
 				if (filled === BLOB_GROUP_BYTES) {
-					flush(group);
+					flush(group.buffer);
 					filled = 0;
 				}
 			}
 		},
 		commit(): number {
 			if (filled > 0) {
-				flush(group.subarray(0, filled));
+				flush(exactBuffer(group.subarray(0, filled)));
 				filled = 0;
 			}
 			if (expectedBytes === null ? written === 0 : written !== expectedBytes) {
@@ -301,6 +301,49 @@ export function cacheWriter(storage: ArchiveCacheStorage, key: string, expectedB
 }
 
 /**
+ * Prepare does one GET or stream read at a time. Give each its own idle budget so a large
+ * archive keeps making progress without a wall-clock cutoff. A cold request can interrupt
+ * the current wait. If a reset killed that continuation, the waiter fences the writer instead.
+ */
+export class PrefetchReads {
+	private interrupt?: (error: Error) => void;
+	private lastProgress = Date.now();
+	abandoned = false;
+
+	constructor(private readonly idleMs: number) {}
+
+	/** The waiter checks this on its own clock, independently of the reader's timer. */
+	idleRemaining(): number {
+		return this.lastProgress + this.idleMs - Date.now();
+	}
+
+	checkActive(): void {
+		if (this.abandoned) throw new Error("archive prefetch abandoned");
+	}
+
+	async wait<T>(operation: Promise<T>): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const stalled = new Promise<never>((_, reject) => {
+			this.interrupt = reject;
+			timer = setTimeout(() => reject(new Error("archive prefetch stalled")), this.idleMs);
+		});
+		try {
+			const result = await Promise.race([operation, stalled]);
+			this.checkActive();
+			this.lastProgress = Date.now();
+			return result;
+		} finally {
+			clearTimeout(timer);
+			this.interrupt = undefined;
+		}
+	}
+
+	yieldToLoad(): void {
+		this.interrupt?.(new Error("archive prefetch yielded to a waiting load"));
+	}
+}
+
+/**
  * Fill the cache by draining `body` — the standalone path, for a prefetch that has no load to tee
  * into (see refreshNow, which fills under the OLD store before swapping).
  *
@@ -312,17 +355,21 @@ export async function fillCache(
 	key: string,
 	body: ReadableStream<Uint8Array>,
 	expectedBytes: number,
+	reads?: PrefetchReads,
 ): Promise<number> {
 	const writer = cacheWriter(storage, key, expectedBytes);
 	const reader = body.getReader();
 	try {
 		for (;;) {
-			const { done, value } = await reader.read();
+			const { done, value } = await (reads ? reads.wait(reader.read()) : reader.read());
+			reads?.checkActive();
 			if (done) break;
 			writer.write(value);
 		}
 	} catch (err) {
-		writer.abort();
+		void reader.cancel().catch(() => {});
+		// Abort deletes rows by key. A replacement load may already own them.
+		if (!reads?.abandoned) writer.abort();
 		throw err;
 	} finally {
 		reader.releaseLock();
@@ -411,10 +458,9 @@ function pruneWhere(
 		exec(storage, "DELETE FROM archive_cache WHERE archive_key = ?", key);
 		exec(storage, "DELETE FROM archive_cache_meta WHERE archive_key = ?", key);
 	}
-	// Rows with no meta row at all: a copy whose writer died before commit. The LZ4 encode is the
-	// one writer that spans many rows in one pass, so an isolate lost mid-encode leaves exactly
-	// this — rows no reader will ever accept and no meta-driven prune would ever find. A key in
-	// `keep` is left alone: it may be a writer that has simply not committed yet.
+	// Rows with no meta row at all: a copy whose writer died before commit. A streamed prefetch or
+	// an LZ4 encode interrupted between rows can leave rows no reader accepts and no meta-driven
+	// prune would find. A key in `keep` is left alone: it may be a writer that has simply not committed yet.
 	const known = new Set(keys);
 	const orphans = exec(storage, "SELECT DISTINCT archive_key FROM archive_cache")
 		.map((r) => String(r.archive_key))
@@ -493,11 +539,51 @@ export function compressedCacheKeys(archiveKey: string, chunkCount: number): str
 }
 
 /**
- * Store one chunk exactly as KV holds it. The chunk is whole and in hand (the KV
- * loader materialises each stored value before decompressing, and the prefetch
- * fetches values whole), so write-then-commit is one synchronous sequence — no
- * partially-written chunk can ever carry a meta row.
+ * Stage one KV byte stream while the active store still serves. A BYOB read transfers the buffer,
+ * so reuse the returned view's backing store. Read available bytes immediately: waiting for a
+ * full buffer with readAtLeast would hide progress on a slow connection.
+ * Only the archive total is known up front. Check the remainder before publishing the last meta.
  */
+export async function fillCompressedChunk(
+	storage: ArchiveCacheStorage,
+	archiveKey: string,
+	seq: number,
+	body: ReadableStream<Uint8Array>,
+	remaining: number,
+	last: boolean,
+	reads?: PrefetchReads,
+): Promise<number> {
+	const key = compressedChunkKey(archiveKey, seq);
+	const reader = body.getReader({ mode: "byob" });
+	let writer: CacheWriter | undefined;
+	try {
+		reads?.checkActive();
+		writer = cacheWriter(storage, key, last ? remaining : null);
+		let buffer = new Uint8Array(256 * 1024);
+		let seen = 0;
+		for (;;) {
+			const read = reader.read(buffer);
+			const { done, value } = await (reads ? reads.wait(read) : read);
+			reads?.checkActive();
+			if (done) break;
+			seen += value.byteLength;
+			if (seen > remaining) throw new Error(`compressed cache chunk ${key} exceeds the archive length`);
+			writer.write(value);
+			buffer = new Uint8Array(value.buffer);
+		}
+		if (!writer.commit()) throw new Error(`compressed cache chunk ${key} is empty or incomplete`);
+		return seen;
+	} catch (err) {
+		// A stalled upstream must not delay cleanup or block the commit fallback.
+		void reader.cancel().catch(() => {});
+		if (!reads?.abandoned) writer?.abort();
+		throw err;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
+/** The cold loader tees an already materialised chunk into SQLite synchronously. */
 export function putCompressedChunk(
 	storage: ArchiveCacheStorage,
 	archiveKey: string,

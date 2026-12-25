@@ -15,10 +15,13 @@ import {
 	cachedNames,
 	cacheWriter,
 	compressedCacheKeys,
+	compressedChunkKey,
 	dropCached,
 	ensureCacheSchema,
 	fillCache,
+	fillCompressedChunk,
 	isCached,
+	isCompressedCached,
 	isLz4Cached,
 	lz4CacheKey,
 	namesCacheKey,
@@ -74,7 +77,8 @@ function fakeStorage(): ArchiveCacheStorage & { rows: Map<string, ArrayBuffer[]>
 					if (list[b[1] as number] !== undefined) {
 						throw new Error(`UNIQUE constraint failed: archive_cache.archive_key, archive_cache.seq`);
 					}
-					list[b[1] as number] = b[2] as ArrayBuffer;
+					// SQLite consumes the binding synchronously. Keep the bytes as they were at exec.
+					list[b[1] as number] = (b[2] as ArrayBuffer).slice(0);
 					rows.set(b[0] as string, list);
 					self.writes += 1;
 					return toArray([]);
@@ -132,6 +136,72 @@ async function drain(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
 }
 
 const KEY = "card-store-v2026081104-1786533595.store";
+
+describe("streamed gzip prepare", () => {
+	test("publishes only at EOF, grouping arbitrary pieces into the same rows across two chunks", async () => {
+		const store = fakeStorage();
+		const bytes = ramp(3_000_123);
+		const first = compressedChunkKey(KEY, 0);
+		let at = 0;
+		let checked = false;
+		const body = new ReadableStream({
+			type: "bytes",
+			pull(controller) {
+				if (at >= 1_600_000 && !checked) {
+					expect(store.rows.get(first)?.length).toBe(1);
+					expect(isCached(store, first, bytes.length)).toBe(false);
+					checked = true;
+				}
+				const piece = bytes.slice(at, at + 110_003);
+				at += piece.length;
+				controller.enqueue(piece);
+				if (at === bytes.length) controller.close();
+			},
+		});
+		const total = bytes.length + 2;
+		expect(await fillCompressedChunk(store, KEY, 0, body, total, false)).toBe(bytes.length);
+		expect(checked).toBe(true);
+		expect(store.rows.get(first)?.length).toBe(3);
+		expect(isCompressedCached(store, KEY, 2, total)).toBe(false);
+		const tail = new ReadableStream({
+			type: "bytes",
+			start(controller) {
+				controller.enqueue(Uint8Array.of(1, 2));
+				controller.close();
+			},
+		});
+		expect(await fillCompressedChunk(store, KEY, 1, tail, 2, true)).toBe(2);
+		expect(isCompressedCached(store, KEY, 2, total)).toBe(true);
+		expect(await drain(cachedArchiveStream(store, first, bytes.length) as ReadableStream<Uint8Array>)).toEqual(bytes);
+	});
+
+	for (const fault of ["short", "excess", "interrupted"] as const) {
+		test(`${fault} stream leaves no committed or partial rows`, async () => {
+			const store = fakeStorage();
+			let cancelled = false;
+			let sent = false;
+			const body = new ReadableStream({
+				type: "bytes",
+				pull(controller) {
+					if (!sent) {
+						sent = true;
+						controller.enqueue(new Uint8Array(1_600_000));
+						if (fault === "short") controller.close();
+					} else if (fault === "excess") controller.enqueue(new Uint8Array(2));
+					else controller.error(new Error("cut off"));
+				},
+				cancel() {
+					cancelled = true;
+				},
+			});
+			await expect(fillCompressedChunk(store, KEY, 0, body, 1_600_001, true)).rejects.toThrow();
+			expect(body.locked).toBe(false);
+			expect(cancelled).toBe(fault === "excess");
+			expect(store.rows.size).toBe(0);
+			expect(isCompressedCached(store, KEY, 1, 1_600_001)).toBe(false);
+		});
+	}
+});
 
 describe("archive cache", () => {
 	test("round-trips an archive byte for byte through 4KB source pieces", async () => {

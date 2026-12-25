@@ -64,10 +64,12 @@ import {
 	dropCached,
 	ensureCacheSchema,
 	fillCache,
+	fillCompressedChunk,
 	isCompressedCached,
 	isLz4Cached,
 	lz4CacheKey,
 	namesCacheKey,
+	PrefetchReads,
 	pruneCacheOlderThan,
 	putCompressedChunk,
 	putNames,
@@ -142,7 +144,7 @@ interface LabelState {
 	/** x24: the one printed-names load in flight (printedPartitions), whoever asked first. */
 	printedLoading: Promise<void> | null;
 	/** The ONE load in flight for this label, whoever started it (getEngine or swapToStore). */
-	loading: Promise<Engine> | null;
+	loading: { done: Promise<Engine>; fence: LoadFence } | null;
 	/** The one refreshNow in flight: concurrent callers are all reacting to the same publish. */
 	refreshing: Promise<boolean> | null;
 	/**
@@ -151,7 +153,12 @@ interface LabelState {
 	 * phase while the first attempt is still fetching would otherwise run two fills of one archive
 	 * side by side — each dropping and rewriting the other's chunks (x1).
 	 */
-	prefetching: { storeKey: string; done: Promise<boolean> } | null;
+	prefetching: {
+		storeKey: string;
+		done: Promise<boolean>;
+		reads: PrefetchReads;
+		onColdRequest?: () => void;
+	} | null;
 	/** The last request-path load that failed, while its backoff window is open. See getEngine. */
 	lastLoadFailure: { at: number; message: string } | null;
 }
@@ -177,10 +184,9 @@ const LOAD_BACKOFF_MS = 5_000;
  * 2026-09-23 06:45–07:33 incident on DeckGen: requests routed to one object hung for 30s+ for half
  * an hour while every other object served, and the next deploy cleared it.
  *
- * A healthy load is 0.2–2s from the local cache and a few seconds from KV cold, so 20s only ever
- * catches a stall. The abandoned load is FENCED (LoadFence): if its stalled read ever resumes, it
- * throws at its next step instead of writing into the wasm instance the next load is using, and it
- * can never become the object's store.
+ * A healthy load is usually 0.2–2s from the local cache and a few seconds from KV cold. Slow KV
+ * loads can exceed 20s (x51 below). The abandoned load is fenced (LoadFence). If its stalled
+ * read resumes, it throws before writing into the next load's Wasm instance or installing a store.
  */
 let loadDeadlineMs = 20_000;
 
@@ -201,12 +207,65 @@ export class StoreLoadStalledError extends Error {
 interface LoadFence {
 	abandoned: boolean;
 	label: string;
+	/** Absolute end of the current phase. The actual load gets a fresh budget after prepare. */
+	until: number;
+	preparing: LabelState["prefetching"];
 }
 
 function checkFence(fence: LoadFence | undefined): void {
 	if (fence?.abandoned) {
 		throw new StoreLoadStalledError(`[${fence.label}] store load abandoned after its deadline; not resuming it`);
 	}
+}
+
+// Resetting a DO can leave the old prepare promise in module state after its timers and
+// continuations have died. Every waiter needs a way out owned by its own request context.
+// Allow a live writer time to cancel its stream and clean up partial rows first.
+const PREFETCH_CLEANUP_MS = 100;
+const COLD_PREFETCH_GRACE_MS = 250;
+
+function abandonPrefetch(state: LabelState, preparing: NonNullable<LabelState["prefetching"]>): void {
+	if (state.prefetching !== preparing) return;
+	preparing.reads.abandoned = true;
+	state.prefetching = null;
+}
+
+function waitForPrefetch(
+	state: LabelState,
+	preparing: NonNullable<LabelState["prefetching"]>,
+	fence?: LoadFence,
+): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout>;
+	const fallback = new Promise<boolean>((resolve) => {
+		const abandon = () => {
+			abandonPrefetch(state, preparing);
+			resolve(false);
+		};
+		const interrupt = () => {
+			timer = setTimeout(abandon, PREFETCH_CLEANUP_MS);
+			preparing.reads.yieldToLoad();
+		};
+		const checkIdle = () => {
+			const idle = preparing.reads.idleRemaining() + PREFETCH_CLEANUP_MS;
+			const left = fence ? fence.until - Date.now() : Infinity;
+			if (state.prefetching !== preparing || idle <= 0) abandon();
+			else if (left <= 0) interrupt();
+			else timer = setTimeout(checkIdle, Math.min(idle, left));
+		};
+		if (fence) {
+			preparing.onColdRequest = () => {
+				preparing.onColdRequest = undefined;
+				fence.until = Math.min(fence.until, Date.now() + COLD_PREFETCH_GRACE_MS);
+				clearTimeout(timer);
+				checkIdle();
+			};
+		}
+		checkIdle();
+	});
+	return Promise.race([preparing.done, fallback]).finally(() => {
+		clearTimeout(timer);
+		if (fence) preparing.onColdRequest = undefined;
+	});
 }
 
 /**
@@ -219,7 +278,62 @@ function startLoad(
 	label: string | undefined,
 	run: (fence: LoadFence) => Promise<Engine>,
 ): Promise<Engine> {
-	const fence: LoadFence = { abandoned: false, label: label || "default" };
+	// Only a load racing prepare caps the handoff (80s). A normal prepare has just the
+	// per-read idle limit, so large, slow transfers can finish while the old engine serves.
+	const preparing = state.prefetching;
+	const fence: LoadFence = {
+		abandoned: false,
+		label: label || "default",
+		until: Date.now() + 4 * loadDeadlineMs,
+		preparing,
+	};
+	const start = () => {
+		checkFence(fence);
+		fence.preparing = null;
+		fence.until = Date.now() + loadDeadlineMs;
+		return loadWithDeadline(fence, run);
+	};
+	const done = (preparing ? waitForPrefetch(state, preparing, fence).then(start) : start()).finally(() => {
+		if (state.loading?.fence === fence) state.loading = null;
+	});
+	state.loading = { done, fence };
+	return done;
+}
+
+/**
+ * A reset can also kill a load ALREADY waiting on prepare, including its own fallback timer.
+ * A joining request therefore watches both phases on its own clock. Give the owner time to
+ * clean up and transition to the next phase before reclaiming its slot. Null means retry
+ * selection: another waiter may already have started the replacement.
+ */
+function joinLoad(state: LabelState, loading: NonNullable<LabelState["loading"]>): Promise<Engine | null> {
+	const { fence } = loading;
+	let timer: ReturnType<typeof setTimeout>;
+	const recovery = new Promise<null>((resolve) => {
+		const check = () => {
+			if (state.loading !== loading) return resolve(null);
+			const left = fence.until - Date.now();
+			const remaining = fence.preparing
+				? Math.min(left, fence.preparing.reads.idleRemaining()) + 2 * PREFETCH_CLEANUP_MS
+				: left + PREFETCH_CLEANUP_MS;
+			if (remaining > 0) {
+				timer = setTimeout(check, remaining);
+				return;
+			}
+			fence.abandoned = true;
+			if (fence.preparing) abandonPrefetch(state, fence.preparing);
+			// A single-step refresh may still be awaiting that prepare. It must not start
+			// a stale swap when its old request context resumes.
+			state.refreshing = null;
+			state.loading = null;
+			resolve(null);
+		};
+		check();
+	});
+	return Promise.race([loading.done, recovery]).finally(() => clearTimeout(timer));
+}
+
+function loadWithDeadline(fence: LoadFence, run: (fence: LoadFence) => Promise<Engine>): Promise<Engine> {
 	const inner = run(fence);
 	// A load abandoned by its deadline may still reject later; nobody awaits it by then.
 	inner.catch(() => {});
@@ -241,12 +355,7 @@ function startLoad(
 			);
 		}, loadDeadlineMs);
 	});
-	const loading: Promise<Engine> = Promise.race([inner, deadline]).finally(() => {
-		clearTimeout(timer);
-		if (state.loading === loading) state.loading = null;
-	});
-	state.loading = loading;
-	return loading;
+	return Promise.race([inner, deadline]).finally(() => clearTimeout(timer));
 }
 const states = new Map<string, LabelState>();
 
@@ -797,12 +906,17 @@ export { readManifest } from "./store-kv";
  * repeated once per publish: if the key was ever deleted by hand without releasing the object,
  * the next generation puts it back. A write that failed is not recorded, so the next load retries.
  */
-async function announceSelfOnce(env: Env, ctx: LoadContext | undefined, storeKey: string): Promise<void> {
+async function announceSelfOnce(
+	env: Env,
+	ctx: LoadContext | undefined,
+	storeKey: string,
+	fence?: LoadFence,
+): Promise<void> {
 	const storage = ctx?.storage;
 	if (!ctx?.label) return;
 	if (storage && announcedFor(storage) === storeKey) return;
 	const landed = await announceSelf(env, ctx.label);
-	if (!landed || !storage) return;
+	if (!landed || !storage || fence?.abandoned) return;
 	try {
 		recordAnnounced(storage, storeKey);
 	} catch (err) {
@@ -822,6 +936,14 @@ async function announceSelfOnce(env: Env, ctx: LoadContext | undefined, storeKey
  * DecompressionStream path crossed.
  */
 const GZIP_FEED_BYTES = 1024 * 1024;
+
+// A SQLite result BLOB, a whole KV arrayBuffer and a wasm-bindgen frame (.slice()) each
+// belong solely to this load. Once copied, release their backing stores before the next row.
+// Waiting for GC can leave a whole archive per colocated engine alive through the swap.
+function releasePiece(piece: Uint8Array): void {
+	const buffer = piece.buffer as ArrayBuffer & { transfer?: (bytes: number) => ArrayBuffer };
+	if (piece.byteLength === buffer.byteLength) buffer.transfer?.(0);
+}
 
 /** What the bytes handed to feedStore are: the raw archive, stored gzip members, or cached LZ4 frames. */
 type StoreFormat = "raw" | "gzip" | "lz4";
@@ -885,6 +1007,7 @@ async function feedUninstalled(
 				chunk(block);
 			},
 			GZIP_FEED_BYTES,
+			releasePiece,
 		);
 		return {
 			counts,
@@ -1051,6 +1174,7 @@ function compressedArchiveBytes(
 	source: ArchiveSource,
 	/** What the manifest being loaded lets this object WRITE (cacheCodecOf). Reads take either. */
 	codec: CacheCodec = "gzip",
+	fence?: LoadFence,
 ): CompressedArchive {
 	const local = localCompressedArchive(ctx, source);
 	if (local) return local;
@@ -1077,7 +1201,7 @@ function compressedArchiveBytes(
 	const teeGzip = codec === "gzip";
 	let teeBroken = storage === undefined || !teeGzip;
 	const tee = (seq: number, bytes: Uint8Array) => {
-		if (teeBroken || !storage) return;
+		if (teeBroken || !storage || fence?.abandoned) return;
 		try {
 			putCompressedChunk(storage, source.storeKey, seq, bytes);
 		} catch (err) {
@@ -1221,6 +1345,7 @@ function fillLz4Cache(
 				const frame = w.store_lz4_frame(frames);
 				if (frame.length === 0) break;
 				writer.write(frame);
+				releasePiece(frame);
 				frames += 1;
 			}
 		} catch (err) {
@@ -1322,6 +1447,7 @@ async function speculativeLocalFeed(
 		const fed = await feedUninstalled(w, archive.body, source.storeBytes, null, archive.format, fence);
 		return { ...fed, storeKey: source.storeKey, archive, failure: null };
 	} catch (err) {
+		checkFence(fence);
 		if (err instanceof StoreLoadStalledError) throw err;
 		archive.invalidate();
 		const noop = () => {};
@@ -1409,8 +1535,10 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 				// below has run, so what the object loads is decided exactly as before.
 				const truthRead = readManifest(env).catch(() => null);
 				await sendIssuedIo();
+				checkFence(fence);
 				early = await speculativeLocalFeed(w, state, ctx, pushedSource, fence);
 				const truth = await truthRead;
+				checkFence(fence);
 				const truthSource = truth?.store_bytes ? tryArchiveOfManifest(truth, ctx.partition) : null;
 				if (truth && truthSource && truthSource.storeKey !== pushedSource.storeKey) {
 					// THE TIEBREAK IS built_at. KV's manifest is colo-cached for 60s, and in
@@ -1460,6 +1588,7 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 						`${ctx.partition ?? "none"}); reading the manifest from KV and correcting the record`,
 				);
 				const truth = await readManifest(env);
+				checkFence(fence);
 				if (truth?.format_version === ARCHIVE_FORMAT_VERSION && tryArchiveOfManifest(truth, ctx.partition)) {
 					recordLiveManifest(ctx.storage, truth);
 					manifest = truth;
@@ -1468,6 +1597,7 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 		}
 	}
 	if (!manifest) manifest = (await readManifest(env)) ?? undefined;
+	checkFence(fence);
 
 	if (!manifest) {
 		// Deliberately does NOT start an import. Building the card index is the
@@ -1508,7 +1638,7 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 	// Started here rather than after the load, so the write has the whole archive fetch to complete
 	// in. Awaited below, before the engine is committed — see announceSelf for why a dropped
 	// announcement is a correctness problem and not a missing log line.
-	const announced = announceSelfOnce(env, ctx, source.storeKey);
+	const announced = announceSelfOnce(env, ctx, source.storeKey, fence);
 
 	const started = Date.now();
 	// Local first (no network); KV otherwise, teeing into the cache as it streams
@@ -1532,7 +1662,7 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 	} = fed
 		? { ...fed.archive, sink: null }
 		: compressedMode
-			? { ...compressedArchiveBytes(env, ctx, source, codec), sink: null }
+			? { ...compressedArchiveBytes(env, ctx, source, codec, fence), sink: null }
 			: (() => {
 					const f = archiveBytes(ctx, source.storeKey, source.storeBytes, () => kvSourceStream(env, source));
 					return {
@@ -1574,6 +1704,7 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 		}
 	} catch (err) {
 		// An abandoned load stops here: no cache invalidation it does not own, no fallback load.
+		checkFence(fence);
 		if (err instanceof StoreLoadStalledError) throw err;
 		// A recorded manifest can name a store that no longer loads — its archive header no longer
 		// matches this build, or its chunks were pruned by a deploy that published without
@@ -1617,6 +1748,7 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 	// the set instead would mean creating objects, which is what fixes an object's region forever.
 	// See REGION_LIVE_PREFIX and announceSelf. In the common case this has long since resolved.
 	await announced;
+	checkFence(fence);
 
 	if (ctx?.label) {
 		// And report WHERE it is, which nothing else can: a cold load is the one moment an object may
@@ -1636,9 +1768,9 @@ async function loadStore(env: Env, ctx?: LoadContext, known?: StoreManifest, fen
 		// the load is answered first, and the one-off encode runs on the next turn. It re-checks that
 		// THIS store is still the label's before it touches anything (a swap may have begun).
 		const fillCtx = ctx;
-		const generation = w.instanceGeneration();
+		const current = state.current;
 		const stillCurrent = () =>
-			state.current?.storeKey === source.storeKey && state.current.handle.instanceGeneration() === generation;
+			!fence?.abandoned && state.current === current && current.handle.instanceGeneration() === current.generation;
 		ctx.waitUntil(
 			new Promise<void>((resolve) =>
 				setTimeout(() => {
@@ -1698,6 +1830,7 @@ export async function refreshNow(env: Env, ctx: LoadContext, known?: StoreManife
 	// do to one wasm handle.
 	const state = stateFor(ctx.label);
 	if (state.refreshing) return state.refreshing;
+	const ownsRefresh = (): boolean => state.refreshing === refreshing;
 	const refreshing = (async () => {
 		// `known` is the manifest the PUBLISHER just wrote and is holding. Taking it
 		// skips a KV round trip that is pure waste on this path: measured at ~124ms,
@@ -1705,8 +1838,9 @@ export async function refreshNow(env: Env, ctx: LoadContext, known?: StoreManife
 		// ever supplied over RPC by our own coordinator, and loadStore re-validates the
 		// shape below regardless, so a bad one fails the load rather than being served.
 		const manifest = known ?? (await readManifest(env));
-		if (!manifest?.store_bytes) return false;
+		if (!manifest?.store_bytes || (!known && !ownsRefresh())) return false;
 		await prefetchStore(env, ctx, manifest);
+		if (!ownsRefresh()) return false;
 		return swapToStore(env, ctx, manifest);
 	})().finally(() => {
 		if (state.refreshing === refreshing) state.refreshing = null;
@@ -1722,7 +1856,7 @@ export async function refreshNow(env: Env, ctx: LoadContext, known?: StoreManife
  * fetched (x1: drop, then fill), and the object never holds two builds.
  *
  * The FORMAT held follows the ARCHIVE's, exactly as a cold load's does: a
- * gzipped archive is prefetched as its COMPRESSED chunks (fetched whole from KV,
+ * gzipped archive is prefetched as its COMPRESSED chunks (streamed from KV,
  * no decompression paid for bytes that are only being staged — the gunzip lands
  * at the commit swap, still the publisher's window and not a user's request);
  * the decompressed branch is the uncompressed-archive twin (see loadStore).
@@ -1753,13 +1887,16 @@ export async function prefetchStore(env: Env, ctx: LoadContext, manifest: StoreM
 	for (;;) {
 		const inFlight = state.prefetching;
 		if (!inFlight) break;
-		if (inFlight.storeKey === source.storeKey) return inFlight.done;
-		await inFlight.done.catch(() => false);
+		const held = await waitForPrefetch(state, inFlight);
+		if (inFlight.storeKey === source.storeKey) return held;
 	}
-	const done = prefetchOnce(env, ctx, ctx.storage, source).finally(() => {
+	// Conversely, leave an in-flight load in sole charge of its cache writes.
+	if (state.loading) return false;
+	const reads = new PrefetchReads(loadDeadlineMs);
+	const done = prefetchOnce(env, ctx, ctx.storage, source, reads).finally(() => {
 		if (state.prefetching?.done === done) state.prefetching = null;
 	});
-	state.prefetching = { storeKey: source.storeKey, done };
+	state.prefetching = { storeKey: source.storeKey, done, reads };
 	return done;
 }
 
@@ -1768,6 +1905,7 @@ async function prefetchOnce(
 	ctx: LoadContext,
 	storage: ArchiveCacheStorage,
 	source: ArchiveSource,
+	reads: PrefetchReads,
 ): Promise<boolean> {
 	try {
 		ensureCacheSchema(storage);
@@ -1789,8 +1927,18 @@ async function prefetchOnce(
 				// the recorded build. Filling beside it held two builds in every warm object of every
 				// region at once, and SQLite kept that mark. See pruneCacheOlderThan.
 				dropOlderBuilds(ctx, storage, cacheKeysOf(source), source.storeKey);
+				let remaining = source.gzipBytes;
 				for (let seq = 0; seq < chunkCount; seq++) {
-					putCompressedChunk(storage, source.storeKey, seq, await fetchStoredChunk(env, source.storeKey, seq));
+					const get = fetchStoredChunk(env, source.storeKey, seq);
+					const body = await reads.wait(get).catch((err) => {
+						// KV GET has no abort signal. If it lost the race, release its connection
+						// when the body arrives without holding up the fallback.
+						void get.then((late) => late.cancel()).catch(() => {});
+						throw err;
+					});
+					const last = seq === chunkCount - 1;
+					remaining -= await fillCompressedChunk(storage, source.storeKey, seq, body, remaining, last, reads);
+					reads.checkActive();
 				}
 			}
 			const dropped = pruneCacheOlderThan(storage, cacheKeysOf(source), builtAt);
@@ -1800,7 +1948,8 @@ async function prefetchOnce(
 			);
 		} else {
 			dropOlderBuilds(ctx, storage, [source.storeKey], source.storeKey);
-			const rows = await fillCache(storage, source.storeKey, kvSourceStream(env, source), source.storeBytes);
+			const rows = await fillCache(storage, source.storeKey, kvSourceStream(env, source), source.storeBytes, reads);
+			reads.checkActive();
 			const dropped = pruneCacheOlderThan(storage, [source.storeKey], builtAt);
 			console.log(
 				`${tag(ctx)}prefetched ${source.storeKey} (${rows} rows) before swapping` +
@@ -1846,7 +1995,7 @@ export async function swapToStore(env: Env, ctx: LoadContext, manifest: StoreMan
 	// Whatever is in flight finishes first. Its failure is its caller's to report;
 	// what matters here is only where the label ended up.
 	while (state.loading) {
-		await state.loading.catch(() => {});
+		await joinLoad(state, state.loading).catch(() => {});
 	}
 	// Converged by the loader that was in flight — which is what was asked for.
 	if (liveCurrent(state, ctx.label)?.storeKey === source.storeKey) return true;
@@ -1860,31 +2009,34 @@ export async function getEngine(env: Env, ctx: LoadContext): Promise<Engine> {
 	const state = stateFor(ctx.label);
 	const loaded = liveCurrent(state, ctx.label);
 	if (loaded) return loaded.engine;
-	if (!state.loading) {
-		const failed = state.lastLoadFailure;
-		if (failed) {
-			const since = Date.now() - failed.at;
-			if (since < LOAD_BACKOFF_MS) {
-				throw new EngineUnavailableError(
-					`store load failed ${since}ms ago (${failed.message}); not retrying for another ` +
-						`${LOAD_BACKOFF_MS - since}ms`,
-				);
-			}
-		}
-		const loading = startLoad(state, ctx.label, (fence) => loadStore(env, ctx, undefined, fence));
-		loading.then(
-			() => {
-				state.lastLoadFailure = null;
-			},
-			(err: unknown) => {
-				// A stalled load is not a failed store: the next request should start a fresh load at
-				// once rather than wait out the backoff meant for a store that cannot load.
-				if (err instanceof StoreLoadStalledError) return;
-				state.lastLoadFailure = { at: Date.now(), message: err instanceof Error ? err.message : String(err) };
-			},
-		);
+	if (state.loading) {
+		state.prefetching?.onColdRequest?.();
+		return (await joinLoad(state, state.loading)) ?? getEngine(env, ctx);
 	}
-	return state.loading as Promise<Engine>;
+	const failed = state.lastLoadFailure;
+	if (failed) {
+		const since = Date.now() - failed.at;
+		if (since < LOAD_BACKOFF_MS) {
+			throw new EngineUnavailableError(
+				`store load failed ${since}ms ago (${failed.message}); not retrying for another ` +
+					`${LOAD_BACKOFF_MS - since}ms`,
+			);
+		}
+	}
+	const loading = startLoad(state, ctx.label, (fence) => loadStore(env, ctx, undefined, fence));
+	loading.then(
+		() => {
+			state.lastLoadFailure = null;
+		},
+		(err: unknown) => {
+			// A stalled load is not a failed store: the next request should start a fresh load at
+			// once rather than wait out the backoff meant for a store that cannot load.
+			if (err instanceof StoreLoadStalledError) return;
+			state.lastLoadFailure = { at: Date.now(), message: err instanceof Error ? err.message : String(err) };
+		},
+	);
+	state.prefetching?.onColdRequest?.();
+	return loading;
 }
 
 /**
@@ -1945,7 +2097,7 @@ export function tryGetLoadedEngine(label?: string): Engine | null {
 export async function settleInFlightLoad(label?: string): Promise<void> {
 	const state = stateFor(label);
 	while (state.loading) {
-		await state.loading.catch(() => {});
+		await joinLoad(state, state.loading).catch(() => {});
 	}
 }
 

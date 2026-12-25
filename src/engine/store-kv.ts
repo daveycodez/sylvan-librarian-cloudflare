@@ -3259,12 +3259,12 @@ export function kvSourceStream(
  * COMPRESSED cache without paying a decompression it would throw away.
  * Immutable key, so the week-long cacheTtl mirrors the loader's.
  */
-export async function fetchStoredChunk(env: Env, storeKey: string, seq: number): Promise<Uint8Array> {
-	const body = await env.STORE_KV.get(chunkKey(storeKey, seq), { type: "arrayBuffer", cacheTtl: 604_800 });
+export async function fetchStoredChunk(env: Env, storeKey: string, seq: number): Promise<ReadableStream<Uint8Array>> {
+	const body = await env.STORE_KV.get(chunkKey(storeKey, seq), { type: "stream", cacheTtl: 604_800 });
 	if (!body) {
 		throw new EngineUnavailableError(`Store ${storeKey} is missing chunk ${seq} in KV`);
 	}
-	return new Uint8Array(body);
+	return body;
 }
 
 /**
