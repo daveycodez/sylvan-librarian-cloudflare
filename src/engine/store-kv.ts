@@ -2548,8 +2548,11 @@ export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
  *      running Worker's manifest, and that Worker answers these searches right a few minutes early.
  *      A code-only deploy (any from a laptop, scripts/deploy.sh) publishes no store; its Worker's own
  *      tick finds the older generation and starts the rebuild (src/import-bulk-trigger.ts).
+ *
+ *   101 (2026-12-25): Southport Keep (ph23/4) loses the stored `is:extra` tag so default searches
+ *      such as `atag:dragon` can find it. PH23 #1 and #2 remain extras. The archive layout is unchanged.
  */
-export const STORE_CONTENT_GENERATION = 100;
+export const STORE_CONTENT_GENERATION = 101;
 
 /**
  * Which per-build SIDE BLOBS — and which formats of them — the code publishing a store writes beside

@@ -1905,8 +1905,8 @@ fn has_hybrid_cost(card: &Map<String, Value>, faces: Option<&[Value]>) -> bool {
 const EXTRA_LAYOUTS: &[&str] =
     &["token", "double_faced_token", "emblem", "planar", "scheme", "vanguard", "art_series", "front_card"];
 
-/// `set_type` of the Un-sets and the joke oddities — the one family where the extras verdict is a
-/// property of the SET and not of the printing.
+/// `set_type` of the Un-sets and the joke oddities — the one family where the extras verdict is
+/// usually a property of the set. See the PH23 exception in `extras_class`.
 const FUNNY_SET_TYPE: &str = "funny";
 /// The token set type, the one `set_type` [`funny_class`] refuses: silver-bordered tust/tugl tokens
 /// are never legal and silver, and Scryfall calls none of the 14 funny.
@@ -2125,12 +2125,10 @@ impl FunnyCards {
 /// exception, not those rules — see the Dungeon check in the body for the measurement.
 fn extras_class(card: &Map<String, Value>) -> Result<bool, TransformError> {
     let never_legal = never_legal(card)?;
-    // A FUNNY SET DECIDES FOR ITS PRINTINGS — see `FUNNY_EXTRA_SETS` for the measurement and for
-    // why no printing field can stand in for the list.
-    //
-    // A funny set the list names is extra outright. A funny set it does NOT name still falls
+    // See `FUNNY_EXTRA_SETS` for the measurement behind the set defaults.
+    // Unlisted funny sets and individual exceptions still fall
     // through to the layout, memorabilia, content-warning and "Card"/"Token" rules below, and
-    // skips only the two that measurably misfire inside the un-sets: `und`/`unh` carry a
+    // skip only the two that measurably misfire inside the un-sets: `und`/`unh` carry a
     // `playtest` promo each ("Look at Me, I'm R&D", a real Un-card that merely DEPICTS a playtest
     // card) and `sunf` ships 48 sticker sheets, and all three sets answer `is:extra` 0 on
     // api.scryfall.com.
@@ -2141,8 +2139,15 @@ fn extras_class(card: &Map<String, Value>) -> Result<bool, TransformError> {
     // one level down. It costs nothing today: of the 57 funny printings another rule would call
     // extra (punk 52 planar, cmb1/cmb2 1 vanguard each, hho/h17 1 token each) every single one is
     // already in a listed set, so the two rules agree wherever they overlap.
-    let funny = s(card, "set_type").as_deref() == Some(FUNNY_SET_TYPE);
-    if funny && s(card, "set").is_some_and(|code| FUNNY_EXTRA_SETS.contains(&code.as_str())) {
+    //
+    // PH23 gained a third printing since the survey above. On 2026-12-25 Scryfall returned
+    // only #1 and #2 for `e:ph23 is:extra`; #4 (Southport Keep) appears in bare `atag:dragon`.
+    let funny = card.get("set_type").and_then(Value::as_str) == Some(FUNNY_SET_TYPE);
+    if funny
+        && let Some(set) = card.get("set").and_then(Value::as_str)
+        && FUNNY_EXTRA_SETS.contains(&set)
+        && !(set == "ph23" && card.get("collector_number").and_then(Value::as_str) == Some("4"))
+    {
         return Ok(true);
     }
     // A DIGITAL PRINTING NO FORMAT ALLOWS. Arena's Alchemy duplicates and the Astral cards from
@@ -5864,6 +5869,42 @@ mod tests {
             "finishes": ["nonfoil"],
             "image_status": "highres_scan",
         })
+    }
+
+    #[test]
+    fn ph23_southport_keep_is_visible_to_default_dragon_searches() {
+        let ph23 = |name, number: &str| {
+            let mut card = minimal_card(name);
+            card["set_type"] = json!("funny");
+            card["set"] = json!("ph23");
+            card["collector_number"] = json!(number);
+            card["legalities"] = json!({"vintage": "not_legal"});
+            card
+        };
+        for (name, number) in [("Mr. Monopoly, On the Go", "1"), ("Ormacar, Relic Wraith", "2")] {
+            assert!(transform(&ph23(name, number)).unwrap().unwrap().is_extra(), "{name}");
+        }
+
+        let mut keep = ph23("Southport Keep", "4");
+        keep["type_line"] = json!("Legendary Land");
+        let art = "821e7b7e-dc00-47c0-8bfd-685b496dc93f";
+        keep["illustration_id"] = json!(art);
+        let tags = TagData::from_slug_maps(HashMap::new(), HashMap::from([(art.into(), vec!["dragon".into()])]));
+        let draft = transform(&keep).unwrap().unwrap();
+        assert!(!draft.is_extra());
+        let row = finalize(vec![draft], &tags).next().unwrap();
+        assert_eq!(row["card_art_tags"]["dragon"], true);
+        assert_eq!(row["card_is_tags"]["funny"], true);
+        assert!(row["card_is_tags"].get(EXTRA_IS_TAG).is_none());
+
+        // The same collector number in another Heroes set still follows its set default.
+        keep["set"] = json!("ph22");
+        assert!(transform(&keep).unwrap().unwrap().is_extra());
+
+        // Only the set rule is waived. Independent reasons to hide a printing still apply.
+        keep["set"] = json!("ph23");
+        keep["content_warning"] = json!(true);
+        assert!(transform(&keep).unwrap().unwrap().is_extra());
     }
 
     /// The classes, one probe each, as `is:extra` rather than as a drop.
