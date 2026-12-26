@@ -32,6 +32,7 @@ export function oracleTagsFromBuildDir(
 		expect.partitionCount,
 		expect.partitionHash,
 	);
-	// The reader's own parse, so a blob it would refuse fails here, at publish time.
-	return { raw, count: OracleTagPartitions.parse(raw, expect).size };
+	// The reader's own parse and a walk of every line, which no request makes: a blob that is not
+	// what a reader takes it for fails here, at publish time.
+	return { raw, count: OracleTagPartitions.parse(raw, expect).slugs().length };
 }

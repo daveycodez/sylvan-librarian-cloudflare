@@ -299,16 +299,53 @@ so restarts cannot launder a fresh allowance. That budget is driven by *bytes
 staged*, not by partition count — raising the partition count does not press on
 it.
 
-The meter worth watching is the free plan's **10ms CPU per request**, and
-almost all of what a `/search` spends there is **cold isolate startup, not the
-query**. The same route measures 1–2ms landing on a live isolate and 7–13ms
-otherwise, and `/get_catalog` — which parses nothing and returns a few KB —
-costs the same as a full search. Cloudflare reports the startup directly on
-upload: 10ms for this Worker against **5ms for a hello-world with the same
-bindings**, so half of it is the platform and the rest is module
-initialization.
+The meter worth watching is the free plan's **10ms CPU per request**, and what
+goes over it is **the first search an isolate answers**: the first run of the
+parser, the policy and the routing code, and the first read of the values they
+need. Cloudflare's analytics report two figures for a request that starts an
+isolate, and they are different things:
 
-**That remainder was `nodejs_compat`, not module initialization.** Measured
+- **Request CPU** (`cpuTimeUs`) is what the 10ms is about.
+- **Startup CPU** (`startupCpuTimeUs`), the module's own evaluation, is a metric
+  of its own with a limit of its own (1 second). Cloudflare's documentation does
+  not say in so many words that it is left out of the 10ms; the figures are
+  reported apart. On 2026-12-25 a 404 that started an isolate showed 1.2ms of
+  request CPU beside ~52ms of startup.
+
+Measured in production that day (build 9534487d, medians by query):
+
+| `/cards/search` | request CPU |
+|---|---:|
+| the request that starts the isolate | 15–33ms |
+| most later ones | 3–5ms |
+
+The page's size hardly matters: 11KB and 832KB cost the same. So the traffic
+decides the median: 14.4ms on a deployment where about four fifths of the requests
+start an isolate, 2.5ms on one where about 2% do. A cold search over 10ms relies on
+the leeway Cloudflare gives a Worker that goes over "infrequently", which it does
+not put a number on.
+
+Three rules follow. A lookup in a fresh isolate should not index what it reads once:
+a tag is looked up in the oracle-tags blob's text rather than in a Map of all of it.
+Nor may a lookup a query can repeat cost a scan: that text is binary-searched,
+because a query holds up to ~300 tags. And do not warm the parser at module scope: in
+local workerd that took ~1.2ms off the first search and added ~12ms to every isolate
+start, the Durable Objects' included.
+
+The routing filter's load stays on an isolate's first request, though most searches
+never read it. Putting it off to the second saves the first about 1ms of local CPU,
+and costs Durable Object requests: with no copy in the colo, a by-id lookup that
+comes second then asks all twelve partitions instead of one, and so does each lookup
+overlapping it.
+
+**The history of the startup figure**, from here to "Request work, warm". It was
+written when startup was taken to be most of what a cold `/search` is billed for
+(1–2ms on a live isolate, 7–13ms otherwise, and `/get_catalog` the same). The
+measurements stand, of the "Worker Startup Time" an upload prints; that reading of
+them is superseded by the table above. The upload printed 10ms for this Worker
+against **5ms for a hello-world with the same bindings**.
+
+**The other 5ms was `nodejs_compat`, not module initialization.** Measured
 2026-09-09 with three unpromoted uploads per arm, interleaved: with the flag,
 startup reported 9/12/12ms; with no compatibility flags at all, 4/4/5ms — the
 hello-world floor. The bundle has no `node:` import, no `process` and no
@@ -324,7 +361,7 @@ without re-measuring. Module-scope evaluation of the bundle itself is ~2.4ms in
 a local V8, spread over ~1,100 small statements with none above 0.16ms, so there
 is no structural fix left in the script: the remaining 4–5ms is the platform.
 
-What reaches it is what the isolate must *load*, and only that. Measured, each
+What reaches startup is what the isolate must *load*, and only that. Measured, each
 as its own uploaded version: minifying (212KB→118KB of JS), dropping the import
 pipeline (56KB of JS plus its 1.1MB wasm) and dropping the 1.4MB engine wasm
 all reported the same 10ms — one of them 12ms, which puts the metric's noise at
@@ -355,10 +392,12 @@ same data. (It has since left the bundle entirely and ships with the store; see
 "Tag aliases" below.) So the rule that survives is about module scope, not
 script size: keep out of it anything a request does not build.
 
-Request work itself is that 1–2ms, and the engine encodes results inside the
-Durable Object so the isolate never parses, clones and re-encodes the same
-rows (~28% of it). The query is 1–2ms of DO CPU, metered separately against a
-30s limit rather than 10ms.
+**Request work, warm.** The 1–2ms above is a `/search` on a live isolate in the
+older measurements; the 3–5ms in the table is `/cards/search` on 2026-12-25, and
+neither is an isolate's first request. It is that small because the engine encodes
+results inside the Durable Object, so the isolate never parses, clones and
+re-encodes the same rows (~28% of it). The query itself is 1–2ms of DO CPU,
+metered separately against a 30s limit rather than 10ms.
 
 **A long query costs the isolate more than a long page does.** The benchmark's
 list of thirty names becomes about 16KB of filter tree, and other lists more.
