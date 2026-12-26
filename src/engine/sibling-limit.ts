@@ -51,10 +51,10 @@ export interface SiblingLoad {
 /** Hears a task's slot being taken: how long it waited, and whether it had to. Measurement only. */
 export type SlotObserver = (waitedMs: number, queued: boolean) => void;
 
-/** The gather a call was for has failed: the call was not sent. */
+/** The gather a call was for is over: the call was not sent. */
 export class GatherAbandonedError extends Error {
 	constructor() {
-		super("the gather this call was for has failed; it was not sent");
+		super("the gather this call was for is over; it was not sent");
 		this.name = "GatherAbandonedError";
 	}
 }
@@ -109,6 +109,12 @@ export class SiblingLimiter {
 		}).then(() => {
 			// The slot was handed over still counted (see release), so only the tallies move.
 			this.load.queued--;
+			// The gather ended since the slot was handed over: too late for close() to find this call
+			// waiting, and too early for it to be out. Nothing is in line for the slot any more.
+			if (this.isClosed) {
+				this.openCalls--;
+				throw new GatherAbandonedError();
+			}
 			this.load.open++;
 			onStart?.(Date.now() - askedAt, true);
 			return this.settle(task);
@@ -121,9 +127,10 @@ export class SiblingLimiter {
 	}
 
 	/**
-	 * The gather has failed: refuse every call still waiting for a slot, and every later one. That is
+	 * The gather is over: refuse every call still waiting for a slot, and every later one. That is
 	 * its queue, its hedges, and what a grouped sibling would be asked directly (sibling-split.ts),
-	 * all of which come through here. Calls already out keep their slots until they settle.
+	 * all of which come through here. A call that has been handed a slot and has not started refuses
+	 * itself (`run`). Calls already out keep their slots until they settle.
 	 */
 	close(): void {
 		this.isClosed = true;
