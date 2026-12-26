@@ -212,6 +212,13 @@ export const PHASE_ONE_DEADLINE_MS = 45_000;
  */
 export const KEY_LEASE_MS = 75_000;
 
+/**
+ * How much of the isolate's room may go to rows sent ahead of a page (next-page.ts). They are counted
+ * with the keys, so they never add to KEY_BUDGET_BYTES, and a page that finds this taken is gathered
+ * without them.
+ */
+export const AHEAD_BUDGET_BYTES = 3_000_000;
+
 /** A gather's share of the isolate's room. */
 export interface KeyLease {
 	release(): void;
@@ -224,7 +231,7 @@ export interface KeyLease {
  * limit already. So what is held stays under the limit, one page, and the small pages' few keys.
  */
 export class KeyBudget {
-	private readonly leases = new Set<{ bytes: number; at: number; over: object | null }>();
+	private readonly leases = new Set<{ bytes: number; at: number; over: object | null; ahead?: true }>();
 
 	constructor(
 		private readonly limit = KEY_BUDGET_BYTES,
@@ -263,9 +270,17 @@ export class KeyBudget {
 		return this.hold(bytes, gather);
 	}
 
+	/** Room for rows nobody needs sent ahead: null rather than over either limit, and the page fetches them. */
+	spare(bytes: number): KeyLease | null {
+		let ahead = 0;
+		if (this.held + bytes > this.limit) return null;
+		for (const lease of this.leases) if (lease.ahead) ahead += lease.bytes;
+		return ahead + bytes > AHEAD_BUDGET_BYTES ? null : this.hold(bytes, null, true);
+	}
+
 	/** Counts bytes that will be held whatever the answer: a small page's, or a sample's. */
-	hold(bytes: number, over: object | null = null): KeyLease {
-		const lease = { bytes, at: this.now(), over };
+	hold(bytes: number, over: object | null = null, ahead = false): KeyLease {
+		const lease = { bytes, at: this.now(), over, ...(ahead ? { ahead } : {}) };
 		this.leases.add(lease);
 		return { release: () => void this.leases.delete(lease) };
 	}

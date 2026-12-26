@@ -34,6 +34,16 @@ import {
 	sampledBytes,
 	wholeBytes,
 } from "./deep-page";
+import {
+	type CarriedPage,
+	type CarriedRows,
+	type CarryAsk,
+	type PageCut as Cut,
+	carriedBytes,
+	carryBudget,
+	type PageCuts,
+	takeCarried,
+} from "./next-page";
 import { decodeReply, REPLY_LZ4, type ReplyEncoding } from "./reply-lz4";
 import { type EngineSearchOptions, EngineUnavailableError } from "./types";
 
@@ -471,11 +481,18 @@ const WHOLE: MergeWindow = { from: 0, to: Number.POSITIVE_INFINITY };
  * It walks the packets' own bytes and stops at the end of the window: an entry before it costs its
  * comparisons and nothing on the heap (see KeyStream).
  *
+ * `taken`, when given, is told how many entries of each stream lie before the end of the window: where
+ * the next page starts in each (next-page.ts).
+ *
  * The streams with an entry left are kept sorted by their head entry, so the next row is always the
  * first of them, and its stream's next entry finds its place by binary search: about four
  * comparisons a row at twelve partitions, where scanning every head took eleven.
  */
-export function mergeKeyStreams(streams: readonly KeyStream[], { from, to }: MergeWindow = WHOLE): MergedRef[] {
+export function mergeKeyStreams(
+	streams: readonly KeyStream[],
+	{ from, to }: MergeWindow = WHOLE,
+	taken?: number[],
+): MergedRef[] {
 	/** Per stream, its head entry: the key's bounds in the stream's bytes, its vpid, its local index. */
 	const keyAt = streams.map(() => 0);
 	const keyEnd = streams.map(() => 0);
@@ -535,6 +552,7 @@ export function mergeKeyStreams(streams: readonly KeyStream[], { from, to }: Mer
 		readHead(p, (keyEnd[p] as number) + 4);
 		place(p);
 	}
+	taken?.push(...index);
 	return out;
 }
 
@@ -623,18 +641,19 @@ export function pickShared(
  * head — and each comes out owned by the partition that sent it, at {@link NOT_INLINE}. The page
  * is exact for the reason {@link mergeWithArtless} gives, once a candidate: the streams leave
  * these printings out, so a candidate among the first `offset + limit` is in its true place and
- * one after them is past the window.
+ * one after them is past the window. `taken` is told of an answer with no such row alone.
  */
 export function mergeApart(
 	streams: readonly KeyStream[],
 	artless: readonly (ArtlessCandidate | undefined)[],
 	shared: readonly (readonly SharedCandidate[] | undefined)[],
 	window: MergeWindow = WHOLE,
+	taken?: number[],
 ): { merged: MergedRef[]; apart: number } {
 	const chosen: { partition: number; candidate: ArtlessCandidate }[] = pickShared(shared);
 	const owner = pickArtless(artless);
 	if (owner !== undefined) chosen.push({ partition: owner, candidate: artless[owner] as ArtlessCandidate });
-	if (chosen.length === 0) return { merged: mergeKeyStreams(streams, window), apart: 0 };
+	if (chosen.length === 0) return { merged: mergeKeyStreams(streams, window, taken), apart: 0 };
 	chosen.sort((a, b) => compareKeys(a.candidate.key, b.candidate.key) || a.partition - b.partition);
 	// The extra stream's "vpid" is the candidate's place in `chosen`, so the merge's tiebreak on
 	// equal keys is that order and each ref leads back to its candidate.
@@ -779,6 +798,9 @@ export interface RowShaping {
 	 * options' own offset and limit. A build without it ignores the field and answers those options,
 	 * which ask for one key; the reply of one that knows it says `ranked`. */
 	ranks?: KeyWindowAsk;
+	/** Phase 1 of a page whose predecessor this gather's object cut: send these rows beside the keys
+	 * (next-page.ts). A build without it ignores the field and sends the keys alone. */
+	carry?: CarryAsk;
 }
 
 export const ROWS_SHAPING: RowShaping = { shape: "rows", baseUrl: "" };
@@ -806,6 +828,9 @@ export interface SearchKeysReply {
 	sampled?: { step: number };
 	/** Set on the answer to `RowShaping.ranks`: `packed` holds the keys at those ranks. */
 	ranked?: true;
+	/** The rows `RowShaping.carry` asked for, in `shape`, beside a `packed` that is the same without
+	 * them. Absent when there are none to send. */
+	carried?: CarriedRows;
 	/**
 	 * How long THIS partition spent acquiring its store before answering, in ms — nonzero only
 	 * when the call woke it. Absent from a build predating the field, which reads as 0.
@@ -822,6 +847,10 @@ export interface SearchKeysReply {
 	 */
 	warm?: boolean;
 }
+
+/** What a phase-1 reply takes: its keys, and the rows beside them. */
+export const replyBytes = ({ packed, carried }: SearchKeysReply): number =>
+	packed.byteLength + (carried?.packed.byteLength ?? 0);
 
 /** One partition's phase-2 answer. */
 export interface FetchRowsReply {
@@ -891,6 +920,9 @@ export interface GatherObserver {
 	phase(phase: GatherPhase): void;
 	/** The page as cut, and the inline rows each client's keys carried. */
 	page(page: readonly MergedRef[], inlineRows: readonly (readonly Uint8Array[])[], locals: readonly boolean[]): void;
+	/** Before `page`, for a later page that rows could have been sent ahead for (next-page.ts): whether
+	 * the page before it left a cut, and what came of asking, or null when there was no asking. */
+	followed?(known: boolean, carried: CarriedPage | null): void;
 }
 
 /** How long to let stragglers finish their commit before phase 1 is re-asked.
@@ -923,6 +955,10 @@ export interface GatherShaping extends RowShaping {
 	 * whether it asked the right partitions (search-engine-do.ts `gatherPasses`): a frame it was going
 	 * to throw away must not be able to fail the gather that replaces it. Read here, never sent. */
 	stillWanted?: () => Promise<boolean>;
+	/** Where to keep how far each page reads into its partitions, and to look for how far the page
+	 * before this one did (next-page.ts). Absent, and no later page has rows sent ahead. Read here,
+	 * never sent. */
+	cuts?: PageCuts;
 }
 
 /** Row JSON in, row JSON out: the shaping /search's row and columnar transports run in. */
@@ -1137,6 +1173,8 @@ interface PhaseOne {
 	observer: GatherObserver | null;
 	/** Which clients answer in this object, for the observer: a wrapped client no longer says. */
 	locals: readonly boolean[];
+	/** Which partition each client is. */
+	partitions: readonly number[];
 	calls: PhaseOneCalls;
 	keyBudget: KeyBudget;
 	/** Whose room it is, the same for every try (KeyBudget.admit). */
@@ -1290,10 +1328,14 @@ function gateReplies(replies: readonly SearchKeysReply[], asked: RowShape): bool
  * inline rows of a first page of few keys, which are the page itself.
  */
 async function cutPage(
-	{ clients, opts, shaping: gathering, sleep, observer, locals, calls }: PhaseOne,
+	one: PhaseOne,
 	probedMs: number,
+	/** Set on a page gathered whole because it is early and there is room: it may use the cut the page
+	 * before it left. Any page this cuts leaves one. */
+	early = false,
 ): Promise<PageCut> {
-	const { decodeLz4, onlyBuild, stillWanted, ...shaping } = gathering;
+	const { clients, opts, shaping: gathering, sleep, observer, locals, partitions, calls } = one;
+	const { decodeLz4, onlyBuild, stillWanted, cuts, ...shaping } = gathering;
 	// Clamped to u32 as a safety net: `QueryOptions` deserializes `limit` as a
 	// 32-bit usize on wasm32, and an offset that overflowed it was a 500 where
 	// Scryfall answers 422. No real page reaches it: a deep one is probed first.
@@ -1307,7 +1349,12 @@ async function cutPage(
 	const budget = inlineRowBudget(opts.offset, opts.limit, clients.length);
 	// Only this ask may be answered compressed: it is the one whose replies carry whole cards.
 	const accept = decodeLz4 !== undefined && budget > 0 && shaping.shape === "cards" ? REPLY_LZ4 : undefined;
-	const asked: RowShaping = accept === undefined ? shaping : { shape: shaping.shape, baseUrl: shaping.baseUrl, accept };
+	const following = early && cuts !== undefined && opts.offset > 0;
+	const before = following ? cuts.find(opts, partitions) : undefined;
+	const carry = before && carryAsk(one, before);
+	const extra: Partial<RowShaping> | undefined = accept !== undefined ? { accept } : carry && { carry };
+	const asked: RowShaping =
+		extra === undefined ? shaping : { shape: shaping.shape, baseUrl: shaping.baseUrl, ...extra };
 	observer?.phase("keys");
 	const replies = await askKeys(calls, clients, phase1, budget, asked, sleep);
 	observer?.phase("page");
@@ -1321,7 +1368,9 @@ async function cutPage(
 
 	const legacy = gateReplies(replies, shaping.shape);
 
-	if (accept !== undefined && stillWanted !== undefined && !(await calls.wait(stillWanted()))) {
+	// Asked wherever a reply may be a frame, whichever ask offered it: the keys' own or the rows' beside them.
+	const framed = accept ?? carry?.accept;
+	if (framed !== undefined && stillWanted !== undefined && !(await calls.wait(stillWanted()))) {
 		return { ...NO_PAGE, acquireMs, builtAt, discarded: true };
 	}
 
@@ -1334,16 +1383,36 @@ async function cutPage(
 	// `unique=art` only, and only when the query matches a printing with no illustration id or
 	// one whose artwork another card carries: one row for all the former, one for each such
 	// artwork, chosen among the partitions' candidates, merged in and counted once each.
+	const next = opts.offset + opts.limit;
+	const taken: number[] = [];
 	const { merged: window, apart } = mergeApart(
 		packets.map((p) => p.entries),
 		packets.map((p) => p.artless),
 		packets.map((p) => p.shared),
-		{ from: opts.offset, to: opts.offset + opts.limit },
+		{ from: opts.offset, to: next },
+		taken,
 	);
 	const total = packets.reduce((s, p) => s + p.total, 0) + apart;
+	// Where the next page starts, if there is one and it will be gathered this way. Rows kept apart are
+	// in no stream, so an answer that has them leaves no cut.
+	if (cuts !== undefined && apart === 0 && next < total && next < DEEP_OFFSET_PROBE) {
+		const multilingual = opts.includeMultilingual === true;
+		cuts.keep(opts, { next, build: builtAt, multilingual, widened, partitions, taken, left: total - next });
+	}
 	let inlineRows = packets.map((p) => p.inlineRows);
-	const carried = inlineRows.map((rows) => rows.length);
-	const byPartition = owedRows(window, carried);
+	const prefixes = inlineRows.map((rows) => rows.length);
+	const ahead = carry
+		? takeCarried(
+				window,
+				// A build that does not name its rows' shape cannot have been asked for any.
+				replies.map((r) => (r.shape === undefined ? undefined : r.carried)),
+				carry.accept,
+				decodeLz4,
+			)
+		: null;
+	const isAhead = ({ partition, index }: MergedRef) => ahead?.rows[partition]?.[index] !== undefined;
+	const byPartition = owedRows(ahead ? window.filter((ref) => !isAhead(ref)) : window, prefixes);
+	if (following) observer?.followed?.(before !== undefined, ahead);
 	observer?.page(window, inlineRows, locals);
 	// Each inline row is a view of its whole packet, and lives as long as the page. A long page's keys
 	// are megabytes no lease counts by then, so it keeps copies of its own rows and lets the packets go.
@@ -1355,8 +1424,29 @@ async function cutPage(
 		}
 		inlineRows = own;
 	}
+	if (ahead) inlineRows = inlineRows.map((rows, p) => Object.assign([...rows], ahead.rows[p]));
 	const storeKeys = replies.map((r) => r.storeKey);
 	return { page: window, byPartition, inlineRows, legacy, storeKeys, total, acquireMs, widened, builtAt };
+}
+
+/**
+ * The rows to have sent along with the keys of the page that starts at `cut`, or undefined for none: too
+ * few partitions to save a call worth having, or no room for the rows beside the isolate's keys.
+ */
+function carryAsk(
+	{ clients, opts, shaping, locals, partitions, calls, keyBudget }: PhaseOne,
+	cut: Cut,
+): CarryAsk | undefined {
+	const rows = carryBudget(Math.min(opts.limit, cut.left), clients.length);
+	const lease = rows > 0 ? keyBudget.spare(carriedBytes(locals.filter((local) => !local).length)) : null;
+	if (lease === null) return undefined;
+	calls.charge(lease);
+	const from: number[] = [];
+	for (const [i, p] of partitions.entries()) {
+		while (from.length <= p) from.push(-1);
+		if (!locals[i]) from[p] = cut.taken[i] as number;
+	}
+	return { build: cut.build, from, rows, ...(shaping.decodeLz4 === undefined ? {} : { accept: REPLY_LZ4 }) };
 }
 
 /** What one key from each partition, or a sample of them, says of the query. */
@@ -1376,7 +1466,7 @@ async function probe(
 	ranMs: number,
 ): Promise<Probe & { acquireMs: number }> {
 	const { clients, opts, sleep, observer, calls } = one;
-	const { decodeLz4: _decode, stillWanted: _wanted, reshape: _reshape, onlyBuild, ...shaping } = one.shaping;
+	const { decodeLz4: _d, stillWanted: _w, reshape: _r, cuts: _c, onlyBuild, ...shaping } = one.shaping;
 	observer?.phase("probe");
 	// The options are the plain probe's, which is what a build that knows no `sample` answers: one key
 	// and the exact total. `limit: 1` rather than 0 because upstream gives `limit=0` a meaning.
@@ -1412,7 +1502,7 @@ async function cutSampledPage(
 	ranMs: number,
 ): Promise<{ cut: PageCut } | { cut: null; acquireMs: number; whole: number; moved: boolean }> {
 	const { clients, opts, sleep, observer, locals, calls, keyBudget } = one;
-	const { decodeLz4: _decode, stillWanted: _wanted, reshape: _reshape, onlyBuild: _only, ...shaping } = one.shaping;
+	const { decodeLz4: _d, stillWanted: _w, reshape: _r, cuts: _c, onlyBuild: _o, ...shaping } = one.shaping;
 	const reach = Math.min(opts.offset + opts.limit, 0xffff_ffff);
 	calls.charge(keyBudget.hold(keyBytes(clients.length * Math.min(reach, KEY_SAMPLES))));
 	const probed = await probe(one, { keys: reach, samples: KEY_SAMPLES }, ranMs);
@@ -1521,7 +1611,7 @@ async function road(trying: Trying): Promise<PageCut> {
 		if (lease !== null) {
 			return trying.once((one) => {
 				one.calls.charge(lease);
-				return cutPage(one, 0);
+				return cutPage(one, 0, true);
 			});
 		}
 	}
@@ -1609,14 +1699,15 @@ async function bothPhases(
 	/** What bounds the keys this isolate's gathers hold between them: its own, but for a test. */
 	keyBudget: KeyBudget = ISOLATE_KEYS,
 ): Promise<GatheredPage> {
-	const { decodeLz4: _decode, onlyBuild: _only, stillWanted: _wanted, ...shaping } = gatherShaping;
+	const { decodeLz4: _d, onlyBuild: _o, stillWanted: _w, cuts: _c, ...shaping } = gatherShaping;
 	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
 	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
 	const clients = (observer?.observe(partitionClients) ?? partitionClients).map((c) =>
 		tolerateUnknownShape(c, shaping.shape),
 	);
 	const locals = partitionClients.map((c) => c.who?.local === true);
-	const cut = await phaseOne({ clients, opts, shaping: gatherShaping, sleep, observer, locals, keyBudget });
+	const partitions = partitionClients.map((c, i) => c.who?.partition ?? i);
+	const cut = await phaseOne({ clients, opts, shaping: gatherShaping, sleep, observer, locals, partitions, keyBudget });
 	const { page, byPartition, inlineRows, legacy, storeKeys, ...answer } = cut;
 	if (page.length === 0) return { ...answer, slots: [] };
 

@@ -84,15 +84,19 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 
 | Field | Meaning |
 |---|---|
-| `key_bytes` | Accepted key packets as they arrived, inline rows included, before decoding |
+| `key_bytes` | Accepted key packets as they arrived, inline rows and rows sent ahead (`next_bytes`) included, before decoding |
 | `inline`, `inline_bytes` | Rows siblings sent along with their keys |
 | `inline_used`, `inline_used_bytes` | Of those, the ones on the page |
+| `next_known` | Only on a later page that rows could have been sent ahead for (`src/engine/next-page.ts`): 1 when this isolate had cut the page before it |
+| `next_asked` | 1 when siblings were asked for rows from that cut on. 0 beside `next_known=1` means there was no room for them, or too few partitions. |
+| `next_rows`, `next_bytes` | Rows they sent, and what those took on the wire |
+| `next_used`, `next_used_bytes` | Of those, the ones on the page. The bytes are of decoded rows, so they can exceed `next_bytes`. |
 | `row_calls`, `row_bytes`, `rows_asked` | Follow-up calls, their packets as they arrived, and the rows they were for |
 | `page`, `own_rows` | Rows on the page, and those from the coordinator's own partition |
 | `probe_calls`, `probe_bytes` | The deep probe's |
 | `old`, `old_bytes` | Replies that arrived and were discarded: from another build, or from a run at the wrong number of partitions |
 
-`page = own_rows + inline_used + rows_asked`. Everything accepted from siblings is `key_bytes + row_bytes + probe_bytes + old_bytes`.
+`page = own_rows + inline_used + next_used + rows_asked`. Everything accepted from siblings is `key_bytes + row_bytes + probe_bytes + old_bytes`.
 
 **Wakes**
 
@@ -118,6 +122,7 @@ Then comes the coordinator's report, or one of two words. `unreported` means the
 - **Is the six-call limit costing anything?** Compare `keys_last_wait` with `keys_last_call`. A large `wait_max` with a small `keys_last_wait` cost nothing: the call that queued was not the one the page waited for.
 - **Is one sibling slow?** Group by `keys_last_p`. One partition far over its share is an object, not the fan-out.
 - **Are inline rows worth sending?** `inline_used_bytes / inline_bytes` is the share that was needed; `row_calls` is what sending fewer would add to.
+- **Do later pages find their cut?** Among `cards/search:` lines with `next_known`, its mean is the share of early later pages whose predecessor the same isolate gathered, and `calls` by `next_asked` is what that saved. Page 1 served from the edge cache, another shard replica, a restarted isolate and a page asked for out of turn all read as `next_known=0`.
 - **Would a smaller packet help?** Correlate `keys_last_call` with `key_bytes / remote` among samples with `cold=0`, `retries=0` and `hedges=0`. A wake hides everything else.
 - **Slow with everything here small?** Look at `rpc − total`, then at `ask − rpc`.
 
