@@ -18,9 +18,10 @@
  * inside the shaping, so the retry, the hedge, the neighbour's copy and a split gather's relay all
  * repeat it, and a frame crosses the relay as it was sent.
  *
- * WHAT STAYS RAW: this object's own partition, every page but the first, row and column shapes (a CSV
- * page's among them, csv-page.ts), the deep-page probe, phase 2, a packet with no rows in it or
- * outside the bounds, and one a frame would not shrink.
+ * WHAT STAYS RAW: this object's own partition, the keys of every page but the first, row and column
+ * shapes (a CSV page's among them, csv-page.ts), the deep-page probe, phase 2, a packet with no rows in
+ * it or outside the bounds, and one a frame would not shrink. The rows a later page's siblings send
+ * beside their keys (next-page.ts) are framed on the same terms, on their own.
  *
  * WHERE IT IS UNDONE. Once per accepted reply, in runTwoPhase, after the replies agree on a build (the
  * caller's, where it can use only one), a sort-key version and a shape, and the caller still wants
@@ -78,6 +79,11 @@ export function decodeReply(
 	if (encoding !== accepted || decode === undefined || reply.shape !== "cards") {
 		throw new Error(`gather: a ${reply.shape ?? "unshaped"} reply is encoded as ${encoding}, which was not asked for`);
 	}
+	return undoFrame(packed, encoding, decode);
+}
+
+/** A frame's bytes, its lengths checked against the bounds and each other first. */
+function undoFrame(packed: Uint8Array, encoding: ReplyEncoding, decode: (frame: Uint8Array) => Uint8Array): Uint8Array {
 	const size = packed.byteLength;
 	if (size <= FRAME_HEADER || size >= REPLY_LZ4_MAX_RAW) throw new Error(`gather: a ${size}-byte ${encoding} reply`);
 	const header = new DataView(packed.buffer, packed.byteOffset, FRAME_HEADER);
@@ -95,4 +101,33 @@ export function decodeReply(
 		throw new Error(`gather: a ${encoding} reply decoded to ${packet.byteLength} bytes, not ${raw}`);
 	}
 	return packet;
+}
+
+/**
+ * A row packet (gather.ts decodeRowPacket) that a partition sends beside its keys (next-page.ts): a
+ * frame when the asker takes one, the packet is within the bounds and the frame is smaller.
+ */
+export function packRows(
+	packed: Uint8Array,
+	accept: ReplyEncoding | undefined,
+	encode: (packet: Uint8Array) => Uint8Array,
+): { packed: Uint8Array; encoding?: ReplyEncoding } {
+	if (accept !== REPLY_LZ4) return { packed };
+	if (packed.byteLength < REPLY_LZ4_MIN_RAW || packed.byteLength > REPLY_LZ4_MAX_RAW) return { packed };
+	const frame = encode(packed);
+	return frame.byteLength > 0 && frame.byteLength < packed.byteLength
+		? { packed: frame, encoding: REPLY_LZ4 }
+		: { packed };
+}
+
+/** {@link packRows} undone. Throws on an encoding that was not asked for and on a bad frame. */
+export function unpackRows(
+	{ packed, encoding }: { packed: Uint8Array; encoding?: ReplyEncoding },
+	accepted: ReplyEncoding | undefined,
+	decode: ((frame: Uint8Array) => Uint8Array) | undefined,
+): Uint8Array {
+	if (encoding === undefined) return packed;
+	if (encoding !== accepted || decode === undefined)
+		throw new Error(`rows encoded as ${encoding}, which was not asked for`);
+	return undoFrame(packed, encoding, decode);
 }

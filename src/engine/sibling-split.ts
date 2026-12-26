@@ -40,6 +40,7 @@
 import type { PartitionClient, RowShaping, SearchKeysReply, SentObserver } from "./gather";
 import type { SiblingCallTiming } from "./gather-health";
 import type { GroupMeasure } from "./gather-telemetry";
+import { keysAlone } from "./next-page";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
 import type { EngineSearchOptions } from "./types";
 
@@ -91,6 +92,9 @@ export interface SearchKeysGroupReply {
  * entry did) it asks of its own client, exactly as an ungrouped partition would. Every later
  * searchKeys, and every fetchRows and refresh, is the client's own.
  *
+ * But for the rows sent ahead of a page (next-page.ts), which only the group is asked for: a call to it
+ * that was given up on may still bring them, and a partition's own client cannot know (CarryCalls).
+ *
  * `heard` is told each reply the group delivered, with the timing the second invocation measured,
  * so the coordinator's trace and stall verdict still see every sibling call.
  */
@@ -111,10 +115,12 @@ export function splitClients(
 	const spent = new Set<number>();
 	return clients.map((client, partition) => {
 		if (!members.has(partition)) return client;
+		const direct: PartitionClient["searchKeys"] = (opts, inlineRows, shaping, sent) =>
+			client.searchKeys(opts, inlineRows, keysAlone(shaping), sent);
 		return {
 			...client,
 			searchKeys: async (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping, sent?: SentObserver) => {
-				if (spent.has(partition)) return client.searchKeys(opts, inlineRows, shaping, sent);
+				if (spent.has(partition)) return direct(opts, inlineRows, shaping, sent);
 				spent.add(partition);
 				if (group === null) {
 					group = {
@@ -125,7 +131,7 @@ export function splitClients(
 				const [askedOpts, askedInline, askedShaping] = group.args;
 				// Another ask than the one the group carried: this partition's own, as without a group.
 				if (askedOpts !== opts || askedInline !== inlineRows || askedShaping !== shaping) {
-					return client.searchKeys(opts, inlineRows, shaping, sent);
+					return direct(opts, inlineRows, shaping, sent);
 				}
 				const answered = await group.reply;
 				// Taken out, not looked up: `group` lives as long as the gather does, and a reply left in it
@@ -137,7 +143,7 @@ export function splitClients(
 					return entry.reply;
 				}
 				if (entry) heard(entry);
-				return client.searchKeys(opts, inlineRows, shaping, sent);
+				return direct(opts, inlineRows, shaping, sent);
 			},
 		};
 	});

@@ -22,7 +22,16 @@ import {
 	mergeCatalogParts,
 	setCatalogWaitsForTests,
 } from "../../src/engine/catalog-tables";
-import { ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
+import {
+	AHEAD_BUDGET_BYTES,
+	ISOLATE_KEYS,
+	KEY_BUDGET_BYTES,
+	KEY_SAMPLES,
+	keyBytes,
+	sampleKeys,
+} from "../../src/engine/deep-page";
+import type { RowShaping } from "../../src/engine/gather";
+import { carriedBytes, carryRows } from "../../src/engine/next-page";
 import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
@@ -2342,6 +2351,349 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 		} finally {
 			quiet.mockRestore();
 		}
+	});
+});
+
+describe("a later page of cards through the real coordinator (next-page.ts)", () => {
+	const N = 12;
+	const OWN = 9;
+	const COUNT = 100;
+	const LIMIT = 175;
+	/** Rank `r` of the merged order is partition `r % 12`'s row `floor(r / 12)`; big enough to be framed. */
+	const row = (rank: number) => new TextEncoder().encode(`{"rank":${rank},"text":"${"lorem ipsum ".repeat(200)}"}`);
+	const rows = (p: number, vpids: number[]) => encodeRowPacket(vpids.map((v) => row(v * N + p)));
+	const keys = (p: number, { offset, limit }: { offset: number; limit: number }) =>
+		encodeKeyPacket({
+			total: COUNT,
+			entries: Array.from({ length: Math.min(COUNT, offset + limit) }, (_, i) => {
+				const key = new Uint8Array(4);
+				new DataView(key.buffer).setUint32(0, i * N + p);
+				return { key, vpid: i };
+			}),
+		});
+	const page = (offset: number) => {
+		const ranks = Array.from({ length: Math.min(LIMIT, N * COUNT - offset) }, (_, i) => offset + i);
+		return `[${ranks.map((r) => new TextDecoder().decode(row(r))).join(",")}]`;
+	};
+	const MANIFEST = {
+		store_key: "card-store-v1-7.store",
+		store_bytes: 10 * N,
+		built_at: "7",
+		card_count: N,
+		partition_count: N,
+		format_version: ARCHIVE_FORMAT_VERSION,
+		partitions: Array.from({ length: N }, (_, p) => ({
+			store_key: `card-store-v1-7-p${p}.store`,
+			store_bytes: 10,
+			chunk_count: 1,
+			card_count: 1,
+		})),
+	};
+	type Page = { totalCards: number; cardsBytes: Uint8Array; gatherReport?: string };
+	type Coordinator = {
+		gatherScryfallSearch(o: unknown, baseUrl: string): Promise<Page>;
+		gatherSearchAsJson(o: unknown, shape: string): Promise<Page>;
+		searchKeysGroup(...args: unknown[]): Promise<unknown>;
+		searchKeys(o: unknown, inline: number, shaping: unknown): Promise<Record<string, unknown>>;
+	};
+
+	interface Region {
+		cold?: boolean;
+		old?: number[];
+		stuck?: number[];
+		landing?: Promise<void>;
+		dropped?: number;
+		broken?: boolean;
+	}
+	/** The coordinator and its siblings: `old` ones have never heard of `carry`; `stuck` is late with its
+	 * first answer, until `landing` if given, and `dropped` loses it. */
+	function region({ cold = false, old = [], stuck = [], landing, dropped = -1, broken = false }: Region = {}) {
+		gatherStore = {
+			ownLoad: Promise.resolve(),
+			loaded: !cold,
+			ownLoadMs: 0,
+			events: [],
+			manifest: MANIFEST,
+			ops: {
+				storeKey: `card-store-v1-7-p${OWN}.store`,
+				sortKeyVersion: () => 1,
+				queryKeys: (opts: { offset: number; limit: number }) => keys(OWN, opts),
+				fetchRows: (vpids: number[]) => {
+					if (broken) throw new Error("rows cannot be read");
+					return rows(OWN, vpids);
+				},
+			},
+		} as never;
+		const seen = { asked: [] as string[], carries: [] as unknown[], groups: 0 };
+		const sibling = (p: number) => ({
+			async searchKeys(opts: { offset: number; limit: number }, inline: number, shaping: RowShaping) {
+				const { carry } = structuredClone({ carry: shaping.carry });
+				seen.asked.push(`keys:${p}`);
+				seen.carries.push(carry);
+				const first = seen.asked.filter((a) => a === `keys:${p}`).length === 1;
+				await new Promise((resolve) => setTimeout(resolve, 1));
+				if (p === dropped && first) throw Object.assign(new Error("Network connection lost."), { retryable: true });
+				if (stuck.includes(p) && first) {
+					setTimeout(() => {
+						clock += 600;
+					}, 3);
+					await (landing ?? new Promise((resolve) => setTimeout(resolve, 40)));
+				}
+				const storeKey = `card-store-v1-7-p${p}.store`;
+				const packed = keys(p, opts);
+				const carried =
+					carry && !old.includes(p)
+						? carryRows(carry, p, storeKey, packed, (v) => rows(p, v), lz4Codec.encode)
+						: undefined;
+				expect(inline > 0).toBe(opts.limit === LIMIT); // rows ride with a first page's keys alone
+				return { packed, storeKey, sortKeyVersion: 1, shape: shaping.shape, acquireMs: 0, ...(carried && { carried }) };
+			},
+			async fetchRows(vpids: number[], _fields: unknown, _key: unknown, shaping: RowShaping) {
+				seen.asked.push(`rows:${p}`);
+				return { rowsBytes: rows(p, vpids), shape: shaping.shape };
+			},
+		});
+		const selfId = { name: `engine-enam-p${OWN}` };
+		let engine: Coordinator;
+		const env = {
+			SEARCH_ENGINE: {
+				idFromName: (name: string) => name,
+				get: (id: string | typeof selfId) =>
+					id !== selfId
+						? sibling(Number((id as string).slice("engine-enam-p".length)))
+						: {
+								searchKeysGroup: (...args: unknown[]) => {
+									seen.groups++;
+									return engine.searchKeysGroup(...structuredClone(args));
+								},
+							},
+			},
+		};
+		const live = JSON.stringify(MANIFEST);
+		const sql = {
+			exec: (query: string) => ({
+				toArray: () => (query.trim().startsWith("SELECT json FROM live_manifest") ? [{ json: live }] : []),
+			}),
+		};
+		engine = new SearchEngine({ waitUntil: () => {}, storage: { sql }, id: selfId } as never, env as never) as never;
+		const get = async (query: string, offset: number, extra = {}) => {
+			seen.asked.length = seen.carries.length = 0;
+			const opts = { ...OPTS, ...extra, filterTreeJson: query, offset };
+			const got = await engine.gatherScryfallSearch(opts, "https://x");
+			expect(got.totalCards).toBe(N * COUNT);
+			expect(new TextDecoder().decode(got.cardsBytes)).toBe(page(offset));
+			const count = (kind: string) => seen.asked.filter((a) => a.startsWith(kind)).length;
+			return {
+				keys: count("keys"),
+				rows: count("rows"),
+				carries: seen.carries.filter(Boolean).length,
+				report: got.gatherReport,
+			};
+		};
+		return { engine, seen, get };
+	}
+	const OPTS = { unique: "card", prefer: "default", orderby: "name", direction: "asc", limit: LIMIT, fields: ["name"] };
+
+	beforeEach(() => resetSiblingMemoryForTests());
+	afterEach(() => {
+		gatherStore = null;
+		expect(ISOLATE_KEYS.held).toBe(0);
+	});
+
+	test("a walk: the first page as it was, each later one in one round, one asked out of turn in two", async () => {
+		const { get } = region();
+		expect(await get("walk", LIMIT)).toMatchObject({ keys: 11, rows: 11, carries: 0 });
+		await get("walk", 0);
+		for (const offset of [LIMIT, 2 * LIMIT, 3 * LIMIT]) {
+			expect(await get("walk", offset)).toMatchObject({ keys: 11, rows: 0, carries: 11 });
+		}
+		expect(await get("walk", 5 * LIMIT)).toMatchObject({ keys: 11, rows: 11, carries: 0 });
+		expect(await get("another", 4 * LIMIT)).toMatchObject({ keys: 11, rows: 11, carries: 0 });
+	});
+
+	test("a cold coordinator's second invocation passes the ask on, once for each sibling", async () => {
+		await region().get("cold", LIMIT);
+		resetSiblingMemoryForTests(); // nor has it heard from its siblings
+		const { get, seen } = region({ cold: true });
+		expect(await get("cold", 2 * LIMIT)).toMatchObject({ keys: 11, rows: 0, carries: 11 });
+		expect(seen.groups).toBe(1);
+	});
+
+	for (const cold of [false, true]) {
+		test(`${cold ? "cold" : "warm"}: a sibling on the build before is asked for its rows, and no other is`, async () => {
+			const query = `mixed ${cold}`;
+			await region().get(query, LIMIT);
+			resetSiblingMemoryForTests();
+			const { get, seen } = region({ cold, old: [2, 10] });
+			expect(await get(query, 2 * LIMIT)).toMatchObject({ keys: 11, rows: 2 });
+			expect(seen.asked.filter((a) => a.startsWith("rows"))).toEqual(["rows:2", "rows:10"]);
+		});
+	}
+
+	test("a sibling that is hedged or asked again is asked for the same, and is the only call added", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			for (const fault of [{ stuck: [4] }, { dropped: 4 }]) {
+				const query = JSON.stringify(fault);
+				await region().get(query, LIMIT);
+				const { get, seen } = region(fault);
+				expect(await get(query, 2 * LIMIT)).toMatchObject({ keys: 12, rows: 0, carries: 12 });
+				expect(new Set(seen.carries.map((c) => JSON.stringify(c))).size).toBe(1);
+				await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
+			}
+		} finally {
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
+
+	test("a split gather's late rows count as rows sent ahead until they land", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		const { promise: landing, resolve: land } = Promise.withResolvers<void>();
+		try {
+			await region().get("late", LIMIT);
+			resetSiblingMemoryForTests();
+			const { get, seen } = region({ cold: true, stuck: [10], landing });
+			expect(await get("late", 2 * LIMIT)).toMatchObject({ keys: 12, rows: 0, carries: 12 });
+			expect(seen.groups).toBe(1);
+			// The page is out and p10's first call is not back: its rows are still to come, and are counted
+			// once for the invocation that asked and once for the hedge.
+			expect(ISOLATE_KEYS.ahead).toBe(carriedBytes(2));
+			land();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(ISOLATE_KEYS.held).toBe(0);
+		} finally {
+			land();
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
+
+	describe("no copy of a sibling's rows is asked for without room for it", () => {
+		/** Runs `body` with every hedge at once, and gives the most rows ahead that were ever counted. */
+		async function mostAhead(body: () => Promise<void>): Promise<number> {
+			const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+			const quiet = spyOn(console, "warn").mockImplementation(() => {});
+			const { hold } = ISOLATE_KEYS;
+			let most = 0;
+			const watched = spyOn(ISOLATE_KEYS, "hold").mockImplementation((...args) => {
+				const lease = hold.apply(ISOLATE_KEYS, args);
+				most = Math.max(most, ISOLATE_KEYS.ahead);
+				return lease;
+			});
+			try {
+				await body();
+				await new Promise((resolve) => setTimeout(resolve, 45)); // let what is late land
+				expect(ISOLATE_KEYS.held).toBe(0);
+			} finally {
+				watched.mockRestore();
+				quiet.mockRestore();
+				restoreHedge();
+			}
+			expect(most).toBeLessThanOrEqual(AHEAD_BUDGET_BYTES);
+			return most;
+		}
+
+		// How many siblings' rows there is room for, and what the gather then asks. Eleven for the gather;
+		// cold, six more for its second invocation; and one for the hedge.
+		for (const [what, cold, room, asked] of [
+			["warm, a hedge with room", false, 12, { keys: 12, rows: 0, carries: 12 }],
+			["warm, a hedge without", false, 11, { keys: 12, rows: 1, carries: 11 }],
+			["cold, a hedge with room", true, 18, { keys: 12, rows: 0, carries: 12 }],
+			["cold, a hedge without", true, 17, { keys: 12, rows: 1, carries: 11 }],
+			["cold, a second invocation without", true, 16, { keys: 12, rows: 6, carries: 5 }],
+		] as const) {
+			test(what, async () => {
+				await region().get(what, LIMIT);
+				resetSiblingMemoryForTests();
+				const most = await mostAhead(async () => {
+					const others = ISOLATE_KEYS.spare(AHEAD_BUDGET_BYTES - carriedBytes(room));
+					const { get } = region({ cold, stuck: [10] });
+					expect(await get(what, 2 * LIMIT)).toMatchObject(asked);
+					others?.release();
+				});
+				expect(most).toBe(AHEAD_BUDGET_BYTES - (what.includes("invocation") ? carriedBytes(5) : 0));
+			});
+		}
+
+		// Two leave each second invocation its room, to the last sibling, and three leave it none.
+		for (const [pages, late] of [
+			[2, 4],
+			[3, 0],
+		] as const) {
+			test(`${pages} split pages at once, each with two late calls, beside all the keys there is room for`, async () => {
+				const queries = Array.from({ length: pages }, (_, i) => `split ${i} of ${pages}`);
+				for (const query of queries) await region().get(query, LIMIT);
+				resetSiblingMemoryForTests();
+				const { promise: landing, resolve: land } = Promise.withResolvers<void>();
+				const most = await mostAhead(async () => {
+					const regions = queries.map(() => region({ cold: true, stuck: [10, 11], landing }));
+					await Promise.all(regions.map(({ get }, i) => get(queries[i] as string, 2 * LIMIT)));
+					expect(regions.map(({ seen }) => seen.groups)).toEqual(queries.map(() => 1));
+					// Every page is out, and its two late calls are not back.
+					expect(ISOLATE_KEYS.ahead).toBe(carriedBytes(late));
+					expect(ISOLATE_KEYS.keys).toBe(pages * 2 * keyBytes(3 * LIMIT));
+					// Keys have all the room there is but for theirs, and rows only what is their own.
+					const left = KEY_BUDGET_BYTES - ISOLATE_KEYS.keys;
+					expect(ISOLATE_KEYS.take(left + 1, 1)).toBeNull();
+					const keys = ISOLATE_KEYS.take(left, 1);
+					expect(keys).not.toBeNull();
+					expect(ISOLATE_KEYS.spare(1)).toBeNull();
+					expect(ISOLATE_KEYS.held).toBe(KEY_BUDGET_BYTES + carriedBytes(late));
+					keys?.release();
+					land();
+				});
+				expect(most).toBe(carriedBytes(pages === 2 ? 34 : 33));
+			});
+		}
+	});
+
+	test("measured: what was known, asked, sent and used, with every row of the page accounted for", async () => {
+		const { get } = region({ old: [3] });
+		const fields = async (offset: number) => {
+			const { report } = await get("measured", offset, { measureGather: true });
+			return Object.fromEntries((report as string).split(" ").map((f) => f.split("="))) as Record<string, string>;
+		};
+		expect("next_known" in (await fields(0))).toBe(false);
+		expect(await fields(3 * LIMIT)).toMatchObject({ next_known: "0", next_asked: "0", row_calls: "11" });
+		const f = await fields(LIMIT);
+		expect(f).toMatchObject({ next_known: "1", next_asked: "1", row_calls: "1", inline: "0" });
+		expect(Number(f.next_rows)).toBe(10 * 26);
+		expect(Number(f.own_rows) + Number(f.next_used) + Number(f.rows_asked)).toBe(Number(f.page));
+		expect(Number(f.next_bytes)).toBeLessThan(Number(f.next_used_bytes));
+		expect(Number(f.key_bytes)).toBeGreaterThan(Number(f.next_bytes));
+	});
+
+	test("the row shape of /search is asked for no rows ahead", async () => {
+		const { engine, seen } = region();
+		for (const offset of [0, LIMIT]) {
+			await engine.gatherSearchAsJson({ ...OPTS, filterTreeJson: "rows", offset }, "rows");
+		}
+		expect(seen.carries.filter(Boolean)).toEqual([]);
+	});
+
+	test("a partition: its keys are the same bytes with the rows beside them, without, and when they fail", async () => {
+		const opts = { ...OPTS, filterTreeJson: "own", offset: 0, limit: 2 * LIMIT };
+		const from = Array.from({ length: N }, () => 15);
+		const carry = { build: "7", from, rows: 26, accept: REPLY_LZ4 };
+		const ask = (over: object, broken = false) =>
+			region({ broken }).engine.searchKeys(opts, 0, { shape: "cards", baseUrl: "", carry: { ...carry, ...over } });
+		const plain = await region().engine.searchKeys(opts, 0, { shape: "cards", baseUrl: "" });
+		expect("carried" in plain).toBe(false);
+		const sent = await ask({});
+		expect(sent).toEqual({ ...plain, carried: expect.anything() });
+		const { vpids, packed, encoding } = sent.carried as { vpids: number[]; packed: Uint8Array; encoding: string };
+		expect(encoding).toBe(REPLY_LZ4);
+		expect(vpids).toEqual(Array.from({ length: 26 }, (_, i) => 15 + i));
+		expect(Bun.deepEquals(lz4Codec.decode(packed), rows(OWN, vpids))).toBe(true);
+		expect(await ask({ build: "6" })).toEqual(plain);
+		expect(await ask({ from: from.with(OWN, -1) })).toEqual(plain);
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		expect(await ask({}, true)).toEqual(plain);
+		expect(quiet).toHaveBeenCalledTimes(1);
+		quiet.mockRestore();
 	});
 });
 
