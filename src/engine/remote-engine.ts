@@ -469,7 +469,8 @@ function hedgedCall<T>(
 			dispose,
 		).then(({ value, from }) => ({ value, from: from === "primary" ? ("hedge" as const) : ("primary" as const) }));
 	}
-	const started = Date.now();
+	// When the object was first asked, by whoever asked: an answer is prompt or slow counted from there.
+	const started = Date.now() - (describe.silentMs ?? 0);
 	let asked: "hedge" | "failover" | null = null;
 	return raceNeighbour(primary, hedge, describe, dispose, (kind) => {
 		asked = kind;

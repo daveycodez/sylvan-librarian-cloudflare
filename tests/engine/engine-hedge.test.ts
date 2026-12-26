@@ -769,6 +769,35 @@ describe("an object that keeps going unanswered is asked second for a while (x45
 		expect(own.seen.calls).toBe(3);
 	});
 
+	test("nor does one prompt only on its own clock, from an object that had already been silent for another caller", async () => {
+		setEngineHedgeForTests(200);
+		const tables = (from: string) => ({ types: { [from]: 1 }, keywords: {}, setsWithExtras: [] });
+		for (const [silentMs, fourthFrom, ownCalls] of [
+			[90, "neighbour", 3],
+			// The same answer with nothing before it is prompt: the count starts again.
+			[0, "own", 4],
+		] as const) {
+			resetEngineCoolingForTests();
+			const script = ["hang", 60, "hang", 0] as const;
+			let calls = 0;
+			const own = byId({
+				typeAndKeywordCounts: () => {
+					const next = script[calls++] as "hang" | number;
+					return next === "hang" ? never() : after(next, () => tables("own"));
+				},
+			});
+			const { hedge } = neighbour({ typeAndKeywordCounts: async () => tables("neighbour") });
+			// An engine a call: each is another request's, and an engine reads its share once.
+			const share = async (silent = 0) =>
+				Object.keys((await engineOf(own, hedge).catalogPart({ silentMs: silent })).types)[0];
+			expect(await share()).toBe("neighbour");
+			expect(await share(silentMs)).toBe("own");
+			expect(await share()).toBe("neighbour");
+			expect(await share()).toBe(fourthFrom);
+			expect(calls).toBe(ownCalls);
+		}
+	});
+
 	test("a failover is a fast failure and never counts", async () => {
 		setEngineHedgeForTests(60);
 		const seenOwn = { calls: 0 };
