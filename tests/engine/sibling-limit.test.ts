@@ -8,7 +8,13 @@
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { siblingCall } from "../../src/engine/remote-engine";
-import { SIBLING_CALLS_AT_ONCE, SiblingLimiter, type SiblingLoad } from "../../src/engine/sibling-limit";
+import { HedgePhase } from "../../src/engine/sibling-hedge";
+import {
+	GatherAbandonedError,
+	SIBLING_CALLS_AT_ONCE,
+	SiblingLimiter,
+	type SiblingLoad,
+} from "../../src/engine/sibling-limit";
 
 /** A task the test settles by hand. */
 function gate<T>() {
@@ -220,6 +226,145 @@ describe("a failed sibling call says where it was", () => {
 			).rejects.toThrow("generation mismatch");
 			expect(warn).not.toHaveBeenCalled();
 			expect(described).toBe(0);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+});
+
+describe("a gather that has failed (SiblingLimiter.close)", () => {
+	const later = () => new Promise((resolve) => setTimeout(resolve, 1));
+
+	test("its queue is refused unsent, what is out settles, and nothing starts afterwards", async () => {
+		const load = { open: 0, queued: 0 };
+		const limiter = new SiblingLimiter(load, 2);
+		const sent: number[] = [];
+		const { promise: out, resolve: land } = Promise.withResolvers<string>();
+		const calls = [0, 1, 2, 3].map((i) =>
+			limiter.run(() => {
+				sent.push(i);
+				return out;
+			}),
+		);
+		const settled = Promise.allSettled(calls);
+		expect(load).toEqual({ open: 2, queued: 2 });
+		limiter.close();
+		expect([limiter.closed, load.queued]).toEqual([true, 0]);
+		// A hedge goes to the head of the line; there is no line any more.
+		await expect(limiter.run(async () => sent.push(9), true)).rejects.toBeInstanceOf(GatherAbandonedError);
+		land("landed");
+		expect((await settled).map((s) => (s.status === "fulfilled" ? s.value : s.reason.name))).toEqual([
+			"landed",
+			"landed",
+			"GatherAbandonedError",
+			"GatherAbandonedError",
+		]);
+		await later();
+		expect(sent).toEqual([0, 1]);
+		expect(load).toEqual({ open: 0, queued: 0 });
+	});
+
+	test("a call handed a slot that has not started when the gather ends is not sent, and the slot goes back", async () => {
+		const load = { open: 0, queued: 0 };
+		const limiter = new SiblingLimiter(load);
+		const other = new SiblingLimiter(load);
+		const { promise: elsewhere, resolve: done } = Promise.withResolvers<void>();
+		const beside = other.run(() => elsewhere);
+		const { promise: out, resolve: land } = Promise.withResolvers<string>();
+		const sent = Array.from({ length: 6 }, () => limiter.run(() => out));
+		const late: string[] = [];
+		const waits: string[] = [];
+		const queued = ["a", "b", "c", "urgent", "d", "e", "f"].map((name) =>
+			limiter.run(
+				async () => {
+					late.push(name);
+				},
+				name === "urgent",
+				() => waits.push(name),
+			),
+		);
+		expect(load).toEqual({ open: 7, queued: 7 });
+		// Six slots land together, and are handed to the urgent call and the first five in line. close()
+		// runs in between: too late to find those six waiting, and before any of them has started.
+		land("landed");
+		let handed = -1;
+		queueMicrotask(() => {
+			handed = 7 - limiter.queued;
+			limiter.close();
+		});
+		const answers = await Promise.allSettled(queued);
+		expect(handed).toBeGreaterThan(0);
+		expect(late).toEqual([]);
+		expect(waits).toEqual([]);
+		for (const answer of answers) expect(answer).toMatchObject({ reason: { name: "GatherAbandonedError" } });
+		// What was out had its answer, and only the other gather's call is still counted.
+		expect(await Promise.all(sent)).toEqual(Array(6).fill("landed"));
+		await later();
+		expect([limiter.open, limiter.queued, limiter.free]).toEqual([0, 0, 6]);
+		expect(load).toEqual({ open: 1, queued: 0 });
+		done();
+		await beside;
+		expect(load).toEqual({ open: 0, queued: 0 });
+	});
+
+	test("whenever close() falls, a call queued then is started before it or never", async () => {
+		// Every microtask from the landing on, so the gap cannot move out of the test unseen.
+		let inGap = 0;
+		for (let turn = 0; turn < 12; turn++) {
+			const load = { open: 0, queued: 0 };
+			const limiter = new SiblingLimiter(load);
+			const { promise: out, resolve: land } = Promise.withResolvers<void>();
+			const calls = Array.from({ length: 6 }, () => limiter.run(() => out));
+			let sentLate = 0;
+			// As the gather sends them: a hedgeable sibling call, whose first attempt asks nobody.
+			const phase = new HedgePhase();
+			const queued = Array.from({ length: 5 }, () =>
+				phase.run(
+					() =>
+						siblingCall(
+							"partition-3 searchKeys",
+							() => null,
+							async () => {
+								if (limiter.closed) sentLate++;
+							},
+						),
+					(task) => limiter.run(task),
+				),
+			);
+			land();
+			for (let i = 0; i < turn; i++) await null;
+			if (load.queued > limiter.queued) inGap++;
+			limiter.close();
+			await Promise.all([...calls, ...queued]);
+			await later();
+			expect({ turn, sentLate, open: limiter.open, load }).toEqual({
+				turn,
+				sentLate: 0,
+				open: 0,
+				load: { open: 0, queued: 0 },
+			});
+		}
+		expect(inGap).toBeGreaterThan(0);
+	});
+
+	test("a call dropped after that is not retried; one dropped before is, once", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			for (const wanted of [true, false]) {
+				let sent = 0;
+				const call = siblingCall(
+					"partition-3 searchKeys",
+					() => null,
+					async () => {
+						sent++;
+						throw Object.assign(new Error("Network connection lost."), { retryable: true });
+					},
+					undefined,
+					() => wanted,
+				);
+				await expect(call).rejects.toThrow("Network connection lost.");
+				expect(sent).toBe(wanted ? 2 : 1);
+			}
 		} finally {
 			warn.mockRestore();
 		}

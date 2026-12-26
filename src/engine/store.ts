@@ -43,6 +43,7 @@ import { decodeUtf8, NEWLINE } from "./bytes";
 import { cardNamesOf, nameHoldersFromIndex } from "./card-names";
 import { collectionBatchRequest, decodeCollectionPacket } from "./collection-batch";
 import { assembleColumnar, columnKeys, decodeShapedPage } from "./columnar";
+import type { KeyRanks } from "./deep-page";
 import { decodeFuzzyCandidates } from "./fuzzy-wire";
 import { decodeRowPacket, joinJsonArray, type RowShaping } from "./gather";
 import { type FeedCounts, feedBlocks } from "./load-blocks";
@@ -2465,6 +2466,9 @@ export interface GatherOps {
 	 * ride back with the keys (see gather.ts's inlineRowBudget), framed in
 	 * `shaping.shape` — row JSON, or card objects the engine writes itself. */
 	queryKeys(opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping): Uint8Array;
+	/** The keys at some of the ranks `queryKeys` answers `opts` with, in its packet, without rows:
+	 * those in `ranks`, or with `samples` nonzero at most that many spread evenly over them all. */
+	queryKeyRanks(opts: EngineSearchOptions, ranks: KeyRanks, samples: number): Uint8Array;
 	/** The row packet (gather.ts's decodeRowPacket) for these vpids, in `shaping.shape`. */
 	fetchRows(vpids: number[], fields: string[], shaping: RowShaping): Uint8Array;
 	/** This partition's scores-bearing fuzzy candidates (the cross-partition race's phase 1),
@@ -2494,6 +2498,8 @@ export function gatherOps(label?: string): GatherOps | null {
 		sortKeyVersion: () => handle.sort_key_version(),
 		queryKeys: (opts, inlineRows, shaping) =>
 			handle.query_keys(opts.filterTreeJson, engine.optsJsonFor(opts), inlineRows, shaping.shape, shaping.baseUrl),
+		queryKeyRanks: (opts, { from, to }, samples) =>
+			handle.query_key_ranks(opts.filterTreeJson, engine.optsJsonFor(opts), from, to, samples),
 		fetchRows: (vpids, fields, shaping) =>
 			handle.fetch_rows(Uint32Array.from(vpids), JSON.stringify(fields), shaping.shape, shaping.baseUrl),
 		fuzzyCandidates: (name, setCode) =>

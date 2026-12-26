@@ -1629,46 +1629,76 @@ pub fn query_keys(
         serde_json::from_str(filter_tree_json).map_err(|e| JsError::new(&e.to_string()))?;
     with_store(|store| {
         let out = store.query_keys(&tree, &opts, inline_rows as usize).map_err(js_err)?;
-        let mut buf = Vec::with_capacity(20 + out.keys.iter().map(|(k, _)| k.len() + 6).sum::<usize>());
-        buf.extend_from_slice(&KEY_PACKET_VERSION.to_le_bytes());
-        buf.extend_from_slice(&u32::try_from(out.total).unwrap_or(u32::MAX).to_le_bytes());
-        buf.extend_from_slice(&(out.keys.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(out.rows.len() as u32).to_le_bytes());
-        let flags = (if out.widened { KEY_PACKET_FLAG_WIDENED } else { 0 })
-            | (if out.artless.is_some() { KEY_PACKET_FLAG_ARTLESS } else { 0 })
-            | (if out.shared.is_empty() { 0 } else { KEY_PACKET_FLAG_SHARED });
-        buf.extend_from_slice(&flags.to_le_bytes());
-        let short = |bytes: &[u8]| u16::try_from(bytes.len()).map_err(|_| JsError::new("sort key exceeds u16 length"));
-        for (key, vpid) in &out.keys {
-            buf.extend_from_slice(&short(key)?.to_le_bytes());
-            buf.extend_from_slice(key);
-            buf.extend_from_slice(&vpid.to_le_bytes());
-        }
-        for row in &out.rows {
-            write_framed_row(&mut buf, row, shape, base_url)?;
-        }
-        let candidate = |buf: &mut Vec<u8>, c: &card_engine::ArtlessKey| -> Result<(), JsError> {
-            buf.extend_from_slice(&short(&c.rank)?.to_le_bytes());
-            buf.extend_from_slice(&c.rank);
-            buf.extend_from_slice(&short(&c.key)?.to_le_bytes());
-            buf.extend_from_slice(&c.key);
-            buf.extend_from_slice(&c.vpid.to_le_bytes());
-            Ok(())
-        };
-        if let Some(artless) = &out.artless {
-            candidate(&mut buf, artless)?;
-        }
-        if !out.shared.is_empty() {
-            let count = u16::try_from(out.shared.len())
-                .map_err(|_| JsError::new("more shared-artwork candidates than a packet can count"))?;
-            buf.extend_from_slice(&count.to_le_bytes());
-            for shared in &out.shared {
-                buf.extend_from_slice(&shared.art);
-                candidate(&mut buf, &shared.candidate)?;
-            }
-        }
-        Ok(buf)
+        pack_keys(&out, shape, base_url)
     })
+}
+
+/// Some of the keys [`query_keys`] answers these opts with, in its packet: those at ranks `from`,
+/// `from + step`, ... below `to`, with the true total and every candidate, and no rows. With
+/// `samples` nonzero, `step` is the smallest that leaves at most that many of the whole answer
+/// (`ceil(n / samples)`, `n` being `min(total, limit)`); zero sends every rank in the range.
+///
+/// The two asks of a deep page (src/engine/deep-page.ts), both for the same `opts`, so both are cut
+/// from one order. See card_engine's `query_key_ranks` for why that matters.
+#[wasm_bindgen]
+pub fn query_key_ranks(
+    filter_tree_json: &str,
+    opts_json: &str,
+    from: u32,
+    to: u32,
+    samples: u32,
+) -> Result<Vec<u8>, JsError> {
+    let opts = QueryOptions::from_json_str(opts_json).map_err(js_err)?;
+    let tree: serde_json::Value =
+        serde_json::from_str(filter_tree_json).map_err(|e| JsError::new(&e.to_string()))?;
+    with_store(|store| {
+        let out =
+            store.query_key_ranks(&tree, &opts, from as usize, to as usize, samples as usize).map_err(js_err)?;
+        pack_keys(&out, RowShape::Rows, "")
+    })
+}
+
+/// [`query_keys`]'s packet for `out`.
+fn pack_keys(out: &card_engine::QueryKeysOutput, shape: RowShape, base_url: &str) -> Result<Vec<u8>, JsError> {
+    let mut buf = Vec::with_capacity(20 + out.keys.iter().map(|(k, _)| k.len() + 6).sum::<usize>());
+    buf.extend_from_slice(&KEY_PACKET_VERSION.to_le_bytes());
+    buf.extend_from_slice(&u32::try_from(out.total).unwrap_or(u32::MAX).to_le_bytes());
+    buf.extend_from_slice(&(out.keys.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(out.rows.len() as u32).to_le_bytes());
+    let flags = (if out.widened { KEY_PACKET_FLAG_WIDENED } else { 0 })
+        | (if out.artless.is_some() { KEY_PACKET_FLAG_ARTLESS } else { 0 })
+        | (if out.shared.is_empty() { 0 } else { KEY_PACKET_FLAG_SHARED });
+    buf.extend_from_slice(&flags.to_le_bytes());
+    let short = |bytes: &[u8]| u16::try_from(bytes.len()).map_err(|_| JsError::new("sort key exceeds u16 length"));
+    for (key, vpid) in &out.keys {
+        buf.extend_from_slice(&short(key)?.to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&vpid.to_le_bytes());
+    }
+    for row in &out.rows {
+        write_framed_row(&mut buf, row, shape, base_url)?;
+    }
+    let candidate = |buf: &mut Vec<u8>, c: &card_engine::ArtlessKey| -> Result<(), JsError> {
+        buf.extend_from_slice(&short(&c.rank)?.to_le_bytes());
+        buf.extend_from_slice(&c.rank);
+        buf.extend_from_slice(&short(&c.key)?.to_le_bytes());
+        buf.extend_from_slice(&c.key);
+        buf.extend_from_slice(&c.vpid.to_le_bytes());
+        Ok(())
+    };
+    if let Some(artless) = &out.artless {
+        candidate(&mut buf, artless)?;
+    }
+    if !out.shared.is_empty() {
+        let count = u16::try_from(out.shared.len())
+            .map_err(|_| JsError::new("more shared-artwork candidates than a packet can count"))?;
+        buf.extend_from_slice(&count.to_le_bytes());
+        for shared in &out.shared {
+            buf.extend_from_slice(&shared.art);
+            candidate(&mut buf, &shared.candidate)?;
+        }
+    }
+    Ok(buf)
 }
 
 /// Phase 2: the rows for `vpids` (a Uint32Array from this partition's own phase 1), in CALLER

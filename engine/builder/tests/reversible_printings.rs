@@ -350,17 +350,9 @@ fn number(n: &str) -> Value {
     leaf("collector_number", "cn", "StringValueNode", n)
 }
 
-#[test]
-fn unique_cards_gives_a_reversible_printing_up_to_a_plain_one_of_the_card() {
-    // Four cards with a plain Secret Lair printing beside a reversible one, and Ajani Goldmane,
-    // whose Secret Lair printings are both reversible. api.scryfall.com 2026-10-04, `e:sld
-    // unique=cards` answers sld/57 for Darksteel Colossus, sld/1147 for Birds of Paradise, sld/446
-    // for Smuggler's Copter and sld/917 for Command Tower — the PLAIN printing — where the store's
-    // order (`prefer_score`, which ranks the newer reversible printing first) answers sld/1081,
-    // sld/1675, sld/1968 and sld/2794. Across all 203 pairs of a reversible printing and a plain
-    // printing of the same card (best, newest and oldest by the store's order) of the corpus's 71
-    // reversible cards it answered the plain one every time.
-    let store = store_of(
+/// Four cards with a plain Secret Lair printing beside a reversible one, and Ajani Goldmane.
+fn secret_lair() -> BufferStore {
+    store_of(
         &[
             "darksteel_colossus_m10_208",
             "darksteel_colossus_sld_57",
@@ -382,7 +374,56 @@ fn unique_cards_gives_a_reversible_printing_up_to_a_plain_one_of_the_card() {
             "command_tower_sld_917",
             "ajani_goldmane_m11_1",
         ],
-    );
+    )
+}
+
+/// The plain printing stands in AFTER the page is cut, and moves to where its own key belongs in
+/// that page: two pages of one query are then not two pieces of one order. A deep page of a gather
+/// samples a partition's keys and comes back for some of them (src/engine/deep-page.ts), so both
+/// answers have to be cut from the same one, which is what `query_key_ranks` is for.
+#[test]
+fn ranks_are_of_one_order_where_pages_at_two_offsets_are_not() {
+    let store = secret_lair();
+    let keys = |orderby: &str, direction: &str, offset: usize, limit: usize| QueryOptions {
+        unique: "card".to_owned(),
+        orderby: orderby.to_owned(),
+        direction: direction.to_owned(),
+        offset,
+        limit,
+        ..QueryOptions::default()
+    };
+    let mut moved = 0;
+    for orderby in ["released", "usd", "name"] {
+        for direction in ["asc", "desc"] {
+            let whole = keys(orderby, direction, 0, 100);
+            let all = store.query_keys(&set("sld"), &whole, 0).expect("keys").keys;
+            assert_eq!(all.len(), 5);
+            for from in 0..5 {
+                for to in from + 1..=5 {
+                    let page = store.query_keys(&set("sld"), &keys(orderby, direction, from, to - from), 0).expect("page");
+                    moved += usize::from(page.keys != all[from..to]);
+                    let ranks = store.query_key_ranks(&set("sld"), &whole, from, to, 0).expect("ranks");
+                    assert_eq!(ranks.keys, all[from..to], "{orderby} {direction} {from}..{to}");
+                }
+            }
+            let sample = store.query_key_ranks(&set("sld"), &whole, 0, usize::MAX, 2).expect("sample");
+            assert_eq!(sample.keys, [all[0].clone(), all[3].clone()]);
+        }
+    }
+    assert!(moved > 0, "a page at an offset must differ somewhere, or this fixture proves nothing");
+}
+
+#[test]
+fn unique_cards_gives_a_reversible_printing_up_to_a_plain_one_of_the_card() {
+    // Four cards with a plain Secret Lair printing beside a reversible one, and Ajani Goldmane,
+    // whose Secret Lair printings are both reversible. api.scryfall.com 2026-10-04, `e:sld
+    // unique=cards` answers sld/57 for Darksteel Colossus, sld/1147 for Birds of Paradise, sld/446
+    // for Smuggler's Copter and sld/917 for Command Tower — the PLAIN printing — where the store's
+    // order (`prefer_score`, which ranks the newer reversible printing first) answers sld/1081,
+    // sld/1675, sld/1968 and sld/2794. Across all 203 pairs of a reversible printing and a plain
+    // printing of the same card (best, newest and oldest by the store's order) of the corpus's 71
+    // reversible cards it answered the plain one every time.
+    let store = secret_lair();
     let cards = |tree: &Value| rows(&store, tree, "card");
     assert_eq!(cards(&set("sld")), ["sld/1147", "sld/446", "sld/57", "sld/745", "sld/917"]);
     // Where only reversible printings match, the store's order stands: sld/745 on both sides for

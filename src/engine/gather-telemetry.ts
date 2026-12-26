@@ -438,8 +438,8 @@ export class GatherMeter implements GatherObserver {
 		};
 		return {
 			who: client.who,
-			searchKeys: (opts, inlineRows, shaping) =>
-				client.searchKeys(opts, inlineRows, shaping).then((reply) => {
+			searchKeys: (opts, inlineRows, shaping, sent) =>
+				client.searchKeys(opts, inlineRows, shaping, sent).then((reply) => {
 					arrived(this.current?.phase === "probe" ? pass.probe : pass.keys, reply.packed.byteLength);
 					this.acquired(partition, local, reply);
 					return reply;

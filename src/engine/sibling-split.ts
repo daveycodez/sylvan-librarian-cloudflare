@@ -37,7 +37,7 @@
  * they ask few partitions.
  */
 
-import type { PartitionClient, RowShaping, SearchKeysReply } from "./gather";
+import type { PartitionClient, RowShaping, SearchKeysReply, SentObserver } from "./gather";
 import type { SiblingCallTiming } from "./gather-health";
 import type { GroupMeasure } from "./gather-telemetry";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
@@ -97,7 +97,12 @@ export interface SearchKeysGroupReply {
 export function splitClients(
 	clients: PartitionClient[],
 	grouped: readonly number[],
-	sendGroup: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping) => Promise<SearchKeysGroupReply>,
+	sendGroup: (
+		opts: EngineSearchOptions,
+		inlineRows: number,
+		shaping: RowShaping,
+		sent?: SentObserver,
+	) => Promise<SearchKeysGroupReply>,
 	heard: (entry: GroupedKeys) => void,
 ): PartitionClient[] {
 	const members = new Set(grouped);
@@ -108,28 +113,31 @@ export function splitClients(
 		if (!members.has(partition)) return client;
 		return {
 			...client,
-			searchKeys: async (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping) => {
-				if (spent.has(partition)) return client.searchKeys(opts, inlineRows, shaping);
+			searchKeys: async (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping, sent?: SentObserver) => {
+				if (spent.has(partition)) return client.searchKeys(opts, inlineRows, shaping, sent);
 				spent.add(partition);
 				if (group === null) {
 					group = {
 						args: [opts, inlineRows, shaping],
-						reply: sendGroup(opts, inlineRows, shaping).catch(() => null),
+						reply: sendGroup(opts, inlineRows, shaping, sent).catch(() => null),
 					};
 				}
 				const [askedOpts, askedInline, askedShaping] = group.args;
 				// Another ask than the one the group carried: this partition's own, as without a group.
 				if (askedOpts !== opts || askedInline !== inlineRows || askedShaping !== shaping) {
-					return client.searchKeys(opts, inlineRows, shaping);
+					return client.searchKeys(opts, inlineRows, shaping, sent);
 				}
 				const answered = await group.reply;
-				const entry = answered?.calls.find((c) => c.partition === partition);
+				// Taken out, not looked up: `group` lives as long as the gather does, and a reply left in it
+				// would keep its keys through phase 2 (gather.ts cutPage).
+				const at = answered?.calls.findIndex((c) => c.partition === partition) ?? -1;
+				const entry = at < 0 ? undefined : answered?.calls.splice(at, 1)[0];
 				if (entry?.ok) {
 					heard(entry);
 					return entry.reply;
 				}
 				if (entry) heard(entry);
-				return client.searchKeys(opts, inlineRows, shaping);
+				return client.searchKeys(opts, inlineRows, shaping, sent);
 			},
 		};
 	});

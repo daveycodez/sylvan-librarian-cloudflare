@@ -220,6 +220,7 @@ export interface EngineHandle {
 	query(filterTreeJson: string, optsJson: string): string;
 	query_rows(filterTreeJson: string, optsJson: string): Uint8Array;
 	query_keys(filterTreeJson: string, optsJson: string, inlineRows: number, shape: string, baseUrl: string): Uint8Array;
+	query_key_ranks(filterTreeJson: string, optsJson: string, from: number, to: number, samples: number): Uint8Array;
 	fetch_rows(vpids: Uint32Array, fieldsJson: string, shape: string, baseUrl: string): Uint8Array;
 	sort_key_version(): number;
 	scryfall_search(filterTreeJson: string, optsJson: string, baseUrl: string): Uint8Array;
@@ -331,6 +332,7 @@ export function engineFor(label: string): EngineHandle {
 		query: wrap("query"),
 		query_rows: wrap("query_rows"),
 		query_keys: wrap("query_keys"),
+		query_key_ranks: wrap("query_key_ranks"),
 		fetch_rows: wrap("fetch_rows"),
 		sort_key_version: wrap("sort_key_version"),
 		scryfall_search: wrap("scryfall_search"),

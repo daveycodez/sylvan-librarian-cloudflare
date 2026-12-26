@@ -18,13 +18,14 @@ import {
 	inlineSlack,
 	joinJsonArray,
 	type KeyEntry,
+	KeyStream,
 	mergeKeyStreams,
+	owedRows,
 	type PartitionClient,
 	parseSlots,
 	pinGeneration,
 	ROWS_GATHER,
 	runTwoPhase,
-	selectPage,
 } from "../../src/engine/gather";
 import type { EngineSearchOptions } from "../../src/engine/types";
 
@@ -72,8 +73,20 @@ describe("the k-way bytewise merge", () => {
 			for (const { partition, entry } of all) (streams[partition] as KeyEntry[]).push(entry);
 			for (const s of streams) s.sort((a, b) => compareKeys(a.key, b.key) || a.vpid - b.vpid);
 
-			const merged = mergeKeyStreams(streams);
+			const packed = streams.map(KeyStream.of);
+			const merged = mergeKeyStreams(packed);
 			expect(merged.length).toBe(all.length);
+			// A window of the merge is that slice of it, wherever it falls: the page cut, past the end included.
+			for (const [from, to] of [
+				[0, 0],
+				[0, 175],
+				[137, 312],
+				[390, 565],
+				[400, 575],
+				[9_000, 9_175],
+			] as const) {
+				expect(mergeKeyStreams(packed, { from, to })).toEqual(merged.slice(from, to));
+			}
 			// The local index must be each entry's rank WITHIN its own partition's stream —
 			// that is what lets the inline-row prefix be checked with one comparison.
 			const seen = new Array<number>(partitions).fill(0);
@@ -89,13 +102,15 @@ describe("the k-way bytewise merge", () => {
 
 	test("exact byte-ties break by vpid, then partition — deterministically", () => {
 		const key = new Uint8Array([7, 7]);
-		const merged = mergeKeyStreams([
-			[{ key, vpid: 9 }],
+		const merged = mergeKeyStreams(
 			[
-				{ key, vpid: 2 },
-				{ key, vpid: 9 },
-			],
-		]);
+				[{ key, vpid: 9 }],
+				[
+					{ key, vpid: 2 },
+					{ key, vpid: 9 },
+				],
+			].map(KeyStream.of),
+		);
 		expect(merged).toEqual([
 			{ partition: 1, vpid: 2, index: 0 },
 			{ partition: 0, vpid: 9, index: 0 },
@@ -104,7 +119,7 @@ describe("the k-way bytewise merge", () => {
 	});
 
 	test("empty streams and an empty merge are fine", () => {
-		expect(mergeKeyStreams([[], [], []])).toEqual([]);
+		expect(mergeKeyStreams([[], [], []].map(KeyStream.of))).toEqual([]);
 		expect(mergeKeyStreams([])).toEqual([]);
 	});
 });
@@ -122,10 +137,11 @@ describe("the phase-1 key packet codec", () => {
 		const decoded = decodeKeyPacket(encodeKeyPacket(packet));
 		expect(decoded.total).toBe(packet.total);
 		expect(decoded.entries.length).toBe(3);
+		const entries = [...decoded.entries];
 		for (let i = 0; i < 3; i++) {
 			const want = packet.entries[i] as { key: Uint8Array; vpid: number };
-			expect([...(decoded.entries[i]?.key ?? [])]).toEqual([...want.key]);
-			expect(decoded.entries[i]?.vpid).toBe(want.vpid);
+			expect([...(entries[i]?.key ?? [])]).toEqual([...want.key]);
+			expect(entries[i]?.vpid).toBe(want.vpid);
 		}
 	});
 
@@ -219,32 +235,28 @@ describe("the phase-2 row packet codec and the page joiner", () => {
 	});
 });
 
-describe("the page cut and phase-2 shopping list", () => {
-	test("applies offset/limit to the MERGED order and groups vpids by owner in that order", () => {
-		const merged = [
-			{ partition: 0, vpid: 10, index: 0 },
-			{ partition: 1, vpid: 20, index: 0 },
-			{ partition: 0, vpid: 11, index: 1 },
-			{ partition: 2, vpid: 30, index: 0 },
-			{ partition: 1, vpid: 21, index: 1 },
-		];
-		const { page, byPartition } = selectPage(merged, 1, 3);
-		expect(page).toEqual([
-			{ partition: 1, vpid: 20, index: 0 },
-			{ partition: 0, vpid: 11, index: 1 },
-			{ partition: 2, vpid: 30, index: 0 },
-		]);
-		expect([...byPartition.entries()]).toEqual([
+describe("the phase-2 shopping list", () => {
+	const page = [
+		{ partition: 1, vpid: 20, index: 0 },
+		{ partition: 0, vpid: 11, index: 1 },
+		{ partition: 2, vpid: 30, index: 0 },
+		{ partition: 0, vpid: 12, index: 2 },
+	];
+
+	test("groups the page's vpids by owner, in merged order", () => {
+		expect([...owedRows(page).entries()]).toEqual([
 			[1, [20]],
-			[0, [11]],
+			[0, [11, 12]],
 			[2, [30]],
 		]);
+		expect(owedRows([]).size).toBe(0);
 	});
 
-	test("an offset past the end is an empty page, not an error", () => {
-		const { page, byPartition } = selectPage([{ partition: 0, vpid: 1, index: 0 }], 5, 10);
-		expect(page).toEqual([]);
-		expect(byPartition.size).toBe(0);
+	test("a row inside its partition's inline prefix is owed by nobody", () => {
+		expect([...owedRows(page, [2, 1, 0]).entries()]).toEqual([
+			[2, [30]],
+			[0, [12]],
+		]);
 	});
 });
 

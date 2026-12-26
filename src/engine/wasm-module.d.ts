@@ -50,6 +50,7 @@ declare module "sylvan-engine-wasm" {
 			shape: string,
 			baseUrl: string,
 		): Uint8Array;
+		query_key_ranks(filterTreeJson: string, optsJson: string, from: number, to: number, samples: number): Uint8Array;
 		fetch_rows(vpids: Uint32Array, fieldsJson: string, shape: string, baseUrl: string): Uint8Array;
 		sort_key_version(): number;
 		fuzzy_candidates(name: string, setCode: string, floor: number, k: number): Uint8Array;
@@ -254,6 +255,18 @@ declare module "sylvan-engine-wasm" {
 		inlineRows: number,
 		shape: string,
 		baseUrl: string,
+	): Uint8Array;
+	/**
+	 * query_keys' packet with only some of its keys and no rows: ranks `from`, `from + step`, ... below
+	 * `to` of the same answer. `samples` 0 is every rank; otherwise `step` leaves at most that many of
+	 * the whole answer (deep-page.ts).
+	 */
+	export function query_key_ranks(
+		filterTreeJson: string,
+		optsJson: string,
+		from: number,
+		to: number,
+		samples: number,
 	): Uint8Array;
 	/**
 	 * Phase 2: the named virtual printings' rows as a ROW PACKET (`n u32, then

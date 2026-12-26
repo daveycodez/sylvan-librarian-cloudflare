@@ -21,6 +21,7 @@ export interface EngineGlue {
 	query(filterTreeJson: string, optsJson: string): string;
 	query_shaped(filterTreeJson: string, optsJson: string, shape: string): Uint8Array;
 	query_keys(filterTreeJson: string, optsJson: string, inlineRows: number, shape: string, baseUrl: string): Uint8Array;
+	query_key_ranks(filterTreeJson: string, optsJson: string, from: number, to: number, samples: number): Uint8Array;
 	fetch_rows(vpids: Uint32Array, fieldsJson: string, shape: string, baseUrl: string): Uint8Array;
 	sort_key_version(): number;
 	random_search(n: number, seed: bigint, filterTreeJson: string, fieldsJson: string): string;
