@@ -164,8 +164,10 @@ async function remake(share: number): Promise<void> {
 	}
 }
 
-function sourceDeclares(module: string, name: string): boolean {
-	return new RegExp(`(?:function\\*?|class)\\s+${name}\\b`).test(readFileSync(join(ROOT, module), "utf8"));
+/** Whether a source file itself has a function or class called `name`, so that a digit at its end is its own. */
+export function sourceDeclares(module: string, name: string): boolean {
+	const declared = new RegExp(`(?:function\\*?|class)\\s+${name}\\b|(?:const|let|var)\\s+${name}\\s*=\\s*class\\b`);
+	return declared.test(readFileSync(join(ROOT, module), "utf8"));
 }
 
 if (import.meta.main) await remake(shareOf(process.argv.slice(2)));

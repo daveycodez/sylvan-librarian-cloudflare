@@ -20,6 +20,7 @@ import {
 	readEagerFunctions,
 	stripWhitespace,
 } from "../../scripts/build-worker";
+import { sourceDeclares } from "../../scripts/eager-functions";
 
 const { code: bundle, files } = await bundleWorker();
 const list = readEagerFunctions();
@@ -39,6 +40,16 @@ describe("the deployed bundle", () => {
 		expect(built.missing).toEqual([]);
 		expect(built.count).toBe(Object.values(list).flat().length);
 		expect(built.count).toBeGreaterThan(100);
+	});
+
+	// The bundle alone cannot tell a class C that is gone from one esbuild had to call C2.
+	test("is asked only for functions and classes their source files declare", () => {
+		const gone = Object.entries(list).flatMap(([module, names]) =>
+			names.filter((name) => !sourceDeclares(module, name.split(".")[0] as string)).map((name) => `${module}: ${name}`),
+		);
+		expect(gone).toEqual([]);
+		expect(sourceDeclares("src/parser/parser.ts", "Parser")).toBe(true);
+		expect(sourceDeclares("src/parser/parser.ts", "Parse")).toBe(false);
 	});
 
 	test("differs from the plain one only in where, and how, those functions are written", () => {
