@@ -19,16 +19,23 @@
 import {
 	apartOf,
 	entryAt,
+	FEW_KEY_BYTES,
 	ISOLATE_KEYS,
 	KEY_SAMPLES,
 	type KeyBudget,
+	type KeyLease,
+	type KeyRanks,
 	type KeySample,
 	type KeyWindow,
+	keyBytes,
+	PAST_ANY_CORPUS,
 	planWindows,
 	type SampledKeys,
+	sampledBytes,
+	wholeBytes,
 } from "./deep-page";
 import { decodeReply, REPLY_LZ4, type ReplyEncoding } from "./reply-lz4";
-import type { EngineSearchOptions } from "./types";
+import { type EngineSearchOptions, EngineUnavailableError } from "./types";
 
 /** One phase-1 entry: an opaque sort key and the virtual printing id owning it. */
 export interface KeyEntry {
@@ -768,6 +775,9 @@ export interface RowShaping {
 	 * options' own offset and limit (deep-page.ts). A build without it ignores the field and answers
 	 * those options, which ask for the one key that carries the total. */
 	sample?: KeySample;
+	/** Phase 1 of a deep page, its second round: of the keys the options ask for, only those at these
+	 * ranks. A build without it sends them all, which the gather notices. */
+	ranks?: KeyRanks;
 }
 
 export const ROWS_SHAPING: RowShaping = { shape: "rows", baseUrl: "" };
@@ -839,6 +849,9 @@ export interface PartitionClient {
 	 * from what it serves. The gather's remedy for a straggler that no publish told; optional
 	 * only so an older sibling build without it still answers a gather. */
 	refresh?(): Promise<void>;
+	/** The gather has failed: start nothing more for it, neither calls still waiting for a slot nor
+	 * hedges and retries of those already out. */
+	abandon?(): void;
 	/** Which partition this is, and whether it is served in this object. Read by the measurements alone. */
 	readonly who?: { partition: number; local: boolean };
 }
@@ -1000,6 +1013,108 @@ export function parseSlots(slots: readonly Uint8Array[]): Record<string, unknown
  */
 export const DEEP_OFFSET_PROBE = 10_000;
 
+/** Phase 1 is over, by failure or by its deadline: what its calls still bring is nobody's. */
+class PhaseOneOverError extends Error {
+	constructor() {
+		super("gather: phase 1 is over");
+		this.name = "PhaseOneOverError";
+	}
+}
+
+/**
+ * The searchKeys calls of one gather's phase 1, and the room their replies take.
+ *
+ * A gather fails with its FIRST failed call, while the others are still out. A `Promise.all` over
+ * them would then keep every reply that has come, and take in every one that does, until the last
+ * has settled, for a gather that has long answered. So the replies go into arrays this can empty,
+ * what arrives late is dropped, and the leases are given back when the last call has settled: until
+ * then its packet may still be on its way into this isolate.
+ */
+class PhaseOneCalls {
+	private open = 0;
+	private over = false;
+	private readonly collected: SearchKeysReply[][] = [];
+	private readonly leases: KeyLease[] = [];
+
+	/** Somewhere to put replies that is emptied when phase 1 is over. */
+	collector(): SearchKeysReply[] {
+		const replies: SearchKeysReply[] = [];
+		this.collected.push(replies);
+		return replies;
+	}
+
+	/** One call, its reply put `at` its place in `into`. Settles when the call does, with nothing. */
+	issue(call: () => Promise<SearchKeysReply>, into: SearchKeysReply[], at: number): Promise<void> {
+		if (this.over) return Promise.reject(new PhaseOneOverError());
+		this.open += 1;
+		return call().then(
+			(reply) => {
+				if (!this.over) into[at] = reply;
+				this.landed();
+			},
+			(err) => {
+				this.landed();
+				throw err;
+			},
+		);
+	}
+
+	/** `step`, and nothing after it once phase 1 is over: its replies are gone. */
+	async wait<T>(step: Promise<T>): Promise<T> {
+		const value = await step;
+		if (this.over) throw new PhaseOneOverError();
+		return value;
+	}
+
+	charge(lease: KeyLease): void {
+		this.leases.push(lease);
+	}
+
+	/** Phase 1 has its answer or never will. */
+	end(): void {
+		this.over = true;
+		for (const replies of this.collected) replies.length = 0;
+		this.giveBack();
+	}
+
+	private landed(): void {
+		this.open -= 1;
+		if (this.over) this.giveBack();
+	}
+
+	private giveBack(): void {
+		if (this.open > 0) return;
+		for (const lease of this.leases) lease.release();
+		this.leases.length = 0;
+	}
+}
+
+/** What every road through phase 1 is given. */
+interface PhaseOne {
+	clients: PartitionClient[];
+	opts: EngineSearchOptions;
+	shaping: GatherShaping;
+	sleep: (ms: number) => Promise<void>;
+	observer: GatherObserver | null;
+	/** Which clients answer in this object, for the observer: a wrapped client no longer says. */
+	locals: readonly boolean[];
+	calls: PhaseOneCalls;
+	keyBudget: KeyBudget;
+}
+
+/**
+ * Room for keys that must be held to answer at all. A few are only counted. More are refused when
+ * the isolate is already over its budget for another page: a 503 for one page, where going on is a
+ * reset for every search the isolate is answering.
+ */
+function roomFor(bytes: number, { calls, keyBudget }: PhaseOne): void {
+	const lease = bytes <= FEW_KEY_BYTES ? keyBudget.hold(bytes) : keyBudget.admit(bytes);
+	if (lease === null) {
+		throw new EngineUnavailableError("Too many large result pages are being gathered at once, please try again.");
+	}
+	calls.charge(lease);
+}
+
 /**
  * Phase 1, issued and PINNED: every partition's keys for `phase1`, all from one
  * generation. Stragglers mid-commit are asked again after a short pause;
@@ -1007,30 +1122,35 @@ export const DEEP_OFFSET_PROBE = 10_000;
  * asked once more; a fleet still mixed after that is refused.
  */
 async function askKeys(
+	calls: PhaseOneCalls,
 	clients: PartitionClient[],
-	/** What to ask: the same of every partition, or (a deep page's windows) each its own. */
-	phase1: EngineSearchOptions | ((index: number) => EngineSearchOptions),
+	phase1: EngineSearchOptions,
 	budget: number,
-	shaping: RowShaping,
+	/** How to answer: the same of every partition, or (a deep page's windows) each its own. */
+	shaping: RowShaping | ((index: number) => RowShaping),
 	sleep: (ms: number) => Promise<void>,
 ): Promise<SearchKeysReply[]> {
-	const askOf = typeof phase1 === "function" ? phase1 : () => phase1;
-	const replies = await Promise.all(clients.map((c, p) => c.searchKeys(askOf(p), budget, shaping)));
+	const shapingOf = typeof shaping === "function" ? shaping : () => shaping;
+	const replies = calls.collector();
+	const ask = (partitions: number[]) =>
+		calls.wait(
+			Promise.all(
+				partitions.map((p) =>
+					calls.issue(() => (clients[p] as PartitionClient).searchKeys(phase1, budget, shapingOf(p)), replies, p),
+				),
+			),
+		);
+	await ask(clients.map((_, p) => p));
 	// Stragglers are re-asked together, as phase 1 asked them: several partitions mid-commit is
 	// the common case of a publish fan-out, and asking them in turn cost a full RPC per straggler.
-	const reissue = (partitions: number[]) =>
-		Promise.all(
-			partitions.map(async (p) => {
-				replies[p] = await (clients[p] as PartitionClient).searchKeys(askOf(p), budget, shaping);
-			}),
-		);
+	const reissue = ask;
 
 	// Pinned generation: every partition must have answered from ONE build.
 	// Swaps are monotonic, so on a mismatch the newest build wins and the
 	// stragglers — mid-commit for a sub-second window — are asked again once.
 	let pin = pinGeneration(replies.map((r, partition) => ({ partition, storeKey: r.storeKey })));
 	if (pin.stragglers.length > 0) {
-		await sleep(GATHER_REISSUE_BACKOFF_MS);
+		await calls.wait(sleep(GATHER_REISSUE_BACKOFF_MS));
 		await reissue(pin.stragglers);
 		pin = pinGeneration(replies.map((r, partition) => ({ partition, storeKey: r.storeKey })));
 	}
@@ -1044,7 +1164,7 @@ async function askKeys(
 	// manifest, once, and ask again; a fleet that will not converge even then is the bug the
 	// throw below has always been for.
 	if (pin.stragglers.length > 0) {
-		await Promise.all(pin.stragglers.map((p) => (clients[p] as PartitionClient).refresh?.()));
+		await calls.wait(Promise.all(pin.stragglers.map((p) => (clients[p] as PartitionClient).refresh?.())));
 		await reissue(pin.stragglers);
 		pin = pinGeneration(replies.map((r, partition) => ({ partition, storeKey: r.storeKey })));
 		if (pin.stragglers.length > 0) {
@@ -1125,19 +1245,13 @@ function gateReplies(replies: readonly SearchKeysReply[], asked: RowShape): bool
  * first page's inline rows, which are the page itself.
  */
 async function cutPage(
-	clients: PartitionClient[],
-	opts: EngineSearchOptions,
-	{ decodeLz4, onlyBuild, stillWanted, ...shaping }: GatherShaping,
-	sleep: (ms: number) => Promise<void>,
-	observer: GatherObserver | null,
-	/** Which clients answer in this object, for the observer: a wrapped client no longer says. */
-	locals: readonly boolean[],
+	{ clients, opts, shaping: gathering, sleep, observer, locals, calls }: PhaseOne,
 	probedMs: number,
 ): Promise<PageCut> {
+	const { decodeLz4, onlyBuild, stillWanted, ...shaping } = gathering;
 	// Clamped to u32 as a safety net: `QueryOptions` deserializes `limit` as a
 	// 32-bit usize on wasm32, and an offset that overflowed it was a 500 where
-	// Scryfall answers 422. With the probe in front this bound is reached only
-	// when the offset is under the real total, i.e. never for a real page.
+	// Scryfall answers 422. No real page reaches it: a deep one is probed first.
 	const phase1: EngineSearchOptions = { ...opts, offset: 0, limit: Math.min(opts.offset + opts.limit, 0xffff_ffff) };
 	// Phase 2 folded into phase 1 for the page-1 case: every partition carries the
 	// rows for a prefix of its own keys, and a page covered by those prefixes costs
@@ -1150,7 +1264,7 @@ async function cutPage(
 	const accept = decodeLz4 !== undefined && budget > 0 && shaping.shape === "cards" ? REPLY_LZ4 : undefined;
 	const asked: RowShaping = accept === undefined ? shaping : { shape: shaping.shape, baseUrl: shaping.baseUrl, accept };
 	observer?.phase("keys");
-	const replies = await askKeys(clients, phase1, budget, asked, sleep);
+	const replies = await askKeys(calls, clients, phase1, budget, asked, sleep);
 	observer?.phase("page");
 
 	const acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), probedMs);
@@ -1162,7 +1276,7 @@ async function cutPage(
 
 	const legacy = gateReplies(replies, shaping.shape);
 
-	if (accept !== undefined && stillWanted !== undefined && !(await stillWanted())) {
+	if (accept !== undefined && stillWanted !== undefined && !(await calls.wait(stillWanted()))) {
 		return { ...NO_PAGE, acquireMs, builtAt, discarded: true };
 	}
 
@@ -1190,64 +1304,91 @@ async function cutPage(
 	return { page: window, byPartition, inlineRows, legacy, storeKeys, total, acquireMs, widened, builtAt };
 }
 
-/**
- * Phase 1 of a page deep enough that asking for everything before it costs too much: a sample of
- * every partition's keys, then only the stretch of each that can hold the page (deep-page.ts).
- *
- * The page is the same page, byte for byte, or this declines and the caller asks for every key as an
- * earlier page does: `cut` is null when a partition does not know how to sample (a build before this
- * one, whose answer still carries its total), or when the windows are not of the order the samples
- * were taken from; `moved` says that was because a new build was published between the two rounds.
- */
-async function cutSampledPage(
-	clients: PartitionClient[],
-	opts: EngineSearchOptions,
-	{ decodeLz4: _decode, stillWanted: _wanted, reshape: _reshape, onlyBuild, ...shaping }: GatherShaping,
-	sleep: (ms: number) => Promise<void>,
-	observer: GatherObserver | null,
-	locals: readonly boolean[],
+/** What one key from each partition, or a sample of them, says of the query. */
+interface Probe {
+	replies: SearchKeysReply[];
+	packets: KeyPacket[];
+	/** Rows merged in beside the streams. In no partition's total: see ArtlessCandidate. */
+	apart: number;
+	/** Set when that is the whole answer: past the end, no rows asked for, or another build. */
+	answer?: PageCut;
+}
+
+/** Ask every partition for its exact total, and with `sample` for a sample of its keys along with it. */
+async function probe(
+	one: PhaseOne,
+	sample: KeySample | undefined,
 	ranMs: number,
-): Promise<{ cut: PageCut | null; acquireMs: number; moved?: true }> {
-	const reach = Math.min(opts.offset + opts.limit, 0xffff_ffff);
-	const slowest = (replies: readonly SearchKeysReply[], ms: number) =>
-		replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), ms);
+): Promise<Probe & { acquireMs: number }> {
+	const { clients, opts, sleep, observer, calls } = one;
+	const { decodeLz4: _decode, stillWanted: _wanted, reshape: _reshape, onlyBuild, ...shaping } = one.shaping;
 	observer?.phase("probe");
 	// The options are the plain probe's, which is what a build that knows no `sample` answers: one key
 	// and the exact total. `limit: 1` rather than 0 because upstream gives `limit=0` a meaning.
-	const sampling: RowShaping = { ...shaping, sample: { keys: reach, samples: KEY_SAMPLES } };
-	const probe = await askKeys(clients, { ...opts, offset: 0, limit: 1 }, 0, sampling, sleep);
+	const asked: RowShaping = sample === undefined ? shaping : { ...shaping, sample };
+	const replies = await askKeys(calls, clients, { ...opts, offset: 0, limit: 1 }, 0, asked, sleep);
 	observer?.phase("page");
-	let acquireMs = slowest(probe, ranMs);
-	const builtAt = pinnedBuild(probe);
-	if (onlyBuild !== undefined && builtAt !== onlyBuild) return { cut: { ...NO_PAGE, acquireMs, builtAt }, acquireMs };
-	const packets = probe.map((r) => decodeKeyPacket(decodeReply(r, undefined, undefined)));
-	const widened = packets[0]?.widened ?? false;
-	// The art-less group's row is in no partition's total, and neither is the row of an artwork two
-	// cards share: see ArtlessCandidate and SharedCandidate.
+	const acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), ranMs);
+	const builtAt = pinnedBuild(replies);
+	if (onlyBuild !== undefined && builtAt !== onlyBuild) {
+		return { replies, packets: [], apart: 0, acquireMs, answer: { ...NO_PAGE, acquireMs, builtAt } };
+	}
+	const packets = replies.map((r) => decodeKeyPacket(decodeReply(r, undefined, undefined)));
 	const apart = apartOf(packets);
 	const total = packets.reduce((sum, p) => sum + p.total, 0) + apart;
-	if (opts.offset >= total) return { cut: { ...NO_PAGE, total, widened, acquireMs, builtAt }, acquireMs };
-	const sampled = packets.map((packet, p): SampledKeys => ({ packet, step: probe[p]?.sampled?.step ?? 0 }));
-	if (sampled.some((s) => s.step < 1)) return { cut: null, acquireMs };
-	gateReplies(probe, shaping.shape);
+	if (opts.limit > 0 && opts.offset < total) return { replies, packets, apart, acquireMs };
+	const widened = packets[0]?.widened ?? false;
+	return { replies, packets, apart, acquireMs, answer: { ...NO_PAGE, total, widened, acquireMs, builtAt } };
+}
+
+/**
+ * Phase 1 by sample: a few of every partition's keys, then only the stretch of each that can hold the
+ * page (deep-page.ts).
+ *
+ * The page is the same page, byte for byte, or this declines and the caller asks for every key:
+ * `cut` is null when a partition does not know how to sample (a build before this one, whose answer
+ * still carries its total), or when the windows are not of the order the samples were taken from.
+ * `moved` says that was because a new build was published between the two rounds. `whole` is then what
+ * every key would take.
+ */
+async function cutSampledPage(
+	one: PhaseOne,
+	ranMs: number,
+): Promise<{ cut: PageCut } | { cut: null; acquireMs: number; whole: number; moved: boolean }> {
+	const { clients, opts, sleep, observer, locals, calls, keyBudget } = one;
+	const { decodeLz4: _decode, stillWanted: _wanted, reshape: _reshape, onlyBuild: _only, ...shaping } = one.shaping;
+	const reach = Math.min(opts.offset + opts.limit, 0xffff_ffff);
+	calls.charge(keyBudget.hold(keyBytes(clients.length * Math.min(reach, KEY_SAMPLES))));
+	const probed = await probe(one, { keys: reach, samples: KEY_SAMPLES }, ranMs);
+	if (probed.answer) return { cut: probed.answer };
+	const { packets, apart, replies: samples } = probed;
+	const whole = keyBytes(packets.reduce((sum, p) => sum + Math.min(p.total, reach), 0));
+	const declined = (acquireMs: number, moved = false) => ({ cut: null, acquireMs, whole, moved });
+	const sampled = packets.map((packet, p): SampledKeys => ({ packet, step: samples[p]?.sampled?.step ?? 0 }));
+	if (sampled.some((s) => s.step < 1)) return declined(probed.acquireMs);
+	gateReplies(samples, shaping.shape);
 
 	const windows = planWindows(sampled, opts.offset, opts.limit, apart);
 	const asked = windows.flatMap((w, p) => (!w.whole && w.to > w.from ? [p] : []));
 	const windowOf = (i: number) => windows[asked[i] as number] as KeyWindow;
+	// About the page and two steps a stream, unless the page itself is large.
+	roomFor(keyBytes(asked.reduce((sum, _, i) => sum + windowOf(i).to - windowOf(i).from, 0)), one);
 	observer?.phase("keys");
-	const asks = asked.map((_, i) => ({ ...opts, offset: windowOf(i).from, limit: windowOf(i).to - windowOf(i).from }));
 	const replies = await askKeys(
+		calls,
 		asked.map((p) => clients[p] as PartitionClient),
-		(i) => asks[i] as EngineSearchOptions,
+		// The sample's own order: every window is cut from the first `reach` rows.
+		{ ...opts, offset: 0, limit: reach },
 		0,
-		shaping,
+		(i) => ({ ...shaping, ranks: { from: windowOf(i).from, to: windowOf(i).to } }),
 		sleep,
 	);
 	observer?.phase("page");
-	acquireMs = slowest(replies, acquireMs);
+	const acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), probed.acquireMs);
+	const builtAt = pinnedBuild(samples);
 	// A publish between the two rounds: ranks in one build's order say nothing about another's.
-	if (replies.length > 0 && pinnedBuild(replies) !== builtAt) return { cut: null, acquireMs, moved: true };
-	gateReplies([probe[0] as SearchKeysReply, ...replies], shaping.shape);
+	if (replies.length > 0 && pinnedBuild(replies) !== builtAt) return declined(acquireMs, true);
+	gateReplies([samples[0] as SearchKeysReply, ...replies], shaping.shape);
 
 	const empty = KeyStream.of([]);
 	const streams = sampled.map(({ packet, step }) => (step === 1 ? packet.entries : empty));
@@ -1256,12 +1397,12 @@ async function cutSampledPage(
 		const { packet, step } = sampled[p] as SampledKeys;
 		const { from, to } = windowOf(i);
 		const { entries, total: again } = decodeKeyPacket(decodeReply(reply, undefined, undefined));
-		// Every window begins at a sampled key, so a partition whose second answer is not of the order
-		// its first was shows itself here.
+		// Every window begins at a sampled key. A partition that sent something else ignored the ranks
+		// (a build before this one, answering for a sibling) or is not in the order it sampled.
 		const [was, is] = [entryAt(packet.entries, from / step), entryAt(entries, 0)];
 		if (entries.length !== to - from || again !== packet.total || !was || !is || compareKeys(was.key, is.key) !== 0) {
 			console.warn(`gather: partition ${p}'s keys ${from}..${to} are not of the order it sampled; asking for them all`);
-			return { cut: null, acquireMs };
+			return declined(acquireMs);
 		}
 		streams[p] = entries;
 	}
@@ -1275,11 +1416,18 @@ async function cutSampledPage(
 	);
 	const inlineRows = clients.map((): Uint8Array[] => []);
 	observer?.page(page, inlineRows, locals);
-	const storeKeys = probe.map((r) => r.storeKey);
-	const legacy = clients.map(() => false);
 	return {
-		cut: { page, byPartition: owedRows(page), inlineRows, legacy, storeKeys, total, acquireMs, widened, builtAt },
-		acquireMs,
+		cut: {
+			page,
+			byPartition: owedRows(page),
+			inlineRows,
+			legacy: clients.map(() => false),
+			storeKeys: samples.map((r) => r.storeKey),
+			total: packets.reduce((sum, p) => sum + p.total, 0) + apart,
+			acquireMs,
+			widened: packets[0]?.widened ?? false,
+			builtAt,
+		},
 	};
 }
 
@@ -1295,35 +1443,49 @@ async function cutSampledPage(
  * page silently wrong, or a 404 when the merge came back empty. The merge's window applies the
  * caller's offset ONCE, to the merged order, which is the only place it means anything.
  *
- * A deep page looks first (cutSampledPage). So does an earlier one that finds the isolate's other
- * gathers holding what memory there is for keys: it is never made to wait for them.
+ * A deep page looks first (cutSampledPage). So does an earlier or a longer one that finds the
+ * isolate's other gathers holding what memory there is for keys: it is never made to wait for them.
+ * A page whose keys are few either way is asked for whole: sampling it would save nothing.
  */
-async function phaseOne(
-	clients: PartitionClient[],
-	opts: EngineSearchOptions,
-	shaping: GatherShaping,
-	sleep: (ms: number) => Promise<void>,
-	observer: GatherObserver | null,
-	locals: readonly boolean[],
-	keyBudget: KeyBudget,
-): Promise<PageCut> {
-	// Page 1 carries its rows and a prefix of its keys; there is nothing in front of it to leave out.
-	const giveBack =
-		opts.offset === 0
-			? () => {}
-			: opts.offset < DEEP_OFFSET_PROBE
-				? keyBudget.take(opts.offset + opts.limit, clients.length)
-				: null;
-	if (giveBack !== null) {
-		try {
-			return await cutPage(clients, opts, shaping, sleep, observer, locals, 0);
-		} finally {
-			giveBack();
+async function road(one: PhaseOne): Promise<PageCut> {
+	const { clients, opts, calls, keyBudget } = one;
+	let ranMs = 0;
+	// Nothing but the total can come of these, or almost certainly will not: ask for no more.
+	if (opts.limit === 0 || opts.offset >= PAST_ANY_CORPUS) {
+		const { answer, acquireMs } = await probe(one, undefined, 0);
+		if (answer) return answer;
+		ranMs = acquireMs;
+	} else if (opts.offset < DEEP_OFFSET_PROBE) {
+		const reach = opts.offset + opts.limit;
+		const n = clients.length;
+		const lease = keyBudget.take(wholeBytes(reach, n), sampledBytes(reach, opts.limit, n));
+		if (lease !== null) {
+			calls.charge(lease);
+			return cutPage(one, 0);
 		}
 	}
-	let sampled = await cutSampledPage(clients, opts, shaping, sleep, observer, locals, 0);
-	if (sampled.moved) sampled = await cutSampledPage(clients, opts, shaping, sleep, observer, locals, sampled.acquireMs);
-	return sampled.cut ?? (await cutPage(clients, opts, shaping, sleep, observer, locals, sampled.acquireMs));
+	let sampled = await cutSampledPage(one, ranMs);
+	if (sampled.cut === null && sampled.moved) sampled = await cutSampledPage(one, sampled.acquireMs);
+	if (sampled.cut !== null) return sampled.cut;
+	// Every key after all. No lease was found for them, or none was asked for: this is that asking.
+	roomFor(sampled.whole, one);
+	return cutPage(one, sampled.acquireMs);
+}
+
+/** {@link road}, for as long as KeyBudget.deadlineMs, leaving nothing behind however it ends. */
+async function phaseOne(one: PhaseOne): Promise<PageCut> {
+	const { calls, keyBudget } = one;
+	const { promise: late, reject } = Promise.withResolvers<never>();
+	const timer = setTimeout(
+		() => reject(new Error(`gather: phase 1 was not over after ${keyBudget.deadlineMs}ms`)),
+		keyBudget.deadlineMs,
+	);
+	try {
+		return await Promise.race([road(one), late]);
+	} finally {
+		clearTimeout(timer);
+		calls.end();
+	}
 }
 
 /**
@@ -1337,7 +1499,16 @@ async function phaseOne(
  * a build that predates row shaping, whose rows arrive as row JSON and are
  * reshaped here — and only the rows the page kept.
  */
-export async function runTwoPhase(
+export async function runTwoPhase(...args: Parameters<typeof bothPhases>): Promise<GatheredPage> {
+	try {
+		return await bothPhases(...args);
+	} catch (err) {
+		for (const client of args[0]) client.abandon?.();
+		throw err;
+	}
+}
+
+async function bothPhases(
 	partitionClients: PartitionClient[],
 	opts: EngineSearchOptions,
 	gatherShaping: GatherShaping,
@@ -1353,7 +1524,8 @@ export async function runTwoPhase(
 		tolerateUnknownShape(c, shaping.shape),
 	);
 	const locals = partitionClients.map((c) => c.who?.local === true);
-	const cut = await phaseOne(clients, opts, gatherShaping, sleep, observer, locals, keyBudget);
+	const calls = new PhaseOneCalls();
+	const cut = await phaseOne({ clients, opts, shaping: gatherShaping, sleep, observer, locals, calls, keyBudget });
 	const { page, byPartition, inlineRows, legacy, storeKeys, ...answer } = cut;
 	if (page.length === 0) return { ...answer, slots: [] };
 

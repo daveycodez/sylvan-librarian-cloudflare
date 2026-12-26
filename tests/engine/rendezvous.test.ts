@@ -15,7 +15,7 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
-import { sampleKeys } from "../../src/engine/deep-page";
+import { ISOLATE_KEYS, sampleKeys } from "../../src/engine/deep-page";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
@@ -218,7 +218,7 @@ const { CSV_COLUMNS, cardsToCsv } = await import("../../src/routes/scryfall-comp
 const { CARD_OBJECT_FIELDS } = await import("../../src/routes/scryfall-compat/objects");
 const { CSV_TEST_ROWS, projectRow } = await import("./csv-rows");
 const { columnsFrameOf } = await import("../../src/engine/columnar");
-const { encodeKeyPacket, encodeRowPacket } = await import("../../src/engine/gather");
+const { decodeKeyPacket, encodeKeyPacket, encodeRowPacket } = await import("../../src/engine/gather");
 const { TAG_CHECK_HEADER } = await import("../../src/engine/remote-engine");
 const { decodeTagCheck } = await import("../../src/engine/tag-check");
 const { forgetLiveTagAliases, tagAliasesKey } = await import("../../src/engine/tag-aliases");
@@ -1844,9 +1844,16 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 			card_count: 1,
 		})),
 	};
-	type Shaping = { shape: string; sample?: { keys: number; samples: number } };
+	type Ranks = { from: number; to: number };
+	type Shaping = { shape: string; sample?: { keys: number; samples: number }; ranks?: Ranks };
+	/** The engine's query_key_ranks: some of the first `limit` keys of partition `p`. */
+	const ranked = (p: number, limit: number, { from, to }: Ranks, samples: number) => {
+		const every = [...decodeKeyPacket(keys(p, { offset: 0, limit })).entries];
+		const step = samples === 0 ? 1 : Math.max(1, Math.ceil(every.length / samples));
+		return encodeKeyPacket({ total: COUNT, entries: every.slice(from, to).filter((_, i) => i % step === 0) });
+	};
 
-	function region({ cold = false, stuck = -1, failing = -1 } = {}) {
+	function region({ cold = false, stuck = -1, failing = -1, slowWindows = 0, dropped = -1 } = {}) {
 		type Opts = { offset: number; limit: number };
 		gatherStore = {
 			ownLoad: Promise.resolve(),
@@ -1858,6 +1865,7 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 				storeKey: `card-store-v1-7-p${OWN}.store`,
 				sortKeyVersion: () => 1,
 				queryKeys: (opts: Opts) => keys(OWN, opts),
+				queryKeyRanks: (opts: Opts, ranks: Ranks, samples: number) => ranked(OWN, opts.limit, ranks, samples),
 				fetchRows: (vpids: number[]) => rows(OWN, vpids),
 			},
 		};
@@ -1874,9 +1882,13 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 					await new Promise((resolve) => setTimeout(resolve, 40));
 				}
 				if (p === failing && !shaping.sample) throw new Error("partition is out of order");
+				if (slowWindows > 0 && !shaping.sample) await new Promise((resolve) => setTimeout(resolve, slowWindows));
+				if (p === dropped && !shaping.sample) {
+					throw Object.assign(new Error("Network connection lost."), { retryable: true });
+				}
 				const answer = shaping.sample
-					? sampleKeys((offset, limit) => keys(p, { offset, limit }), shaping.sample)
-					: { packed: keys(p, opts) };
+					? sampleKeys((limit, ranks, few) => ranked(p, limit, ranks, few), shaping.sample)
+					: { packed: shaping.ranks ? ranked(p, opts.limit, shaping.ranks, 0) : keys(p, opts) };
 				seen.keyBytes += answer.packed.byteLength;
 				return {
 					...answer,
@@ -1952,6 +1964,26 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 			expect(seen.asked.filter((a) => a === "sample:4")).toHaveLength(2);
 			expect(seen.asked).toHaveLength(3 * (N - 1) + 1);
 			await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
+		} finally {
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
+
+	test("once a sibling has failed, nothing still queued is sent and nothing out is hedged or retried", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// Partition 0 fails its window at once; 1 to 5 hold the gather's other slots, the rest wait.
+			const { engine, seen } = region({ failing: 0, slowWindows: 30, dropped: 2 });
+			await expect(engine.gatherSearchAsJson(OPTS, "rows")).rejects.toThrow("partition is out of order");
+			await new Promise((resolve) => setTimeout(resolve, 60)); // the calls that were out land, one of them dropped
+			// Partition 6 had the slot the failure freed before the gather could hear of it.
+			expect(seen.asked.filter((a) => a.startsWith("keys:")).sort()).toEqual(
+				[0, 1, 2, 3, 4, 5, 6].map((p) => `keys:${p}`),
+			);
+			expect(askedOf(seen, "rows")).toBe(0);
+			expect(ISOLATE_KEYS.held).toBe(0);
 		} finally {
 			quiet.mockRestore();
 			restoreHedge();

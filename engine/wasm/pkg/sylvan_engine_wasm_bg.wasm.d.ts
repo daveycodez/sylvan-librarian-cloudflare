@@ -51,6 +51,7 @@ export const store_printed_records_tsv: () => [number, number, number, number];
 export const store_name_records_tsv: () => [number, number, number, number];
 export const store_autocomplete_names: () => [number, number, number, number];
 export const query_keys: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+export const query_key_ranks: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const fetch_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
 export const query_shaped: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const random_search_shaped: (a: number, b: bigint, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];

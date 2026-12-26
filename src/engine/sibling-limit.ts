@@ -51,9 +51,18 @@ export interface SiblingLoad {
 /** Hears a task's slot being taken: how long it waited, and whether it had to. Measurement only. */
 export type SlotObserver = (waitedMs: number, queued: boolean) => void;
 
+/** The gather a call was for has failed: the call was not sent. */
+export class GatherAbandonedError extends Error {
+	constructor() {
+		super("the gather this call was for has failed; it was not sent");
+		this.name = "GatherAbandonedError";
+	}
+}
+
 export class SiblingLimiter {
 	private openCalls = 0;
-	private readonly waiting: (() => void)[] = [];
+	private readonly waiting: { start: () => void; refuse: (err: Error) => void }[] = [];
+	private isClosed = false;
 
 	constructor(
 		private readonly load: SiblingLoad = { open: 0, queued: 0 },
@@ -85,6 +94,7 @@ export class SiblingLimiter {
 	 * `onStart` hears the wait just before the task runs (gather-telemetry.ts); without it no clock is read.
 	 */
 	run<T>(task: () => Promise<T>, urgent = false, onStart?: SlotObserver): Promise<T> {
+		if (this.isClosed) return Promise.reject(new GatherAbandonedError());
 		if (this.openCalls < this.limit) {
 			this.openCalls++;
 			this.load.open++;
@@ -93,9 +103,9 @@ export class SiblingLimiter {
 		}
 		this.load.queued++;
 		const askedAt = onStart ? Date.now() : 0;
-		return new Promise<void>((resolve) => {
-			if (urgent) this.waiting.unshift(resolve);
-			else this.waiting.push(resolve);
+		return new Promise<void>((start, refuse) => {
+			if (urgent) this.waiting.unshift({ start, refuse });
+			else this.waiting.push({ start, refuse });
 		}).then(() => {
 			// The slot was handed over still counted (see release), so only the tallies move.
 			this.load.queued--;
@@ -103,6 +113,24 @@ export class SiblingLimiter {
 			onStart?.(Date.now() - askedAt, true);
 			return this.settle(task);
 		});
+	}
+
+	/** Whether the gather is over and nothing more may be sent for it. */
+	get closed(): boolean {
+		return this.isClosed;
+	}
+
+	/**
+	 * The gather has failed: refuse every call still waiting for a slot, and every later one. That is
+	 * its queue, its hedges, and what a grouped sibling would be asked directly (sibling-split.ts),
+	 * all of which come through here. Calls already out keep their slots until they settle.
+	 */
+	close(): void {
+		this.isClosed = true;
+		for (const call of this.waiting.splice(0)) {
+			this.load.queued--;
+			call.refuse(new GatherAbandonedError());
+		}
 	}
 
 	private async settle<T>(task: () => Promise<T>): Promise<T> {
@@ -118,7 +146,7 @@ export class SiblingLimiter {
 		const next = this.waiting.shift();
 		// Handed straight to the next in line: the count never dips, so a call arriving between
 		// this release and that task's start cannot take a seventh slot.
-		if (next) next();
+		if (next) next.start();
 		else this.openCalls--;
 	}
 }

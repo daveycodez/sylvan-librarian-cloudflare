@@ -5,11 +5,14 @@
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
+	FEW_KEY_BYTES,
 	KEY_LEASE_MS,
 	KEY_SAMPLES,
 	KeyBudget,
+	type KeyRanks,
+	keyBytes,
+	PAST_ANY_CORPUS,
 	planWindows,
-	SAMPLE_CHUNK,
 	type SampledKeys,
 	sampleKeys,
 } from "../../src/engine/deep-page";
@@ -60,33 +63,66 @@ interface Part {
 	/** A build before sampling: ignores the ask for one. */
 	old?: boolean;
 	build?: number;
+	/** The key each of these vpids is answered with in the end, as the engine's stand-ins are: swapped
+	 * in AFTER the page is cut, which is then put back in order (card_engine prefer_plain_sibling_rep). */
+	standIns?: Map<number, Uint8Array>;
 }
+
+/** The engine's answer to a page of `part`: what query_keys sends the keys of. */
+function pageOf(part: Part, offset: number, limit: number): KeyEntry[] {
+	const cut = part.entries.slice(offset, offset + limit);
+	const { standIns } = part;
+	if (!standIns) return cut;
+	return cut
+		.map((e) => ({ vpid: e.vpid, key: standIns.get(e.vpid) ?? e.key }))
+		.sort((a, b) => compareKeys(a.key, b.key));
+}
+
+/** query_key_ranks: some of the keys of the page at zero. */
+const ranked =
+	(part: Part, ran: (written: number) => void = () => {}) =>
+	(limit: number, { from, to }: KeyRanks, samples: number): Uint8Array => {
+		const page = pageOf(part, 0, limit);
+		const step = samples === 0 ? 1 : Math.max(1, Math.ceil(page.length / samples));
+		const entries = page.slice(from, to).filter((_, i) => i % step === 0);
+		ran(entries.length);
+		return packetOf(part, entries);
+	};
+const packetOf = (part: Part, entries: KeyEntry[]) =>
+	encodeKeyPacket({
+		total: part.entries.length,
+		entries,
+		...(part.artless ? { artless: part.artless } : {}),
+		...(part.shared ? { shared: part.shared } : {}),
+	});
 
 /** What crossed to the coordinator, call by call. */
 interface Call {
 	p: number;
-	kind: "sample" | "keys" | "rows";
-	offset: number;
+	/** `total` is the one-key ask, `window` a deep page's second, `keys` every key up to the page. */
+	kind: "total" | "sample" | "window" | "keys" | "rows";
 	limit: number;
+	/** Times the engine ran the query for it, and keys it wrote. */
+	ran: number;
+	written: number;
 	bytes: number;
 }
 
 function clientsOf(parts: Part[], calls: Call[] = [], before: (call: Call) => Promise<void> | void = () => {}) {
 	return parts.map((part, p): PartitionClient => {
-		const query = (offset: number, limit: number) =>
-			encodeKeyPacket({
-				total: part.entries.length,
-				entries: part.entries.slice(offset, offset + limit),
-				...(part.artless ? { artless: part.artless } : {}),
-				...(part.shared ? { shared: part.shared } : {}),
-			});
 		return {
 			async searchKeys(opts, _inline, shaping: RowShaping): Promise<SearchKeysReply> {
-				const sample = part.old ? undefined : shaping.sample;
-				const call: Call = { p, kind: sample ? "sample" : "keys", offset: opts.offset, limit: opts.limit, bytes: 0 };
+				const { sample, ranks } = part.old ? { sample: undefined, ranks: undefined } : shaping;
+				const kind = sample ? "sample" : ranks ? "window" : opts.offset + opts.limit === 1 ? "total" : "keys";
+				const call: Call = { p, kind, limit: ranks ? ranks.to - ranks.from : opts.limit, ran: 0, written: 0, bytes: 0 };
 				calls.push(call);
 				await before(call);
-				const answer = sample ? sampleKeys(query, sample) : { packed: query(opts.offset, opts.limit) };
+				const query = ranked(part, (written) => {
+					call.ran++;
+					call.written += written;
+				});
+				const every = { from: 0, to: 0xffff_ffff };
+				const answer = sample ? sampleKeys(query, sample) : { packed: query(opts.limit, ranks ?? every, 0) };
 				call.bytes = answer.packed.byteLength;
 				return {
 					...answer,
@@ -96,7 +132,7 @@ function clientsOf(parts: Part[], calls: Call[] = [], before: (call: Call) => Pr
 				};
 			},
 			async fetchRows(vpids, _fields, storeKey, shaping) {
-				const call: Call = { p, kind: "rows", offset: 0, limit: vpids.length, bytes: 0 };
+				const call: Call = { p, kind: "rows", limit: vpids.length, ran: 0, written: 0, bytes: 0 };
 				calls.push(call);
 				await before(call);
 				if (storeKey !== `card-store-v1-${part.build ?? 7}-p${p}.store`) throw new Error("generation mismatch");
@@ -160,6 +196,14 @@ describe("a sampled page is the page", () => {
 				return {
 					entries,
 					...(int(2) ? { artless: candidate(90_000) } : {}),
+					// A row in ten answered under another key than the one it was ordered by.
+					...(int(2) && count > 0
+						? {
+								standIns: new Map(
+									Array.from({ length: count / 10 }, () => [int(count), keyOf(int(spread), int(3))] as const),
+								),
+							}
+						: {}),
 					...(int(2)
 						? {
 								shared: Array.from({ length: 1 + int(40) }, (_, i) => ({
@@ -183,12 +227,27 @@ describe("a sampled page is the page", () => {
 					total: want.total,
 					rows: text(want),
 				});
-				if (calls.some((c) => c.kind === "sample") && calls.some((c) => c.kind === "keys")) sampledPages++;
+				if (calls.some((c) => c.kind === "window")) sampledPages++;
 			}
 		}
 		// Neither the guard nor the old road answered for it.
 		expect(warn).not.toHaveBeenCalled();
 		expect(sampledPages).toBeGreaterThan(100);
+	});
+
+	test("a row the engine moves after cutting its page is where the whole page has it", async () => {
+		// Local row 1,500 of partition 3 is answered under a key that belongs at rank 1,001: inside a
+		// window that a request for those ranks alone, cut before the stand-in, would not find it in.
+		const parts = Array.from({ length: 12 }, (_, p) => dealt(p, 12, 2_000));
+		(parts[3] as Part).standIns = new Map([[1_500, keyOf(1_000 * 12 + 3, 1)]]);
+		const opts = { ...OPTS, offset: 12_000 };
+		const calls: Call[] = [];
+		const page = await runTwoPhase(clientsOf(parts, calls), opts, ROWS_GATHER, noSleep);
+		expect(text(page)).toContain('"p3v1500"');
+		expect(text(page)).toEqual(text(await reference(parts, opts)));
+		expect(calls.some((c) => c.kind === "window")).toBe(true);
+		expect(calls.some((c) => c.kind === "keys")).toBe(false);
+		expect(warn).not.toHaveBeenCalled();
 	});
 
 	test("a row kept apart from the streams does not push a key out of its window", async () => {
@@ -211,8 +270,13 @@ describe("what a sampled page costs", () => {
 	const N = 12;
 	// Every printing in every language is 44,000 a partition.
 	const parts = Array.from({ length: N }, (_, p) => dealt(p, N, 20_000));
+	const kinds = (calls: Call[]) => {
+		const count: Partial<Record<Call["kind"], number>> = {};
+		for (const { kind } of calls) count[kind] = (count[kind] ?? 0) + 1;
+		return count;
+	};
 
-	test("the keys sent do not grow with the offset, and no round is added to a deep page's", async () => {
+	test("the keys written do not grow with the offset, and no round is added to a deep page's", async () => {
 		for (const offset of [DEEP_OFFSET_PROBE, 120_050, 239_900]) {
 			const calls: Call[] = [];
 			const page = await runTwoPhase(clientsOf(parts, calls), { ...OPTS, offset }, ROWS_GATHER, noSleep);
@@ -222,90 +286,84 @@ describe("what a sampled page costs", () => {
 					return `"p${rank % N}v${Math.floor(rank / N)}"`;
 				}),
 			);
+			expect(Object.keys(kinds(calls)).sort()).toEqual(["rows", "sample", "window"]);
 			// One sample, at most one window and one ask for rows, of each partition.
-			for (const kind of ["sample", "keys", "rows"]) {
+			for (const kind of ["sample", "window", "rows"]) {
 				const asked = calls.filter((c) => c.kind === kind).map((c) => c.p);
 				expect(new Set(asked).size).toBe(asked.length);
 			}
 			const step = Math.ceil(Math.min(20_000, offset + 175) / KEY_SAMPLES);
-			const windows = calls.filter((c) => c.kind === "keys").reduce((sum, c) => sum + c.limit, 0);
-			expect(windows).toBeLessThanOrEqual(175 + 2 * (N + 1) * step);
-			// The whole streams up to here are `offset` keys at the least.
-			const entries = calls.filter((c) => c.kind !== "rows").reduce((sum, c) => sum + c.bytes, 0) / 16;
-			expect(entries).toBeLessThan(N * KEY_SAMPLES + 175 + 2 * (N + 1) * step + 100);
+			// In the engines too, not only on the wire. The whole streams up to here are `offset` keys.
+			const written = calls.reduce((sum, c) => sum + c.written, 0);
+			expect(written).toBeLessThanOrEqual(N * KEY_SAMPLES + 175 + 2 * (N + 1) * step);
+			for (const call of calls.filter((c) => c.kind !== "rows")) expect(call.ran).toBe(1);
 		}
 	});
 
-	test("a page past the end is answered from the samples", async () => {
+	test("a page past the end is one run of the query a partition, and few keys", async () => {
 		const calls: Call[] = [];
 		const page = await runTwoPhase(clientsOf(parts, calls), { ...OPTS, offset: 240_000 }, ROWS_GATHER, noSleep);
 		expect(page).toEqual({ total: 240_000, slots: [], acquireMs: 0, widened: false, builtAt: "7" });
-		expect(calls.map((c) => c.kind)).toEqual(Array(N).fill("sample"));
+		expect(kinds(calls)).toEqual({ sample: N });
+		expect(calls.map((c) => c.ran)).toEqual(Array(N).fill(1));
+		expect(calls.reduce((sum, c) => sum + c.written, 0)).toBeLessThanOrEqual(N * KEY_SAMPLES);
+	});
+
+	test("a page past any corpus, or of no rows, is asked for its total alone: one key a partition", async () => {
+		for (const over of [
+			{ offset: PAST_ANY_CORPUS },
+			{ offset: 0xffff_ffff },
+			{ offset: 12_000, limit: 0 },
+			{ limit: 0 },
+		]) {
+			const calls: Call[] = [];
+			const page = await runTwoPhase(clientsOf(parts, calls), { ...OPTS, ...over }, ROWS_GATHER, noSleep);
+			expect(page).toEqual({ total: 240_000, slots: [], acquireMs: 0, widened: false, builtAt: "7" });
+			expect(kinds(calls)).toEqual({ total: N });
+			expect(calls.reduce((sum, c) => sum + c.written, 0)).toBe(N);
+		}
 	});
 
 	test("a query whose samples are all its keys is asked nothing more", async () => {
 		const few = Array.from({ length: N }, (_, p) => dealt(p, N, 200));
 		const calls: Call[] = [];
-		const opts = { ...OPTS, offset: 2_000 };
+		const opts = { ...OPTS, offset: 1_000 };
 		const page = await runTwoPhase(clientsOf(few, calls), opts, ROWS_GATHER, noSleep, null, NO_ROOM());
 		expect(text(page)).toEqual(text(await reference(few, opts)));
-		expect(calls.filter((c) => c.kind === "keys")).toEqual([]);
+		expect(kinds(calls).window).toBeUndefined();
 	});
 });
 
 describe("a partition's sample", () => {
-	const entries = (n: number) => dealt(0, 1, n).entries;
-	const engine = (n: number, asks: [number, number][]) => (offset: number, limit: number) => {
-		asks.push([offset, limit]);
-		return encodeKeyPacket({
-			total: n,
-			entries: entries(n).slice(offset, offset + limit),
-			widened: true,
-			artless: { rank: new Uint8Array([1]), key: new Uint8Array([2]), vpid: 3 },
-		});
-	};
+	const part = { ...dealt(0, 1, 5_000), artless: { rank: new Uint8Array([1]), key: new Uint8Array([2]), vpid: 3 } };
 
-	test("is every step-th key across the engine's pieces, with the true total and the candidates", () => {
-		const asks: [number, number][] = [];
-		const n = 2 * SAMPLE_CHUNK + 100;
-		const { packed, sampled } = sampleKeys(engine(n, asks), { keys: 1_000_000, samples: 256 });
-		const step = Math.ceil(n / 256);
-		expect(sampled).toEqual({ step });
-		expect(asks).toEqual([
-			[0, SAMPLE_CHUNK],
-			[SAMPLE_CHUNK, SAMPLE_CHUNK],
-			[2 * SAMPLE_CHUNK, 100],
-		]);
-		const packet = decodeKeyPacket(packed);
-		expect([...packet.entries].map((e) => e.vpid)).toEqual(
-			Array.from({ length: Math.ceil(n / step) }, (_, i) => i * step),
+	test("is every step-th key, with the true total and the candidates, in one run", () => {
+		let ran = 0;
+		const { packed, sampled } = sampleKeys(
+			ranked(part, () => ran++),
+			{ keys: 1_000_000, samples: 256 },
 		);
-		expect([packet.total, packet.widened, packet.artless?.vpid]).toEqual([n, true, 3]);
+		expect([sampled.step, ran]).toEqual([20, 1]);
+		const packet = decodeKeyPacket(packed);
+		expect([...packet.entries].map((e) => e.vpid)).toEqual(Array.from({ length: 250 }, (_, i) => i * 20));
+		expect([packet.total, packet.artless?.vpid]).toEqual([5_000, 3]);
 	});
 
 	test("reaches no further than the page could", () => {
-		const asks: [number, number][] = [];
-		const { packed, sampled } = sampleKeys(engine(5_000, asks), { keys: 1_024, samples: 256 });
-		expect(asks).toEqual([[0, 1_024]]);
+		const { packed, sampled } = sampleKeys(ranked(part), { keys: 1_024, samples: 256 });
 		expect(sampled).toEqual({ step: 4 });
 		expect(decodeKeyPacket(packed).entries.length).toBe(256);
 		expect(decodeKeyPacket(packed).total).toBe(5_000);
 	});
 
-	test("an engine that stops short is an error, not a loop", () => {
-		const n = SAMPLE_CHUNK + 10;
-		const short = (offset: number, limit: number) =>
-			encodeKeyPacket({ total: n, entries: offset === 0 ? entries(n).slice(0, limit) : [] });
-		expect(() => sampleKeys(short, { keys: n, samples: 256 })).toThrow(/stopped at/);
+	test("an engine that samples by another step is an error, not a wrong page", () => {
+		const other = (limit: number, ranks: KeyRanks) => ranked(part)(limit, ranks, 100);
+		expect(() => sampleKeys(other, { keys: 5_000, samples: 256 })).toThrow(/key sample: 100 keys/);
 	});
 
 	test("windows never leave out more than comes before the page", () => {
 		const packets = [900, 40, 0, 3_000].map((n, p): SampledKeys => {
-			const part = dealt(p, 4, n);
-			const got = sampleKeys((o, l) => encodeKeyPacket({ total: n, entries: part.entries.slice(o, o + l) }), {
-				keys: 1_000,
-				samples: 32,
-			});
+			const got = sampleKeys(ranked(dealt(p, 4, n)), { keys: 1_000, samples: 32 });
 			return { packet: decodeKeyPacket(got.packed), step: got.sampled.step };
 		});
 		const windows = planWindows(packets, 800, 200, 0);
@@ -327,14 +385,14 @@ describe("when the partitions do not cooperate", () => {
 		(parts[2] as Part).old = true;
 		const calls: Call[] = [];
 		expect(text(await runTwoPhase(clientsOf(parts, calls), opts, ROWS_GATHER, noSleep))).toEqual(want);
-		expect(calls.filter((c) => c.limit === opts.offset + opts.limit)).toHaveLength(N);
+		expect(calls.filter((c) => c.kind === "keys")).toHaveLength(N);
 	});
 
 	test("a publish between the two rounds: sampled again, on the new build", async () => {
 		const parts = build();
 		const calls: Call[] = [];
 		const clients = clientsOf(parts, calls, (call) => {
-			if (call.kind === "keys") for (const part of parts) part.build = 8;
+			if (call.kind === "window") for (const part of parts) part.build = 8;
 		});
 		const page = await runTwoPhase(clients, opts, ROWS_GATHER, noSleep);
 		expect(text(page)).toEqual(want);
@@ -357,7 +415,11 @@ describe("when the partitions do not cooperate", () => {
 		clients[1] = {
 			...honest,
 			searchKeys: (o, inline, shaping) =>
-				honest.searchKeys(!shaping.sample && o.offset > 0 ? { ...o, offset: o.offset + 1 } : o, inline, shaping),
+				honest.searchKeys(
+					o,
+					inline,
+					shaping.ranks ? { ...shaping, ranks: { from: shaping.ranks.from + 1, to: shaping.ranks.to + 1 } } : shaping,
+				),
 		};
 		expect(text(await runTwoPhase(clients, opts, ROWS_GATHER, noSleep))).toEqual(want);
 		expect(warn.mock.calls.flat().join()).toContain("partition 1's keys");
@@ -372,30 +434,118 @@ describe("the isolate's room for keys", () => {
 		Array.from({ length: 175 }, (_, i) => `"p${(offset + i) % N}v${Math.floor((offset + i) / N)}"`);
 	/** How the page was gathered. */
 	const road = (calls: Call[]) => (calls.some((c) => c.kind === "sample") ? "sampled" : "whole");
+	const gather = (clients: PartitionClient[], opts: EngineSearchOptions, budget: KeyBudget) =>
+		runTwoPhase(clients, opts, ROWS_GATHER, noSleep, null, budget);
+	/** Turns of the event loop: everything that can settle has. */
+	const turns = () => new Promise((resolve) => setTimeout(resolve, 5));
+	const SMALL = keyBytes(1);
 
 	test("is taken, refused, given back once, and taken back from a gather that never returned", () => {
 		let now = 0;
 		const budget = new KeyBudget(16_000_000, () => now);
-		const first = budget.take(9_975, N);
+		const first = budget.take(12_000_000, SMALL);
 		expect(first).not.toBeNull();
-		expect(budget.take(9_975, N)).toBeNull();
-		first?.();
-		first?.();
+		expect(budget.take(12_000_000, SMALL)).toBeNull();
+		first?.release();
+		first?.release();
 		expect(budget.held).toBe(0);
-		expect(budget.take(9_975, N)).not.toBeNull(); // and never given back
+		expect(budget.take(12_000_000, SMALL)).not.toBeNull(); // and never given back
 		now = KEY_LEASE_MS - 1;
-		expect(budget.take(9_975, N)).toBeNull();
+		expect(budget.take(12_000_000, SMALL)).toBeNull();
 		now = KEY_LEASE_MS;
-		expect(budget.take(9_975, N)).not.toBeNull();
+		expect(budget.take(12_000_000, SMALL)).not.toBeNull();
 	});
 
-	test("early pages neither take it nor are refused it", async () => {
+	test("has one page over it at most, however many ask", () => {
+		const budget = new KeyBudget(16_000_000);
+		budget.hold(1_000_000);
+		const over = budget.admit(50_000_000);
+		expect(over).not.toBeNull();
+		expect(budget.admit(50_000_000)).toBeNull();
+		expect(budget.take(12_000_000, SMALL)).toBeNull();
+		over?.release();
+		expect(budget.admit(50_000_000)).not.toBeNull();
+	});
+
+	test("no gather outlives its lease", () => {
+		expect(new KeyBudget().deadlineMs).toBeLessThan(KEY_LEASE_MS);
+	});
+
+	test("early pages are counted, and never sampled for want of it", async () => {
 		const budget = new KeyBudget(0);
-		for (const offset of [0, 175, 1_400]) {
+		for (const offset of [0, 175]) {
 			const calls: Call[] = [];
-			await runTwoPhase(clientsOf(parts, calls), { ...OPTS, offset }, ROWS_GATHER, noSleep, null, budget);
+			let held = 0;
+			const clients = clientsOf(parts, calls, (call) => {
+				if (call.kind === "keys") held = budget.held;
+			});
+			expect(text(await gather(clients, { ...OPTS, offset }, budget))).toEqual(rowsAt(offset));
 			expect(road(calls)).toBe("whole");
+			expect(held).toBe(keyBytes(N * (offset + 175)));
 		}
+		expect(budget.held).toBe(0);
+	});
+
+	test("many early pages at once fill it like one deep one", async () => {
+		const budget = new KeyBudget(4_000_000);
+		const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
+		const opts = { ...OPTS, offset: 1_400 };
+		const roads = Array.from({ length: 6 }, () => [] as Call[]);
+		const pages = roads.map((calls) =>
+			gather(
+				clientsOf(parts, calls, (call) => (call.kind === "keys" ? stuck : undefined)),
+				opts,
+				budget,
+			),
+		);
+		await turns();
+		// 1.9MB each: two fit, and the rest are sampled.
+		expect(roads.map(road)).toEqual(["whole", "whole", "sampled", "sampled", "sampled", "sampled"]);
+		release();
+		for (const page of await Promise.all(pages)) expect(text(page)).toEqual(rowsAt(1_400));
+		expect(budget.held).toBe(0);
+	});
+
+	test("a long page is charged for its rows' keys from offset zero on, and only one may be over", async () => {
+		const budget = new KeyBudget(1_000_000);
+		const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
+		let peak = 0;
+		const long = (offset: number) =>
+			gather(
+				clientsOf(parts, [], (call) => {
+					peak = Math.max(peak, budget.held);
+					return call.kind === "window" ? stuck : undefined;
+				}),
+				{ ...OPTS, offset, limit: 20_000 },
+				budget,
+			);
+		const first = long(0);
+		await turns();
+		expect(budget.held).toBeGreaterThan(2_000_000);
+		await expect(long(1)).rejects.toThrow("Too many large result pages");
+		release();
+		expect((await first).slots.length).toBe(20_000);
+		expect(budget.held).toBe(0);
+		expect(peak).toBeLessThan(3_500_000);
+	});
+
+	test("a deep page that falls back to every key is charged for them, and refused beside another", async () => {
+		const old = parts.map((part) => ({ ...part, old: true }));
+		const budget = new KeyBudget(1_000_000);
+		const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
+		const deep = { ...OPTS, offset: 12_000 };
+		const first = gather(
+			clientsOf(old, [], (call) => (call.kind === "keys" ? stuck : undefined)),
+			deep,
+			budget,
+		);
+		await turns();
+		expect(budget.held).toBeGreaterThanOrEqual(keyBytes(N * 2_000));
+		const refused = gather(clientsOf(old), deep, budget);
+		await expect(refused).rejects.toMatchObject({ name: "EngineUnavailableError" });
+		release();
+		expect(text(await first)).toEqual(rowsAt(12_000));
+		expect(text(await gather(clientsOf(old), deep, budget))).toEqual(rowsAt(12_000));
 		expect(budget.held).toBe(0);
 	});
 
@@ -403,27 +553,16 @@ describe("the isolate's room for keys", () => {
 		const budget = new KeyBudget();
 		const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
 		const slow: Call[] = [];
-		const first = runTwoPhase(
+		const first = gather(
 			clientsOf(parts, slow, (call) => (call.p === 5 && call.kind === "keys" ? stuck : undefined)),
 			MID,
-			ROWS_GATHER,
-			noSleep,
-			null,
 			budget,
 		);
 		expect(budget.held).toBeGreaterThan(0);
 		const others = await Promise.all(
 			[7_000, 8_050, 9_975].map(async (offset) => {
 				const calls: Call[] = [];
-				const page = await runTwoPhase(
-					clientsOf(parts, calls),
-					{ ...OPTS, offset },
-					ROWS_GATHER,
-					noSleep,
-					null,
-					budget,
-				);
-				expect(text(page)).toEqual(rowsAt(offset));
+				expect(text(await gather(clientsOf(parts, calls), { ...OPTS, offset }, budget))).toEqual(rowsAt(offset));
 				return road(calls);
 			}),
 		);
@@ -434,24 +573,85 @@ describe("the isolate's room for keys", () => {
 		expect(budget.held).toBe(0);
 	});
 
-	test("is given back before the rows are asked for, and by a gather that fails", async () => {
+	test("is given back before the rows are asked for", async () => {
 		const budget = new KeyBudget();
-		let heldAtRows = -1;
-		await runTwoPhase(
-			clientsOf(parts, [], (call) => {
+		for (const offset of [MID.offset, 12_000]) {
+			let heldAtRows = -1;
+			const clients = clientsOf(parts, [], (call) => {
 				if (call.kind === "rows") heldAtRows = budget.held;
-			}),
-			MID,
-			ROWS_GATHER,
-			noSleep,
-			null,
-			budget,
-		);
-		expect(heldAtRows).toBe(0);
-		const failing = clientsOf(parts, [], (call) => {
-			if (call.p === 3) throw new Error("sibling gone");
+			});
+			await gather(clients, { ...OPTS, offset }, budget);
+			expect(heldAtRows).toBe(0);
+		}
+	});
+
+	describe("a gather that fails while a sibling is stuck", () => {
+		/** The gather, with partition 3 failing and partition 5 stuck, and the packets it was sent. */
+		function failing(budget: KeyBudget, fail: () => Promise<void> | void) {
+			const packets: WeakRef<ArrayBufferLike>[] = [];
+			const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
+			const base = clientsOf(parts, [], (call) => {
+				if (call.kind !== "keys") return;
+				if (call.p === 3) return fail();
+				if (call.p === 5) return stuck;
+			});
+			let abandoned = 0;
+			const clients = base.map((c) => ({
+				...c,
+				searchKeys: async (...args: Parameters<PartitionClient["searchKeys"]>) => {
+					const reply = await c.searchKeys(...args);
+					packets.push(new WeakRef(reply.packed.buffer));
+					return reply;
+				},
+				abandon: () => {
+					abandoned++;
+				},
+			}));
+			return { page: gather(clients, MID, budget), packets, release, abandoned: () => abandoned };
+		}
+		const alive = async (packets: WeakRef<ArrayBufferLike>[]) => {
+			for (let i = 0; i < 4; i++) {
+				await turns();
+				Bun.gc(true);
+			}
+			return packets.filter((p) => p.deref() !== undefined).length;
+		};
+
+		test("answers at once, lets its replies go, and keeps its room until the stuck call is over", async () => {
+			const budget = new KeyBudget();
+			const run = failing(budget, async () => {
+				await turns();
+				throw new Error("sibling gone");
+			});
+			await expect(run.page).rejects.toThrow("sibling gone");
+			expect(run.abandoned()).toBe(N);
+			expect(budget.held).toBe(keyBytes(N * (MID.offset + 175)));
+			expect(run.packets.length).toBe(N - 2);
+			// The collector scans its stack conservatively; before, it could free none of the ten.
+			expect(await alive(run.packets)).toBeLessThan(N / 3);
+			run.release();
+			await turns();
+			expect(run.packets.length).toBe(N - 1);
+			expect(budget.held).toBe(0);
+			expect(await alive(run.packets)).toBeLessThan(N / 3);
 		});
-		await expect(runTwoPhase(failing, MID, ROWS_GATHER, noSleep, null, budget)).rejects.toThrow("sibling gone");
-		expect(budget.held).toBe(0);
+
+		test("a gather no call of which fails is over at its deadline", async () => {
+			const budget = new KeyBudget(16_000_000, Date.now, 20);
+			const run = failing(budget, () => {});
+			await expect(run.page).rejects.toThrow("not over after 20ms");
+			expect(run.abandoned()).toBe(N);
+			expect(await alive(run.packets)).toBeLessThan(N / 3);
+			run.release();
+			await turns();
+			expect(budget.held).toBe(0);
+		});
+	});
+
+	test("few keys are not worth a sample's extra round, and that is all the room lets through", () => {
+		const budget = new KeyBudget(0);
+		expect(budget.take(FEW_KEY_BYTES, FEW_KEY_BYTES / 2)).not.toBeNull();
+		expect(budget.take(FEW_KEY_BYTES + 1, FEW_KEY_BYTES)).toBeNull();
+		expect(budget.take(FEW_KEY_BYTES, FEW_KEY_BYTES / 3)).toBeNull();
 	});
 });

@@ -429,6 +429,17 @@ export function printings_of_oracle_id(oracle_id: string, fields_json: string): 
 export function query(filter_tree_json: string, opts_json: string): string;
 
 /**
+ * Some of the keys [`query_keys`] answers these opts with, in its packet: those at ranks `from`,
+ * `from + step`, ... below `to`, with the true total and every candidate, and no rows. With
+ * `samples` nonzero, `step` is the smallest that leaves at most that many of the whole answer
+ * (`ceil(n / samples)`, `n` being `min(total, limit)`); zero sends every rank in the range.
+ *
+ * The two asks of a deep page (src/engine/deep-page.ts), both for the same `opts`, so both are cut
+ * from one order. See card_engine's `query_key_ranks` for why that matters.
+ */
+export function query_key_ranks(filter_tree_json: string, opts_json: string, from: number, to: number, samples: number): Uint8Array;
+
+/**
  * Phase 1: the same query [`query`] runs, answered as keys — and, for the first `inline_rows`
  * of them, the rows too — packed little-endian:
  *

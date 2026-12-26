@@ -1062,6 +1062,35 @@ export function query(filter_tree_json, opts_json) {
 }
 
 /**
+ * Some of the keys [`query_keys`] answers these opts with, in its packet: those at ranks `from`,
+ * `from + step`, ... below `to`, with the true total and every candidate, and no rows. With
+ * `samples` nonzero, `step` is the smallest that leaves at most that many of the whole answer
+ * (`ceil(n / samples)`, `n` being `min(total, limit)`); zero sends every rank in the range.
+ *
+ * The two asks of a deep page (src/engine/deep-page.ts), both for the same `opts`, so both are cut
+ * from one order. See card_engine's `query_key_ranks` for why that matters.
+ * @param {string} filter_tree_json
+ * @param {string} opts_json
+ * @param {number} from
+ * @param {number} to
+ * @param {number} samples
+ * @returns {Uint8Array}
+ */
+export function query_key_ranks(filter_tree_json, opts_json, from, to, samples) {
+    const ptr0 = passStringToWasm0(filter_tree_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(opts_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.query_key_ranks(ptr0, len0, ptr1, len1, from, to, samples);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
  * Phase 1: the same query [`query`] runs, answered as keys — and, for the first `inline_rows`
  * of them, the rows too — packed little-endian:
  *

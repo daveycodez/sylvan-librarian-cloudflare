@@ -99,7 +99,7 @@ import {
 	siblingHedgeLine,
 	siblingMemoryOf,
 } from "./sibling-hedge";
-import { SiblingLimiter, type SiblingLoad } from "./sibling-limit";
+import { GatherAbandonedError, SiblingLimiter, type SiblingLoad } from "./sibling-limit";
 import { type GroupedKeys, planSplit, type SearchKeysGroupReply, splitClients } from "./sibling-split";
 import {
 	autocompleteFromNames,
@@ -1088,7 +1088,8 @@ export class SearchEngine extends DurableObject<Env> {
 	 * `shaping.accept` lets this object answer a large card packet compressed; the reply then says so
 	 * (`encoding`, reply-lz4.ts). Nobody who does not send it is ever answered that way.
 	 *
-	 * `shaping.sample` asks for a sample of the keys instead of a page of them (deep-page.ts).
+	 * `shaping.sample` asks for a sample of the keys instead of a page of them, and `shaping.ranks`
+	 * for the keys at some ranks of the page (deep-page.ts).
 	 */
 	async searchKeys(
 		opts: EngineSearchOptions,
@@ -1105,12 +1106,18 @@ export class SearchEngine extends DurableObject<Env> {
 		const acquireMs = Date.now() - acquireStart;
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
+		const keys = (): Pick<SearchKeysReply, "packed" | "encoding" | "sampled"> => {
+			const { sample, ranks } = shaping;
+			if (sample) {
+				return sampleKeys((limit, at, few) => ops.queryKeyRanks({ ...opts, offset: 0, limit }, at, few), sample);
+			}
+			if (ranks) return { packed: ops.queryKeyRanks(opts, ranks, 0) };
+			return encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
+				replyLz4(this.label).encode(packet),
+			);
+		};
 		return {
-			...(shaping.sample === undefined
-				? encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
-						replyLz4(this.label).encode(packet),
-					)
-				: sampleKeys((offset, limit) => ops.queryKeys({ ...opts, offset, limit }, 0, shaping), shaping.sample)),
+			...keys(),
 			storeKey: ops.storeKey,
 			sortKeyVersion: ops.sortKeyVersion(),
 			shape: shaping.shape,
@@ -1292,6 +1299,8 @@ export class SearchEngine extends DurableObject<Env> {
 							},
 						},
 			);
+			// Never sent: there is nothing to time, and no sibling to hold it against.
+			if (!call.ok && call.error instanceof GatherAbandonedError) throw call.error;
 			const acquireMs = call.ok ? acquireMsOf(call.value) : 0;
 			const { hedge } = call;
 			measured?.settled(call.ok, call.ms, hedge);
@@ -1315,6 +1324,9 @@ export class SearchEngine extends DurableObject<Env> {
 		const where = () =>
 			`coordinator=${this.label} gather_ms=${Date.now() - builtAt} gather_open=${limiter.open} ` +
 			`gather_queued=${limiter.queued} object_open=${this.siblingLoad.open} object_queued=${this.siblingLoad.queued}`;
+		// The gather has failed: nothing queued, hedged or retried for it goes out any more.
+		const wanted = () => !limiter.closed;
+		const abandon = () => limiter.close();
 		return Array.from({ length: count }, (_, p) => {
 			if (p === own) {
 				// The gather's OWN partition answers in-process, so inlining its rows would only
@@ -1322,6 +1334,7 @@ export class SearchEngine extends DurableObject<Env> {
 				// and leaves those page slots to the (free, local) fetchRows call.
 				return {
 					who: { partition: p, local: true },
+					abandon,
 					searchKeys: (opts: EngineSearchOptions, _inlineRows: number, shaping: RowShaping) =>
 						this.searchKeys(opts, 0, shaping),
 					fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) =>
@@ -1344,12 +1357,13 @@ export class SearchEngine extends DurableObject<Env> {
 			const stub = connect();
 			return {
 				who: { partition: p, local: false },
+				abandon,
 				searchKeys: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping) => {
 					const keys = (s: SiblingStub) => s.searchKeys(opts, inlineRows, shaping);
 					return timed(
 						p,
 						"searchKeys",
-						() => siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where),
+						() => siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where, wanted),
 						(reply) => reply.acquireMs ?? 0,
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
@@ -1365,7 +1379,7 @@ export class SearchEngine extends DurableObject<Env> {
 				},
 				fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) => {
 					const rows = (s: SiblingStub) => s.fetchRows(vpids, fields, storeKey, shaping, ...measure);
-					const here = () => siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where);
+					const here = () => siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where, wanted);
 					// `storeKey` is the archive phase 1 pinned, and an object holding any other refuses
 					// the call itself — so the neighbour's rows are that archive's rows or an error.
 					const cross = neighbourCall(p, `partition-${p} fetchRows`, sent(rows), (reply) =>
@@ -1386,7 +1400,7 @@ export class SearchEngine extends DurableObject<Env> {
 									if (refused !== null) throw new Error(refused);
 									return reply;
 								})
-								.catch(here);
+								.catch((err) => (wanted() ? here() : Promise.reject(err)));
 						return timed(p, "fetchRows", elsewhere, () => 0, null);
 					}
 					return timed(p, "fetchRows", here, () => 0, { cross });
@@ -1451,11 +1465,19 @@ export class SearchEngine extends DurableObject<Env> {
 					baseUrl: shaping.baseUrl,
 					...(shaping.accept === undefined ? {} : { accept: shaping.accept }),
 					...(shaping.sample === undefined ? {} : { sample: shaping.sample }),
+					...(shaping.ranks === undefined ? {} : { ranks: shaping.ranks }),
 				};
 				const group = (self: SelfStub) => self.searchKeysGroup(opts, inlineRows, asked, plan.grouped, width);
 				const relay = tally?.relayCall(group);
 				const reply = limiter.run(
-					() => siblingCall(`grouped searchKeys (${plan.grouped.join(",")})`, connect, relay?.rpc ?? group),
+					() =>
+						siblingCall(
+							`grouped searchKeys (${plan.grouped.join(",")})`,
+							connect,
+							relay?.rpc ?? group,
+							undefined,
+							() => !limiter.closed,
+						),
 					false,
 					relay?.started,
 				);
@@ -1535,6 +1557,9 @@ export class SearchEngine extends DurableObject<Env> {
 		try {
 			const page = await this.gatherPasses(listedOpts, shaping, trace, meter);
 			return meter ? { ...page, gatherReport: meter.report() } : page;
+		} catch (err) {
+			// The gather itself may have refused the page (gather.ts roomFor).
+			rethrowForRpc(err);
 		} finally {
 			this.inFlightGathers -= 1;
 			this.noteGather(trace, started);

@@ -2091,6 +2091,46 @@ impl BufferStore {
         opts: &QueryOptions,
         inline_rows: usize,
     ) -> Result<QueryKeysOutput, EngineError> {
+        self.query_keys_picked(filter_tree, opts, inline_rows, |_| (0..usize::MAX, 1))
+    }
+
+    /// LOCAL PATCH (Cloudflare port): [`Self::query_keys`], run in full and answered in part: the
+    /// keys at ranks `from`, `from + step`, ... below `to` of the very list `query_keys` returns
+    /// for the same `opts`. With `samples` nonzero, `step` is the smallest that leaves at most that
+    /// many over the whole list, and `from`/`to` still bound what is sent.
+    ///
+    /// For a gather's deep page, which needs to know where in each partition's order the page falls
+    /// and then only the keys around it. Asking `query_keys` for `offset..offset + limit` is NOT the
+    /// same question: `prefer_plain_sibling_rep` stands a plain printing in for some of the rows it
+    /// is handed and puts THOSE rows back in order, so a row moves only within the window that was
+    /// asked for, and two windows over one query can disagree about where it is. Here every answer
+    /// is cut from one order, that of the first `offset + limit` rows.
+    ///
+    /// The query sorts every row it was asked for either way; what this leaves out is encoding the
+    /// keys nobody reads, which was most of the time and nearly all of the memory.
+    pub fn query_key_ranks(
+        &self,
+        filter_tree: &Value,
+        opts: &QueryOptions,
+        from: usize,
+        to: usize,
+        samples: usize,
+    ) -> Result<QueryKeysOutput, EngineError> {
+        self.query_keys_picked(filter_tree, opts, 0, |len| {
+            (from..to, if samples == 0 { 1 } else { len.div_ceil(samples).max(1) })
+        })
+    }
+
+    /// The two above. `pick` is told how many rows the query answered and says which ranks' keys
+    /// to encode: a range and a step. Rows are inlined for the first `inline_rows` RANKS, so only a
+    /// caller that picks them all may ask for any.
+    fn query_keys_picked(
+        &self,
+        filter_tree: &Value,
+        opts: &QueryOptions,
+        inline_rows: usize,
+        pick: impl FnOnce(usize) -> (std::ops::Range<usize>, usize),
+    ) -> Result<QueryKeysOutput, EngineError> {
         let resolved_fields = resolve_fields_json(opts.fields.clone())?;
         let data = self.data();
         let (params, total, page, widened, apart) = self.run_page_parts(filter_tree, opts, false)?;
@@ -2109,9 +2149,12 @@ impl BufferStore {
             .iter()
             .map(|(c, p)| card_to_json(c, p, &data.strings, &data.coll_vocab, &resolved_fields))
             .collect();
-        let keys = page
-            .into_iter()
-            .map(|(c, p)| {
+        let (ranks, step) = pick(page.len());
+        let to = ranks.end.min(page.len());
+        let keys = page[ranks.start.min(to)..to]
+            .iter()
+            .step_by(step)
+            .map(|&(c, p)| {
                 let vpid = super::vpid_of_ref(data, p);
                 (super::encode_sort_key(data, c, p, vpid, params.sort_col, params.descending), vpid)
             })
@@ -8869,6 +8912,33 @@ mod tests {
                     w[0].0 <= w[1].0,
                     "byte order must equal page order for orderby={orderby} {direction} unique={unique}"
                 );
+            }
+        }
+    }
+
+    /// query_key_ranks is query_keys with some of the keys left out: the same total and candidates,
+    /// and at each rank the same key, whichever way the ranks were picked.
+    #[test]
+    fn query_key_ranks_are_the_ranks_of_query_keys() {
+        let (_b, store) = build_store(&differential_rows());
+        let tree = json!({ "node_type": "TrueNode" });
+        for (orderby, direction, unique, ml) in key_grid() {
+            let opts = keys_opts(orderby, direction, unique, ml);
+            let all = store.query_keys(&tree, &opts, 0).expect("keys");
+            let n = all.keys.len();
+            for (from, to) in [(0, usize::MAX), (0, 1), (1, 3), (n / 2, n), (n, n + 5), (n + 5, 2)] {
+                let part = store.query_key_ranks(&tree, &opts, from, to, 0).expect("window");
+                let end = to.min(n);
+                assert_eq!(part.keys, all.keys[from.min(end)..end], "{from}..{to} orderby={orderby} unique={unique}");
+                assert_eq!((part.total, part.widened, part.rows.len()), (all.total, all.widened, 0));
+                assert_eq!(part.shared.len(), all.shared.len());
+                assert_eq!(part.artless.is_some(), all.artless.is_some());
+            }
+            for samples in [1, 2, 3, n, n + 1] {
+                let part = store.query_key_ranks(&tree, &opts, 0, usize::MAX, samples).expect("sample");
+                let step = n.div_ceil(samples).max(1);
+                assert!(part.keys.len() <= samples);
+                assert_eq!(part.keys, all.keys.iter().step_by(step).cloned().collect::<Vec<_>>());
             }
         }
     }

@@ -8,7 +8,12 @@
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { siblingCall } from "../../src/engine/remote-engine";
-import { SIBLING_CALLS_AT_ONCE, SiblingLimiter, type SiblingLoad } from "../../src/engine/sibling-limit";
+import {
+	GatherAbandonedError,
+	SIBLING_CALLS_AT_ONCE,
+	SiblingLimiter,
+	type SiblingLoad,
+} from "../../src/engine/sibling-limit";
 
 /** A task the test settles by hand. */
 function gate<T>() {
@@ -220,6 +225,62 @@ describe("a failed sibling call says where it was", () => {
 			).rejects.toThrow("generation mismatch");
 			expect(warn).not.toHaveBeenCalled();
 			expect(described).toBe(0);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+});
+
+describe("a gather that has failed (SiblingLimiter.close)", () => {
+	const later = () => new Promise((resolve) => setTimeout(resolve, 1));
+
+	test("its queue is refused unsent, what is out settles, and nothing starts afterwards", async () => {
+		const load = { open: 0, queued: 0 };
+		const limiter = new SiblingLimiter(load, 2);
+		const sent: number[] = [];
+		const { promise: out, resolve: land } = Promise.withResolvers<string>();
+		const calls = [0, 1, 2, 3].map((i) =>
+			limiter.run(() => {
+				sent.push(i);
+				return out;
+			}),
+		);
+		const settled = Promise.allSettled(calls);
+		expect(load).toEqual({ open: 2, queued: 2 });
+		limiter.close();
+		expect([limiter.closed, load.queued]).toEqual([true, 0]);
+		// A hedge goes to the head of the line; there is no line any more.
+		await expect(limiter.run(async () => sent.push(9), true)).rejects.toBeInstanceOf(GatherAbandonedError);
+		land("landed");
+		expect((await settled).map((s) => (s.status === "fulfilled" ? s.value : s.reason.name))).toEqual([
+			"landed",
+			"landed",
+			"GatherAbandonedError",
+			"GatherAbandonedError",
+		]);
+		await later();
+		expect(sent).toEqual([0, 1]);
+		expect(load).toEqual({ open: 0, queued: 0 });
+	});
+
+	test("a call dropped after that is not retried; one dropped before is, once", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			for (const wanted of [true, false]) {
+				let sent = 0;
+				const call = siblingCall(
+					"partition-3 searchKeys",
+					() => null,
+					async () => {
+						sent++;
+						throw Object.assign(new Error("Network connection lost."), { retryable: true });
+					},
+					undefined,
+					() => wanted,
+				);
+				await expect(call).rejects.toThrow("Network connection lost.");
+				expect(sent).toBe(wanted ? 2 : 1);
+			}
 		} finally {
 			warn.mockRestore();
 		}

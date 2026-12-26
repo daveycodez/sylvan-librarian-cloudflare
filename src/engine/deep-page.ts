@@ -11,6 +11,11 @@
 // which stretch of each partition's keys can hold the page. Then only those WINDOWS. The sample
 // rides on the one-key probe a deep page already sent for its total, so it costs no call.
 //
+// BOTH ANSWERS ARE CUT FROM ONE ORDER, that of the partition's first `offset + limit` rows, which is
+// also the order an unsampled gather merges. Asking the engine for a page at some other offset is a
+// different question: it stands a plain printing in for some rows of the page it cut and puts those
+// rows back in order (prefer_plain_sibling_rep), so what it cut decides where they are.
+//
 // Nothing waits for memory here: there is no queue to overflow, to deadlock, or to push a gather past
 // the Worker's four-second hedge. A page either fits what the isolate has free (KeyBudget) or takes
 // the road that needs next to none.
@@ -25,6 +30,12 @@ export interface KeySample {
 	samples: number;
 }
 
+/** The ranks `[from, to)` of a partition's own order. */
+export interface KeyRanks {
+	from: number;
+	to: number;
+}
+
 /**
  * Samples per partition. A gather's sample is `N x SAMPLES` keys and its windows up to about
  * `2 (N + 1) step` more than the page, `step` being a partition's keys over this: at twelve
@@ -33,61 +44,35 @@ export interface KeySample {
 export const KEY_SAMPLES = 256;
 
 /**
- * How many keys a sampling partition has its engine write at once. The engine's memory never
- * shrinks, and writing one partition's 50,000 multilingual keys in one packet grew it by 12 MB for
- * good; in pieces of this size, 3 MB. Every printing of a partition (10,000) is still one piece.
+ * An offset no page of any query reaches: a corpus has 543,000 rows, every language counted
+ * (2026-09). A page from here on is asked for its total alone, as it is past the end. Were the corpus
+ * ever to outgrow this, such a page would cost one more round and still be right.
  */
-export const SAMPLE_CHUNK = 16_384;
+export const PAST_ANY_CORPUS = 1_000_000;
 
-const HEADER_BYTES = 20;
+/** The engine's ranked keys (engine/wasm query_key_ranks): ranks `from`, `from + step`, ... below `to`. */
+type RankedQuery = (limit: number, ranks: KeyRanks, samples: number) => Uint8Array;
+
+const EVERY_RANK = 0xffff_ffff;
 
 /**
  * A partition's half: its keys at ranks 0, `step`, 2 `step`, ... below `ask.keys`, as a key packet
- * with the true total and every art-less and shared candidate. `query(offset, limit)` is the
- * engine's own packet for that stretch of the partition's order.
+ * with the true total and every art-less and shared candidate. One run of the query, whose engine
+ * writes none of the keys between.
  */
 export function sampleKeys(
-	query: (offset: number, limit: number) => Uint8Array,
+	query: RankedQuery,
 	{ keys, samples }: KeySample,
 ): { packed: Uint8Array; sampled: { step: number } } {
-	const first = query(0, Math.min(keys, SAMPLE_CHUNK));
-	const header = new DataView(first.buffer, first.byteOffset, first.byteLength);
+	const packed = query(keys, { from: 0, to: EVERY_RANK }, samples);
+	const header = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
 	const reach = Math.min(header.getUint32(4, true), keys);
+	// The engine's own arithmetic, held to by the count of what it sent.
 	const step = Math.max(1, Math.ceil(reach / samples));
-	if (step === 1) return { packed: first, sampled: { step } };
-
-	const kept: Uint8Array[] = [];
-	/** Copies the sampled entries out of one packet; returns how many entries it held and their end. */
-	const take = (packet: Uint8Array, rank: number): { count: number; end: number } => {
-		const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
-		const count = view.getUint32(8, true);
-		let at = HEADER_BYTES;
-		for (let i = 0; i < count; i++) {
-			const end = at + 2 + view.getUint16(at, true) + 4;
-			// A copy: a view would hold the whole packet.
-			if ((rank + i) % step === 0) kept.push(packet.slice(at, end));
-			at = end;
-		}
-		return { count, end: at };
-	};
-	const { count, end } = take(first, 0);
-	// What follows the keys (no rows were asked for): the candidates, whole in every packet.
-	const tail = first.subarray(end);
-	for (let rank = count; rank < reach; ) {
-		const more = take(query(rank, Math.min(reach - rank, SAMPLE_CHUNK)), rank).count;
-		if (more === 0) throw new Error(`key sample: the engine stopped at ${rank} of ${reach} keys`);
-		rank += more;
+	const count = header.getUint32(8, true);
+	if (count !== Math.ceil(reach / step)) {
+		throw new Error(`key sample: ${count} keys for every ${step}-th of ${reach}`);
 	}
-
-	const packed = new Uint8Array(HEADER_BYTES + kept.reduce((sum, k) => sum + k.byteLength, 0) + tail.byteLength);
-	packed.set(first.subarray(0, HEADER_BYTES));
-	new DataView(packed.buffer).setUint32(8, kept.length, true);
-	let at = HEADER_BYTES;
-	for (const entry of kept) {
-		packed.set(entry, at);
-		at += entry.byteLength;
-	}
-	packed.set(tail, at);
 	return { packed, sampled: { step } };
 }
 
@@ -97,10 +82,8 @@ export interface SampledKeys {
 	step: number;
 }
 
-/** The ranks `[from, to)` of one partition's own order. `whole`: the sample is all of its keys. */
-export interface KeyWindow {
-	from: number;
-	to: number;
+/** The stretch of one partition's keys to ask for. `whole`: the sample is all of them already. */
+export interface KeyWindow extends KeyRanks {
 	whole: boolean;
 }
 
@@ -169,58 +152,101 @@ export function entryAt(stream: KeyStream, index: number): KeyEntry | undefined 
 	return undefined;
 }
 
-// ── Pages between the two ──────────────────────────────────────────────────────
+// ── The isolate's room for keys ────────────────────────────────────────────────
 
 /** About what one key takes in a packet: 94 bytes by name, 103 by release date. */
 const KEY_BYTES = 100;
 
-/** Below this a page's keys are no more than a sample and its windows would be. */
-const KEYS_WORTH_COUNTING = 2_000_000;
+/**
+ * Keys so few that no other road would hold less, and refusing them would save nothing. They are
+ * counted all the same: twenty early pages of one query at once are one coordinator's too.
+ */
+export const FEW_KEY_BYTES = 1_000_000;
+
+/** What `keys` keys take. */
+export const keyBytes = (keys: number): number => keys * KEY_BYTES;
+
+/** What asking every partition for its first `reach` keys can bring. */
+export const wholeBytes = (reach: number, partitions: number): number => keyBytes(reach * partitions);
+
+/** What the sampled road can bring instead: the samples, and windows of the page and two steps a stream. */
+export function sampledBytes(reach: number, limit: number, partitions: number): number {
+	const step = Math.ceil(reach / KEY_SAMPLES);
+	return keyBytes(partitions * Math.min(reach, KEY_SAMPLES) + limit + 2 * (partitions + 1) * step);
+}
 
 /**
- * What the keys of all the pages an ISOLATE is gathering in full may come to. One page at the
- * deepest offset asked for in full is 12 MB at twelve partitions, so one always fits; an isolate has
- * some 50 MB over a p9 at the top of its normal range, and less with a second store beside it.
+ * What the keys of all the pages an ISOLATE is gathering may come to. One page at the deepest offset
+ * asked for in full is 12 MB at twelve partitions, so one always fits; an isolate has some 50 MB over
+ * a p9 at the top of its normal range, and less with a second store beside it.
  */
 export const KEY_BUDGET_BYTES = 16_000_000;
 
 /**
- * How long a page may hold its share. Its `finally` gives it back; this is for the gather that never
- * reaches one, because its object was reset while another in the isolate lived on. Past any gather
- * the Worker still waits for (REQUEST_DEADLINE_MS, 40 s).
+ * How long phase 1 may take before the gather is given up. Past what the Worker waits for
+ * (REQUEST_DEADLINE_MS, 40 s), and short of KEY_LEASE_MS, so no gather holds keys its lease no
+ * longer counts.
+ */
+export const PHASE_ONE_DEADLINE_MS = 45_000;
+
+/**
+ * How long a lease counts. A gather gives its own back; this is for the one that never can, because
+ * its object was reset while another in the isolate lived on.
  */
 export const KEY_LEASE_MS = 60_000;
 
+/** A gather's share of the isolate's room. */
+export interface KeyLease {
+	release(): void;
+}
+
 /**
- * The bytes of keys the isolate's gathers hold between them. A page that does not fit is not made to
- * wait: it is gathered by sample, which costs it a round of calls and next to no memory.
+ * The bytes of keys the isolate's gathers hold between them. No page is made to wait for room: one
+ * that finds none is gathered by sample, which holds next to nothing. Only a page that is large
+ * whichever way it is gathered can be refused, and then only while another such page is over the
+ * limit already. So what is held stays under the limit, one page, and the small pages' few keys.
  */
 export class KeyBudget {
-	private readonly leases = new Set<{ bytes: number; at: number }>();
+	private readonly leases = new Set<{ bytes: number; at: number; over: boolean }>();
 
 	constructor(
 		private readonly limit = KEY_BUDGET_BYTES,
 		private readonly now: () => number = Date.now,
+		/** PHASE_ONE_DEADLINE_MS, but for a test. */
+		readonly deadlineMs = PHASE_ONE_DEADLINE_MS,
 	) {}
 
 	get held(): number {
+		const now = this.now();
 		let sum = 0;
-		for (const lease of this.leases) sum += lease.bytes;
+		for (const lease of this.leases) {
+			if (now - lease.at >= KEY_LEASE_MS) this.leases.delete(lease);
+			else sum += lease.bytes;
+		}
 		return sum;
 	}
 
-	/** Room for `keys` keys from each of `partitions`: what gives it back, or null when there is none. */
-	take(keys: number, partitions: number): (() => void) | null {
-		const bytes = keys * partitions * KEY_BYTES;
-		if (bytes < KEYS_WORTH_COUNTING) return () => {};
-		const at = this.now();
-		for (const lease of this.leases) if (at - lease.at >= KEY_LEASE_MS) this.leases.delete(lease);
-		if (this.held + bytes > this.limit) return null;
-		const lease = { bytes, at };
+	/**
+	 * Room to gather a page whole that could be gathered by sample for `sampled` bytes: null when it
+	 * should be. Few keys, and no more than twice the sample's, are not worth its extra round.
+	 */
+	take(bytes: number, sampled: number): KeyLease | null {
+		const few = bytes <= FEW_KEY_BYTES && bytes <= 2 * sampled;
+		return !few && this.held + bytes > this.limit ? null : this.hold(bytes);
+	}
+
+	/** Room for a page that has none: it may be the one page over the limit, and null when there is one. */
+	admit(bytes: number): KeyLease | null {
+		const over = this.held + bytes > this.limit;
+		if (over) for (const lease of this.leases) if (lease.over) return null;
+		return this.hold(bytes, over);
+	}
+
+	/** Counts bytes that will be held whatever the answer: a small page's, or a sample's. */
+	hold(bytes: number, over = false): KeyLease {
+		const lease = { bytes, at: this.now(), over };
 		this.leases.add(lease);
-		return () => {
-			this.leases.delete(lease);
-		};
+		return { release: () => void this.leases.delete(lease) };
 	}
 }
 
