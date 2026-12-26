@@ -58,6 +58,7 @@ import {
 } from "../routes/scryfall-compat/respond";
 import { concatBytes, encodeUtf8 } from "./bytes";
 import { mayBeNameOnly } from "./card-names";
+import { CATALOG_SHARES_MS, type CatalogPart, type CatalogReply, catalogReply, collectShares } from "./catalog-tables";
 import { collectionPacketRanks } from "./collection-batch";
 import { assembleColumnar, columnKeys, columnsGather } from "./columnar";
 import { CSV_ROW_FIELDS, csvCardBytes, csvGather } from "./csv-page";
@@ -708,17 +709,66 @@ export class SearchEngine extends DurableObject<Env> {
 	 * the hottest one there is. A second RPC would have made a set-scoped search pay a round trip
 	 * per partition to learn something that changes only when the store does.
 	 */
-	async typeAndKeywordCounts(): Promise<{
-		types: Record<string, number>;
-		keywords: Record<string, number>;
-		setsWithExtras: string[];
-	}> {
+	async typeAndKeywordCounts(): Promise<CatalogPart> {
 		const engine = await this.engine();
 		return {
+			// Named only while the engine that answers is the one loaded: a publish may have swapped it.
+			// Nothing below waits on I/O, so it cannot be swapped after this either.
+			storeKey: tryGetLoadedEngine(this.label) === engine ? currentManifest(this.label)?.store_key : undefined,
 			types: await engine.cardTypeCounts(),
 			keywords: await engine.cardKeywordCounts(),
 			setsWithExtras: await engine.setsWithExtras(),
 		};
+	}
+
+	/**
+	 * Every partition's `typeAndKeywordCounts`, merged HERE and answered as JSON — see
+	 * CATALOG_TABLES in partitioned-engine.ts for who asks and why it is not the Worker that merges.
+	 *
+	 * This object's own share is read in-process, so the whole costs N Durable Object requests, what
+	 * N calls from the Worker cost. Siblings are asked through the method they have always had, so one
+	 * still on the previous code answers too; its share names no build, and the reply then vouches for
+	 * none.
+	 *
+	 * Each sibling is asked ONCE. A share that failed, or is late (collectShares), is left out of the
+	 * reply rather than asked for again here: the Worker asks for it with a retry and the neighbour
+	 * region behind it, over a path that is not this object's, and has the other shares already.
+	 * CATALOG_SHARES_MS runs from the call's arrival, finding the width included; calls still waiting for
+	 * a slot when the reply goes are not sent.
+	 */
+	async catalogTables(): Promise<CatalogReply> {
+		const deadline = Date.now() + CATALOG_SHARES_MS;
+		const limiter = new SiblingLimiter(this.siblingLoad);
+		try {
+			const { width, manifest } = await withDeadline(
+				this.gatherWidth(),
+				CATALOG_SHARES_MS,
+				`${this.label} catalogTables' partition count`,
+			);
+			// As before a gather's fan-out: a cold object grows its memory before its calls go out.
+			if (manifest) this.reserveOwnStore(manifest, width);
+			const own = parseEngineName(this.label)?.partition;
+			const placement = (currentManifest(this.label) ?? manifest)?.placement;
+			const ask = async (p: number, sent: () => void): Promise<CatalogPart> => {
+				if (p === own) {
+					sent();
+					return this.typeAndKeywordCounts();
+				}
+				return limiter.run(async () => {
+					const sibling = siblingStub(this.env, this.label, p, placement) as unknown as {
+						typeAndKeywordCounts(): Promise<CatalogPart>;
+					} | null;
+					if (!sibling) throw new Error(`${this.label} cannot derive its partition-${p} sibling's name`);
+					sent();
+					return sibling.typeAndKeywordCounts();
+				});
+			};
+			return catalogReply(await collectShares(width, ask, deadline));
+		} catch (err) {
+			rethrowForRpc(err);
+		} finally {
+			limiter.close();
+		}
 	}
 
 	async randomCardsAsObjects(

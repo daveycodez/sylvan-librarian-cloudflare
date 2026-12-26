@@ -1,6 +1,7 @@
 // Engine implementation backed by the region's SearchEngine DO — the only
 // serving path: isolates parse and RPC here, never loading the store.
 
+import { CATALOG_COORDINATOR_MS, type CatalogPart, type CatalogReply } from "./catalog-tables";
 import { decodeCollectionPacket } from "./collection-batch";
 import { GATHER_REPORT_HEADER, GatherAsk } from "./gather-telemetry";
 import {
@@ -96,11 +97,8 @@ interface SearchEngineStub {
 		baseUrl: string,
 		reportedShards?: number,
 	): Promise<EngineSerializedResult & Telemetry>;
-	typeAndKeywordCounts(): Promise<{
-		types: Record<string, number>;
-		keywords: Record<string, number>;
-		setsWithExtras: string[];
-	}>;
+	typeAndKeywordCounts(): Promise<CatalogPart>;
+	catalogTables(): Promise<CatalogReply>;
 	randomCardsAsObjects(numCards: number, fields: string[], filterTreeJson?: string): Promise<Record<string, unknown>[]>;
 	randomCardsAsJson(
 		numCards: number,
@@ -421,6 +419,14 @@ function failsOverToNeighbour(err: unknown): boolean {
 	return !(err instanceof EngineQueryError) && !(err instanceof StaleModulusError);
 }
 
+/** What the wait for an object has already been, before the call `hedgedCall` makes to it. */
+export interface AlreadyWaited {
+	/** This caller has just waited on it in vain: treat it as cooling. */
+	neighbourFirst?: boolean;
+	/** It has not answered another call for this long: that much of ENGINE_HEDGE_MS is over. */
+	silentMs?: number;
+}
+
 /**
  * Run `primary` (today's call, retry included); if it has not settled within ENGINE_HEDGE_MS, also
  * run `hedge` once, and take the first SUCCESSFUL answer. A primary that FAILS before then runs the
@@ -445,25 +451,26 @@ function failsOverToNeighbour(err: unknown): boolean {
 function hedgedCall<T>(
 	primary: (abandoned: () => boolean) => Promise<T>,
 	hedge: (() => Promise<T>) | null,
-	describe: { region: string; hedgeRegion: string; partition: number; method: string },
+	describe: { region: string; hedgeRegion: string; partition: number; method: string } & AlreadyWaited,
 	dispose?: (loser: T) => void,
 ): Promise<{ value: T; from: HedgeWinner }> {
 	if (hedge === null || !Number.isFinite(ENGINE_HEDGE_MS)) {
 		return primary(() => false).then((value) => ({ value, from: "primary" as const }));
 	}
 	const key = `${describe.region}/p${describe.partition}`;
-	if (Date.now() < (engineCooling.get(key)?.coolUntil ?? 0)) {
+	if (describe.neighbourFirst || Date.now() < (engineCooling.get(key)?.coolUntil ?? 0)) {
 		// COOLING: the neighbour is asked first, and this region's object is its hedge — the same
 		// race with the roles exchanged, so a neighbour that is silent or failing still falls back
 		// here. The neighbour's call gets the deadline `primary` carries for itself.
 		return raceNeighbour(
 			() => withDeadline(hedge(), ENGINE_CALL_DEADLINE_MS, `${describe.method} (asked first)`),
 			() => primary(() => false),
-			{ ...describe, region: describe.hedgeRegion, hedgeRegion: describe.region },
+			{ ...describe, region: describe.hedgeRegion, hedgeRegion: describe.region, silentMs: 0 },
 			dispose,
 		).then(({ value, from }) => ({ value, from: from === "primary" ? ("hedge" as const) : ("primary" as const) }));
 	}
-	const started = Date.now();
+	// When the object was first asked, by whoever asked: an answer is prompt or slow counted from there.
+	const started = Date.now() - (describe.silentMs ?? 0);
 	let asked: "hedge" | "failover" | null = null;
 	return raceNeighbour(primary, hedge, describe, dispose, (kind) => {
 		asked = kind;
@@ -541,7 +548,7 @@ function noteHedgeOutcome(
 function raceNeighbour<T>(
 	primary: (abandoned: () => boolean) => Promise<T>,
 	hedge: () => Promise<T>,
-	describe: { region: string; hedgeRegion: string; partition: number; method: string },
+	describe: { region: string; hedgeRegion: string; partition: number; method: string; silentMs?: number },
 	dispose?: (loser: T) => void,
 	onAsked?: (kind: "hedge" | "failover") => void,
 ): Promise<{ value: T; from: HedgeWinner }> {
@@ -632,11 +639,14 @@ function raceNeighbour<T>(
 				fail(err);
 			},
 		);
-		timer = setTimeout(() => {
-			timer = undefined;
-			if (done || hedgeState !== "idle") return;
-			askNeighbour("hedge");
-		}, ENGINE_HEDGE_MS);
+		timer = setTimeout(
+			() => {
+				timer = undefined;
+				if (done || hedgeState !== "idle") return;
+				askNeighbour("hedge");
+			},
+			ENGINE_HEDGE_MS - (describe.silentMs ?? 0),
+		);
 	});
 }
 
@@ -912,11 +922,7 @@ export class RemoteEngine implements Engine {
 	gatheredPartitions: number | null = null;
 
 	/** get_catalog reads both catalogs; one RPC serves both calls. */
-	private catalogOnce: Promise<{
-		types: Record<string, number>;
-		keywords: Record<string, number>;
-		setsWithExtras: string[];
-	}> | null = null;
+	private catalogOnce: Promise<CatalogPart> | null = null;
 
 	constructor(
 		/** The object's stub — replaced by `connect()` before a retry, when there is one. */
@@ -973,6 +979,7 @@ export class RemoteEngine implements Engine {
 	private read<T>(
 		method: string,
 		call: (stub: SearchEngineStub, reportedShards: number | undefined) => Promise<T>,
+		waited?: AlreadyWaited,
 	): Promise<{ value: T; from: HedgeWinner }> {
 		const hedge = this.hedge;
 		return hedgedCall(
@@ -980,7 +987,13 @@ export class RemoteEngine implements Engine {
 				withRetry(() => call(this.stub, this.reported(currentShardWidth(this.region))), this.reconnect, abandoned),
 			// No width of this region's — and with a vouch, the 1 an absent width already reads as.
 			hedge ? () => unwrap(call(hedge.connect(), this.reported(undefined))) : null,
-			{ region: this.region, hedgeRegion: hedge?.region ?? "", partition: hedge?.partition ?? -1, method },
+			{
+				region: this.region,
+				hedgeRegion: hedge?.region ?? "",
+				partition: hedge?.partition ?? -1,
+				method,
+				...waited,
+			},
 		);
 	}
 
@@ -1232,21 +1245,37 @@ export class RemoteEngine implements Engine {
 		);
 	}
 
-	private catalog() {
-		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts()).then((r) => r.value);
+	/**
+	 * The corpus's tables, merged by this partition's object as far as it got the shares. ONE attempt,
+	 * neither retried nor hedged: every call it stands in for is both, and the caller makes those when
+	 * this fails.
+	 */
+	async catalogTables(): Promise<CatalogReply> {
+		return withDeadline(
+			unwrap(this.stub.catalogTables()),
+			CATALOG_COORDINATOR_MS,
+			`${this.region} partition ${this.hedge?.partition ?? "?"} catalogTables`,
+		);
+	}
+
+	/** This partition's own share of the tables. */
+	catalogPart(waited?: AlreadyWaited): Promise<CatalogPart> {
+		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts(), waited).then(
+			(r) => r.value,
+		);
 		return this.catalogOnce;
 	}
 
 	async cardTypeCounts(): Promise<Record<string, number>> {
-		return (await this.catalog()).types;
+		return (await this.catalogPart()).types;
 	}
 
 	async cardKeywordCounts(): Promise<Record<string, number>> {
-		return (await this.catalog()).keywords;
+		return (await this.catalogPart()).keywords;
 	}
 
 	async setsWithExtras(): Promise<string[]> {
-		return (await this.catalog()).setsWithExtras;
+		return (await this.catalogPart()).setsWithExtras;
 	}
 
 	async randomCardsAsObjects(
