@@ -116,7 +116,8 @@ request ──▶ static asset? served from the CDN out of public/ — the Worke
               │   which partitions to ask — with the build's printed-names
               │   blob, read only by an object whose plan needs it, for the
               │   foreign printed names the index does not carry, so a fuzzy
-              │   miss is that one call too; catalog fans out
+              │   miss is that one call too; the catalog tables come from
+              │   one object that asks the others and merges what they say
               └─ autoscaling: fan-out to engine-<region>-1..N when the DO reports
                   sustained load AND the isolate sees sustained slowness, with
                   idle fold-back. That is the REPLICA axis and it multiplies with

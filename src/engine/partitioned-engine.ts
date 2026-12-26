@@ -13,9 +13,12 @@
 //                                      a 404 is that 1 call, a hit 1 + the
 //                                      partitions holding it (usually 1-2)
 //   total_cards                        free — rides phase 1 of the gather
-//   catalog (types+keywords)           N, summed — ONCE per store generation per
-//                                      isolate (CATALOG_CACHE); every later call
-//                                      is 0, like setsWithExtras
+//   catalog (types, keywords, sets     1 isolate RPC, to a coordinator INSIDE which
+//   with extras)                       N-1 siblings are asked and all N summed —
+//                                      ONCE per store generation per colo
+//                                      (CATALOG_TABLES); every later call is 0.
+//                                      1 more for each share it did not get,
+//                                      1 + N when it cannot answer
 //   random                             1, partition weighted by card_count
 //   scryfall_id / external-keyed       1 when the routing filter knows the id
 //                                      (routing-filter.ts, ~740KB in KV), else
@@ -107,8 +110,16 @@
 import { collateName, foldAccents } from "../parser/pystr";
 import { cardNamesOf } from "./card-names";
 import { type CardRestriction, cardRestrictionOf } from "./card-restriction";
+import {
+	type CatalogTables,
+	encodeCatalogTables,
+	type MergedCatalog,
+	mergeCatalogParts,
+	parseCatalogTables,
+	readCatalogReply,
+} from "./catalog-tables";
 import { emptyCollectionAnswer } from "./collection-batch";
-import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";
+import { edgeCacheUrl, matchEdgeCache, putEdgeCache, readThroughEdgeCache } from "./edge-cache";
 import { noteGatherMoved } from "./gather-telemetry";
 import { nameReplySettles } from "./name-settle";
 import { NAMED_CONTAINMENT_LIMIT, resolveNamedFuzzyStaged, weakWinnerOrContained } from "./named-fuzzy";
@@ -501,15 +512,6 @@ export function forgetLiveRoutingFilter(): void {
 	routingLoad = null;
 }
 
-/** Sum per-partition histograms key-wise (catalog types/keywords). */
-export function sumCounts(parts: Record<string, number>[]): Record<string, number> {
-	const out: Record<string, number> = {};
-	for (const part of parts) {
-		for (const [k, v] of Object.entries(part)) out[k] = (out[k] ?? 0) + v;
-	}
-	return out;
-}
-
 /**
  * Combine per-partition fuzzy outcomes. Conservative by construction (header):
  * any partition's own ambiguity stands; hits on two DISTINCT names cannot be
@@ -614,23 +616,20 @@ export function mergeAutocomplete(lists: string[][], prefix: string, limit: numb
 	return all.slice(0, limit);
 }
 
-/** The corpus-global constants a store generation carries: both catalogs and the extras-set table. */
-export interface CatalogTables {
-	types: Record<string, number>;
-	keywords: Record<string, number>;
-	setsWithExtras: string[];
-}
-
 /**
  * `store_key` → that generation's CatalogTables, read through three tiers:
  *
  *   1. this isolate's memo (module scope, so it outlives the per-request PartitionedEngine; never
- *      pruned, because an isolate sees a handful of generations in its life and each value is a
- *      few KB);
+ *      pruned, because an isolate sees a handful of generations in its life and each value is
+ *      ~26KB of JSON);
  *   2. the colo's Cache API entry (edge-cache.ts), keyed by the store key — immutable per
  *      generation, so a day's TTL only bounds how long an old build's copy lingers;
- *   3. the N-way fan-out: one `typeAndKeywordCounts` RPC per partition (RemoteEngine dedupes the
- *      three asks per instance), summed and unioned.
+ *   3. ONE partition object, which reads its own share, asks its siblings for theirs and answers
+ *      the merged tables as JSON (SearchEngine.catalogTables). A share it did not get — the sibling
+ *      failed, or is late — this isolate asks for itself, with the retry and the neighbour region
+ *      every engine call has, and merges in. Only when the object does not answer at all — it is on
+ *      the code before the method, it failed, or it took CATALOG_COORDINATOR_MS — does this isolate
+ *      ask every partition.
  *
  * Tier 2 is what turned "N Durable Object requests per cold isolate" into "N per colo per
  * generation". The extras-gate asks for `setsWithExtras` on every set-scoped `/cards/search`, the
@@ -638,6 +637,15 @@ export interface CatalogTables {
  * a day, and every one of them used to pay the fan-out on its first such request. Publishing the
  * tables with the store was the other design and it needs a producer the coordinator lacks (the
  * engine computes them at load) plus a second implementation in the native seed path.
+ *
+ * Tier 3's coordinator does not make fewer Durable Object requests (1 + (N-1) for N); it moves the
+ * decoding of N structured replies off the Worker's 10ms. On 2026-12-26 the requests that did it
+ * here had a CPU median of 31–35ms on a warm isolate, against 4ms for the same page without.
+ *
+ * NEITHER CACHE KEEPS TABLES IT CANNOT VOUCH FOR. Around a publish the objects swap builds one by
+ * one while isolates still hold the old manifest, so every share names the build it was read from,
+ * and tables are kept under a build's key only if all N shares are of that build. Others answer the
+ * request that read them, as they always did, and are read again by the next.
  *
  * The in-flight PROMISE is what is memoized, so concurrent first requests share one read, and a
  * rejected one is forgotten rather than remembered as an empty catalog — which would silently
@@ -649,31 +657,23 @@ export interface CatalogTables {
  */
 const CATALOG_TABLES = new Map<string, { pending: Promise<CatalogTables>; settled: boolean }>();
 const CATALOG_EDGE_TTL_S = 86_400;
-/** Above a healthy fan-out (engine p999 1.1–2.6s), so a live read is rarely duplicated; a cold
- * region's can run longer, and then costs one more fan-out. */
+/** Above a healthy read (engine p999 1.1–2.6s), so a live one is rarely duplicated; a cold
+ * region's can run longer, and then costs one more. */
 export let CATALOG_JOIN_MS = 3_000;
 
 /** For tests: shorten the wait on another request's catalog read. */
 export function setCatalogJoinForTests(ms: number): void {
 	CATALOG_JOIN_MS = ms;
 }
-const catalogText = { decoder: new TextDecoder(), encoder: new TextEncoder() };
 
 /** Clears the isolate memo so a test can drive the cache and fan-out tiers deliberately. */
 export function resetCatalogMemoForTests(): void {
 	CATALOG_TABLES.clear();
 }
 
-/** The cache tier's bytes as CatalogTables, or null for anything that is not that shape. */
-function parseCatalogTables(bytes: Uint8Array): CatalogTables | null {
-	try {
-		const parsed = JSON.parse(catalogText.decoder.decode(bytes)) as Partial<CatalogTables> | null;
-		if (!parsed || typeof parsed !== "object") return null;
-		if (!parsed.types || !parsed.keywords || !Array.isArray(parsed.setsWithExtras)) return null;
-		return { types: parsed.types, keywords: parsed.keywords, setsWithExtras: parsed.setsWithExtras };
-	} catch {
-		return null;
-	}
+/** The colo entry's key. `v2`: entries under the bare `catalog:` were stored without the build check. */
+export function catalogCacheUrl(storeKey: string): string {
+	return edgeCacheUrl(`catalog:v2:${storeKey}`);
 }
 
 /**
@@ -797,6 +797,8 @@ export class PartitionedEngine implements Engine {
 		private readonly awaitOracleTags: (() => Promise<OracleTagPartitions | null>) | null = null,
 		/** Whether to measure the next gather (gather-telemetry.ts sampleGather); asked once for each. */
 		private readonly measureGather: () => boolean = () => false,
+		/** `ctx.waitUntil`: takes the catalog tables' colo write off the request's critical path. */
+		private readonly defer?: (p: Promise<unknown>) => void,
 	) {}
 
 	/**
@@ -1264,8 +1266,20 @@ export class PartitionedEngine implements Engine {
 		return this.catalogTables().then((t) => t.setsWithExtras);
 	}
 
+	/** This request's tables, so its asks (`keyword:` beside `set:`, both of /get_catalog's) share
+	 * one read even when that read may not be kept. */
+	private catalogOnce: Promise<CatalogTables> | null = null;
+
+	private catalogTables(): Promise<CatalogTables> {
+		this.catalogOnce ??= this.sharedCatalogTables().catch((err) => {
+			this.catalogOnce = null;
+			throw err;
+		});
+		return this.catalogOnce;
+	}
+
 	/** See CATALOG_TABLES for the tiers. */
-	private async catalogTables(): Promise<CatalogTables> {
+	private async sharedCatalogTables(): Promise<CatalogTables> {
 		const key = this.manifest.store_key;
 		const cached = CATALOG_TABLES.get(key);
 		if (cached?.settled) return cached.pending;
@@ -1273,48 +1287,73 @@ export class PartitionedEngine implements Engine {
 			const joined = await settledWithin(cached.pending, CATALOG_JOIN_MS);
 			if (joined !== null) return joined.value;
 			// Another waiter may have taken the read over already: join that one instead.
-			if (CATALOG_TABLES.get(key) !== cached) return this.catalogTables();
+			if (CATALOG_TABLES.get(key) !== cached) return this.sharedCatalogTables();
 			console.warn(
 				`catalog tables for ${key}: the read another request began has not settled in ${CATALOG_JOIN_MS}ms ` +
 					"(a cancelled request's reads never do); reading again for this request",
 			);
 		}
-		const fanOut = async (): Promise<CatalogTables> => {
-			const parts = await this.all(async (e) => ({
-				types: await e.cardTypeCounts(),
-				keywords: await e.cardKeywordCounts(),
-				setsWithExtras: await e.setsWithExtras(),
-			}));
-			return {
-				types: sumCounts(parts.map((p) => p.types)),
-				keywords: sumCounts(parts.map((p) => p.keywords)),
-				setsWithExtras: [...new Set(parts.flatMap((p) => p.setsWithExtras))].sort(),
-			};
-		};
-		const read = async (): Promise<CatalogTables> => {
-			let fromFanOut: CatalogTables | null = null;
-			const bytes = await readThroughEdgeCache(edgeCacheUrl(`catalog:${key}`), CATALOG_EDGE_TTL_S, async () => {
-				fromFanOut = await fanOut();
-				return catalogText.encoder.encode(JSON.stringify(fromFanOut));
-			});
-			if (fromFanOut) return fromFanOut;
-			// A colo entry that is not the shape (or is unreadable) is a miss: ask the partitions.
-			return (bytes && parseCatalogTables(bytes)) ?? (await fanOut());
-		};
 		const entry = { pending: Promise.resolve(null as unknown as CatalogTables), settled: false };
-		entry.pending = read().then(
-			(tables) => {
-				entry.settled = true;
+		// Only its OWN entry: a read given up on that ends late must not forget its successor's.
+		const forget = () => {
+			if (CATALOG_TABLES.get(key) === entry) CATALOG_TABLES.delete(key);
+		};
+		entry.pending = this.readCatalogTables(key).then(
+			({ tables, storeKey }) => {
+				if (storeKey === key) entry.settled = true;
+				else forget();
 				return tables;
 			},
 			(err) => {
-				// Only its OWN entry: a read given up on that fails late must not forget its successor's.
-				if (CATALOG_TABLES.get(key) === entry) CATALOG_TABLES.delete(key);
+				forget();
 				throw err;
 			},
 		);
 		CATALOG_TABLES.set(key, entry);
 		return entry.pending;
+	}
+
+	/** Tiers 2 and 3. The colo keeps only what every partition read from the build of `key`. */
+	private async readCatalogTables(key: string): Promise<MergedCatalog> {
+		const url = catalogCacheUrl(key);
+		const stored = await matchEdgeCache(url);
+		// A colo entry that is not the shape (or is unreadable) is a miss: ask the partitions.
+		const kept = stored && parseCatalogTables(stored);
+		if (kept) return { tables: kept, storeKey: key };
+		const { bytes, ...merged } = await this.mergedCatalogTables(key);
+		if (merged.storeKey === key) {
+			await putEdgeCache(url, bytes ?? encodeCatalogTables(merged.tables), CATALOG_EDGE_TTL_S, this.defer);
+		}
+		return merged;
+	}
+
+	/** Tier 3: merged by one partition object — with the bytes it sent — and by this isolate for what it lacks. */
+	private async mergedCatalogTables(key: string): Promise<MergedCatalog & { bytes?: Uint8Array }> {
+		const coordinator = gatherPartitionOf(`catalog:${key}`, this.n);
+		let silent = false;
+		let got: ReturnType<typeof readCatalogReply>;
+		try {
+			const reply = await this.at(coordinator).catalogTables();
+			// Refused when gathered at another partition count than this manifest's: not known to be the corpus.
+			got = readCatalogReply(reply, this.n);
+			const whole = got.missing.length === 0 && got.held.size === 1 ? got.held.get(0) : undefined;
+			if (whole) {
+				const { storeKey = null, ...tables } = whole;
+				return { tables, storeKey, bytes: reply.runs[0]?.bytes };
+			}
+			console.warn(`catalog tables for ${key}: partition ${coordinator} lacks ${got.missing.join(",")}; asking those`);
+		} catch (err) {
+			silent = err instanceof EngineCallTimeoutError;
+			got = { held: new Map(), missing: Array.from({ length: this.n }, (_, p) => p) };
+			console.warn(`catalog tables for ${key}: partition ${coordinator} did not answer them; asking all: ${err}`);
+		}
+		const { held, missing } = got;
+		// An object that has just been silent is not waited on a second time before its neighbour is asked.
+		const asked = missing.map(async (p) => {
+			held.set(p, await this.at(p).catalogPart(silent && p === coordinator));
+		});
+		await Promise.all(asked);
+		return mergeCatalogParts([...held].sort(([a], [b]) => a - b).map(([, part]) => part));
 	}
 
 	async cardCount(): Promise<number> {

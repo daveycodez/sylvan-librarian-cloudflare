@@ -714,7 +714,8 @@ export async function applyExtrasGate(
 ): Promise<ExtrasGateResult> {
 	const triggers = extrasTriggers(tree, spellings.loweredRegexTerms, spellings.expandedDerivedTerms);
 	let extrasForced = triggers.forced;
-	if (!extrasForced && triggers.sets.length > 0) {
+	// A request that asked for extras has them whatever its sets hold, so the table is not read.
+	if (!extrasForced && requested.includeExtras !== true && triggers.sets.length > 0) {
 		const withExtras = new Set(await engine.setsWithExtras());
 		const quiet = requested.quietSets ?? [];
 		extrasForced = triggers.sets.some((code) => withExtras.has(code) && !quiet.includes(code));
