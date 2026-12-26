@@ -15,7 +15,13 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
-import { mergeCatalogParts, setCatalogCoordinatorForTests } from "../../src/engine/catalog-tables";
+import {
+	type CatalogPart,
+	type CatalogReply,
+	collectShares,
+	mergeCatalogParts,
+	setCatalogWaitsForTests,
+} from "../../src/engine/catalog-tables";
 import { ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
 import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
@@ -1337,7 +1343,7 @@ describe("one object merges the catalog tables of every partition (catalog-table
 	type Part = { storeKey?: string; types: object; keywords: object; setsWithExtras: string[] };
 	type CatalogDo = {
 		typeAndKeywordCounts(): Promise<Part>;
-		catalogTables(): Promise<{ bytes: Uint8Array; storeKey: string | null; partitions: number }>;
+		catalogTables(): Promise<CatalogReply>;
 	};
 	const part = (p: number): Part => ({
 		storeKey: MANIFEST.store_key,
@@ -1400,21 +1406,22 @@ describe("one object merges the catalog tables of every partition (catalog-table
 	afterEach(() => {
 		gatherStore = null;
 		objectIsWarm = true;
-		setCatalogCoordinatorForTests(2_000);
+		setCatalogWaitsForTests();
 	});
-	const text = (b: Uint8Array) => new TextDecoder().decode(b);
+	const tablesOf = (reply: CatalogReply, at = 0) => new TextDecoder().decode(reply.runs[at]?.bytes);
+	const held = (reply: CatalogReply) => reply.runs.map((run) => [run.first, run.count, run.storeKey]);
 
 	test("eleven sibling calls, six at a time, and its own share in-process: the bytes the Worker's merge gives", async () => {
 		const { engine, asked, seen } = region();
 		const reply = await engine.catalogTables();
 		expect(asked).toEqual(Array.from({ length: 11 }, (_, i) => `engine-wnam-p${i + 1}`));
 		expect(seen.most).toBe(6);
-		expect([reply.storeKey, reply.partitions]).toEqual([MANIFEST.store_key, 12]);
+		expect([reply.partitions, held(reply)]).toEqual([12, [[0, 12, MANIFEST.store_key]]]);
 		const own = await engine.typeAndKeywordCounts();
 		expect(own.storeKey).toBe(MANIFEST.store_key);
 		const direct = mergeCatalogParts([own, ...Array.from({ length: 11 }, (_, i) => part(i + 1))] as never);
 		// Byte for byte, key order included: /get_catalog answers in it.
-		expect(text(reply.bytes)).toBe(JSON.stringify(direct.tables));
+		expect(tablesOf(reply)).toBe(JSON.stringify(direct.tables));
 		expect(direct.tables.types.creature).toBe(16);
 		expect(direct.tables.setsWithExtras).toEqual(["lea", "zzz"]);
 	});
@@ -1428,7 +1435,7 @@ describe("one object merges the catalog tables of every partition (catalog-table
 		(gatherStore as { ownLoad: Promise<void> }).ownLoad = Promise.resolve().then(() => {
 			objectIsWarm = true;
 		});
-		expect((await engine.catalogTables()).storeKey).toBe(MANIFEST.store_key);
+		expect(held(await engine.catalogTables())).toEqual([[0, 12, MANIFEST.store_key]]);
 		expect(events[0]).toBe("own:reserve engine-wnam-p0 100");
 		expect(asked.length).toBe(11);
 	});
@@ -1437,9 +1444,9 @@ describe("one object merges the catalog tables of every partition (catalog-table
 		for (const storeKey of ["card-store-v1-8.store", undefined]) {
 			const { engine } = region(async (p) => ({ ...part(p), ...(p === 5 ? { storeKey } : {}) }));
 			const reply = await engine.catalogTables();
-			expect(reply.storeKey).toBeNull();
+			expect(held(reply)).toEqual([[0, 12, null]]);
 			// Summed all the same: it answers one request, as mixed shares always have.
-			expect(JSON.parse(text(reply.bytes)).types.creature).toBe(16);
+			expect(JSON.parse(tablesOf(reply)).types.creature).toBe(16);
 		}
 	});
 
@@ -1449,34 +1456,90 @@ describe("one object merges the catalog tables of every partition (catalog-table
 		expect((await engine.typeAndKeywordCounts()).storeKey).toBeUndefined();
 	});
 
-	test("the first failed sibling ends it: nothing is retried, and no further sibling is asked", async () => {
+	test("a failed share is left out, asked for once, and every other one is sent", async () => {
 		const { engine, asked } = region(async (p) => {
-			if (p === 1) throw Object.assign(new Error("Network connection lost."), { retryable: true });
-			return new Promise<Part>((resolve) => setTimeout(() => resolve(part(p)), 20));
+			if (p === 1 || p === 7) throw Object.assign(new Error("Network connection lost."), { retryable: true });
+			return part(p);
 		});
-		await expect(engine.catalogTables()).rejects.toThrow(/Network connection lost/);
-		await new Promise((resolve) => setTimeout(resolve, 60));
-		// The six first sent, and the one that took the failed call's slot before the merge had failed.
-		expect(asked.length).toBeLessThanOrEqual(7);
-		expect(new Set(asked).size).toBe(asked.length);
+		const reply = await engine.catalogTables();
+		const key = MANIFEST.store_key;
+		expect([reply.partitions, held(reply)]).toEqual([
+			12,
+			[
+				[0, 1, key],
+				[2, 5, key],
+				[8, 4, key],
+			],
+		]);
+		expect([asked.length, new Set(asked).size]).toEqual([11, 11]);
+		const run = mergeCatalogParts([2, 3, 4, 5, 6].map(part) as never);
+		expect(tablesOf(reply, 1)).toBe(JSON.stringify(run.tables));
 	});
 
-	test("a silent sibling is given up on after CATALOG_COORDINATOR_MS", async () => {
-		setCatalogCoordinatorForTests(20);
-		const { engine } = region((p) => (p === 9 ? new Promise<Part>(() => {}) : Promise.resolve(part(p))));
-		await expect(engine.catalogTables()).rejects.toThrow(/did not answer within 20ms/);
+	test("this object's own share is left out the same way when its store does not load", async () => {
+		const { engine, asked } = region(undefined, false);
+		(gatherStore as { ownLoad: Promise<void> }).ownLoad = Promise.reject(new Error("store load stalled"));
+		expect(held(await engine.catalogTables())).toEqual([[1, 11, MANIFEST.store_key]]);
+		expect(asked.length).toBe(11);
+	});
+
+	test("a late share is not waited for once half are in; one merely as slow as the rest is", async () => {
+		nowSpy.mockRestore();
+		// The reply comes at the lateness floor, long before the time for all of it is up.
+		setCatalogWaitsForTests(20_000, 10_000, 30);
+		const stuck = region((p) => (p === 9 ? new Promise<Part>(() => {}) : Promise.resolve(part(p))));
+		const started = Date.now();
+		expect(held(await stuck.engine.catalogTables()).map(([first, count]) => [first, count])).toEqual([
+			[0, 9],
+			[10, 2],
+		]);
+		expect(Date.now() - started).toBeLessThan(2_000);
+		expect(stuck.asked.length).toBe(11);
+		// Every sibling well past the floor, none of them four times the others: a region waking.
+		setCatalogWaitsForTests(20_000, 10_000, 5);
+		const waking = region((p) => new Promise((resolve) => setTimeout(() => resolve(part(p)), 40)));
+		expect(held(await waking.engine.catalogTables())).toEqual([[0, 12, MANIFEST.store_key]]);
+	});
+
+	test("before half the shares are in, none of the rest is late", async () => {
+		nowSpy.mockRestore();
+		setCatalogWaitsForTests(20_000, 10_000, 5);
+		// This object's own share is instant and says nothing about four siblings that are waking.
+		const ask = async (p: number, sent: () => void) => {
+			sent();
+			if (p > 0) await new Promise((resolve) => setTimeout(resolve, 40));
+			return part(p) as CatalogPart;
+		};
+		expect((await collectShares(5, ask, Date.now() + 10_000)).map((share) => share !== null)).toEqual(
+			new Array(5).fill(true),
+		);
+	});
+
+	test("when most are silent, what is in at the end of its time is sent, and no sibling is asked after", async () => {
+		nowSpy.mockRestore();
+		setCatalogWaitsForTests(20_000, 60, 5);
+		const hung: (() => void)[] = [];
+		const { engine, asked } = region((p) =>
+			p <= 6 ? new Promise<Part>((_, reject) => hung.push(() => reject(new Error("gone")))) : Promise.resolve(part(p)),
+		);
+		// All six slots are held, so partitions 7-11 are never asked: calls the Worker makes, not this object.
+		expect(held(await engine.catalogTables())).toEqual([[0, 1, MANIFEST.store_key]]);
+		expect(asked.length).toBe(6);
+		for (const release of hung) release();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(asked.length).toBe(6);
 	});
 
 	test("the time covers finding the width: one found too late reserves nothing and asks no sibling", async () => {
 		const read = Promise.withResolvers<string | null>();
 		const { engine, asked, events } = region(undefined, false, () => read.promise);
-		setCatalogCoordinatorForTests(20);
+		setCatalogWaitsForTests(20, 20);
 		await expect(engine.catalogTables()).rejects.toThrow(/did not answer within 20ms/);
 		read.resolve(JSON.stringify(MANIFEST));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect({ asked, events }).toEqual({ asked: [], events: [] });
 		// The same read in time is an ordinary merge, so the width did come from it.
-		setCatalogCoordinatorForTests(2_000);
+		setCatalogWaitsForTests();
 		const inTime = region(undefined, false, async () => JSON.stringify(MANIFEST));
 		expect((await inTime.engine.catalogTables()).partitions).toBe(12);
 		expect(inTime.asked.length).toBe(11);

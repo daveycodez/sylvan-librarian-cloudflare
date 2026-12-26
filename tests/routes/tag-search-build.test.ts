@@ -142,9 +142,15 @@ function region(router: string, ...objects: (string | null)[]) {
 		randomCardsAsJson: (_n: number, _f: string[], _s: string, filterTreeJson: string, tagSpellings?: unknown) =>
 			json("random")({ filterTreeJson, ...(tagSpellings === undefined ? {} : { tagSpellings }) }),
 		catalogTables: async () => ({
-			bytes: encodeCatalogTables({ types: {}, keywords: {}, setsWithExtras: [] }),
-			storeKey: manifestOf(router).store_key,
 			partitions: N,
+			runs: [
+				{
+					first: 0,
+					count: N,
+					bytes: encodeCatalogTables({ types: {}, keywords: {}, setsWithExtras: [] }),
+					storeKey: manifestOf(router).store_key,
+				},
+			],
 		}),
 		fetch: async (request: Request) => {
 			const body = (await request.json()) as { call: string; opts: Record<string, unknown> };

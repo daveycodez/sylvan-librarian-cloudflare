@@ -255,7 +255,7 @@ describe("through /cards/search, against the store's own keywords and the mirror
 				const stub = {
 					catalogTables: async () => {
 						coordinated++;
-						return { bytes: encodeCatalogTables(tables), storeKey, partitions: N };
+						return { partitions: N, runs: [{ first: 0, count: N, bytes: encodeCatalogTables(tables), storeKey }] };
 					},
 					typeAndKeywordCounts: async () => {
 						direct++;

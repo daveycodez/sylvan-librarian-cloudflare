@@ -10,7 +10,7 @@
 // suite (engine-deadlines.test.ts) does — the whole file runs in about two seconds.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { setCatalogCoordinatorForTests } from "../../src/engine/catalog-tables";
+import { setCatalogWaitsForTests } from "../../src/engine/catalog-tables";
 import { effectiveRegion, type Hint, hedgeRegionFor, type PlacementBlock } from "../../src/engine/placement-policy";
 import { REGION_HINTS } from "../../src/engine/region";
 import {
@@ -401,7 +401,7 @@ describe("the RPC transport", () => {
 	});
 
 	test("the merged tables are asked for once: a failure or a silence is the caller's to answer, not the neighbour's", async () => {
-		setCatalogCoordinatorForTests(20);
+		setCatalogWaitsForTests(20);
 		try {
 			const { hedge, seen } = neighbour({ catalogTables: async () => ({}) });
 			let asked = 0;
@@ -421,8 +421,31 @@ describe("the RPC transport", () => {
 			}
 			expect([asked, seen.connects]).toEqual([2, 0]);
 		} finally {
-			setCatalogCoordinatorForTests(2_000);
+			setCatalogWaitsForTests();
 		}
+	});
+
+	test("a share whose object has just been silent is asked of the neighbour first, and of the object if that fails", async () => {
+		const part = (from: string) => async () => ({ types: { [from]: 1 }, keywords: {}, setsWithExtras: [] });
+		let asked = 0;
+		const own = byId({
+			typeAndKeywordCounts: () => {
+				asked++;
+				return part("own")();
+			},
+		});
+		const { hedge, seen } = neighbour({ typeAndKeywordCounts: part("neighbour") });
+		const share = (h?: typeof hedge) => new RemoteEngine(own, "wnam", "SJC", undefined, false, h).catalogPart(true);
+		expect((await share(hedge)).types).toEqual({ neighbour: 1 });
+		expect([asked, seen.connects]).toEqual([0, 1]);
+		const down = neighbour({
+			typeAndKeywordCounts: async () => {
+				throw new Error("down");
+			},
+		});
+		expect((await share(down.hedge)).types).toEqual({ own: 1 });
+		// A region with no neighbour asks the object itself.
+		expect((await share()).types).toEqual({ own: 1 });
 	});
 
 	test("no hedge configured: a hang is today's deadline error, and nothing else is asked", async () => {

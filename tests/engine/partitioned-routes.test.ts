@@ -8,7 +8,7 @@
 // counts every call.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { sumCounts } from "../../src/engine/catalog-tables";
+import { type CatalogPart, catalogReply, mergeCatalogParts, sumCounts } from "../../src/engine/catalog-tables";
 import { encodeOracleTagPartitions, OracleTagPartitions } from "../../src/engine/oracle-tag-partitions";
 import { gatherPartitionOf, partitionOfOracleId } from "../../src/engine/partition";
 import {
@@ -1246,10 +1246,15 @@ describe("batches and catalogs", () => {
 			return { engine, calls };
 		}
 		const TABLES = { types: { creature: 4 }, keywords: { flying: 8 }, setsWithExtras: ["lea"] };
-		const merged = (storeKey: string | null, partitions = N, tables: unknown = TABLES) => ({
+		const run = (first: number, count: number, storeKey: string | null, tables: unknown = TABLES) => ({
+			first,
+			count,
 			bytes: new TextEncoder().encode(JSON.stringify(tables)),
 			storeKey,
+		});
+		const merged = (storeKey: string | null, partitions = N, tables: unknown = TABLES) => ({
 			partitions,
+			runs: [run(0, partitions, storeKey, tables)],
 		});
 		const asked = (calls: string[]) => ({
 			coordinator: calls.filter((c) => c.startsWith("catalogTables:")).length,
@@ -1340,6 +1345,10 @@ describe("batches and catalogs", () => {
 			for (const reply of [
 				(key: string) => merged(key, N - 1, { types: { creature: 3 }, keywords: {}, setsWithExtras: [] }),
 				(key: string) => merged(key, N, { types: {} }),
+				// Runs that overlap, are out of order, or run past the end.
+				(key: string) => ({ partitions: N, runs: [run(0, 2, key), run(1, N - 1, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(2, 1, key), run(0, 1, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(1, N, key)] }),
 			]) {
 				installFakeCaches();
 				resetCatalogMemoForTests();
@@ -1348,6 +1357,93 @@ describe("batches and catalogs", () => {
 				expect(await a.engine.cardTypeCounts()).toEqual({ creature: 4 });
 				expect(asked(a.calls)).toEqual({ coordinator: 1, parts: N });
 			}
+		});
+
+		describe("shares the object did not get", () => {
+			const manifest = manifestOf(N);
+			const KEY = manifest.store_key;
+			/** Partition p's share: a type of its own, and one it shares, so both sums and key order show. */
+			const share = (p: number, storeKey: string | undefined = KEY): CatalogPart => ({
+				...(storeKey ? { storeKey } : {}),
+				types: { [`only${N - p}`]: p + 1, creature: 1 },
+				keywords: p % 2 ? { flying: p } : { trample: 1 },
+				setsWithExtras: p === 2 ? ["zzz", "lea"] : ["khm"],
+			});
+			const all = Array.from({ length: N }, (_, p) => share(p));
+			const whole = JSON.stringify(mergeCatalogParts(all).tables);
+			/** An isolate whose coordinator lacks `lost`; partition p answers for itself with `later(p)`. */
+			const lacking = (lost: number[], later: (p: number) => unknown = share, held = all) => {
+				resetCatalogMemoForTests();
+				const c = installFakeCaches();
+				const reply = catalogReply(held.map((s, p) => (lost.includes(p) ? null : s)));
+				const calls: string[] = [];
+				const engine = new PartitionedEngine(
+					(p) => {
+						const remote = fakeRemote(p, calls, { catalogTables: async () => reply });
+						return Object.assign(remote as object, {
+							catalogPart: async (neighbourFirst: boolean) => {
+								calls.push(`catalogPart:${p}${neighbourFirst ? " neighbour first" : ""}`);
+								return later(p);
+							},
+						}) as never;
+					},
+					manifest,
+					async () => manifest,
+					null,
+				);
+				const stored = () => c.entries.get(catalogCacheUrl(KEY));
+				return { engine, calls, stored };
+			};
+
+			test("only those are asked, and the tables are byte for byte the ones every share gives", async () => {
+				for (let mask = 1; mask < 1 << N; mask++) {
+					const lost = all.map((_, p) => p).filter((p) => mask & (1 << p));
+					const { engine, calls, stored } = lacking(lost);
+					expect(JSON.stringify(await engine.cardTypeCounts())).toBe(JSON.stringify(JSON.parse(whole).types));
+					expect(await engine.setsWithExtras()).toEqual(["khm", "lea", "zzz"]);
+					expect(calls.filter((c) => c.startsWith("catalogPart"))).toEqual(lost.map((p) => `catalogPart:${p}`));
+					// Whole and of one build: kept, as if nothing had been missing.
+					expect(stored()).toBe(whole);
+				}
+			});
+
+			test("kept only when they are the build the rest are, whichever side does not say so", async () => {
+				for (const [later, held] of [
+					[(p: number) => share(p, "card-store-v1-101.store"), all],
+					[(p: number) => share(p, ""), all],
+					[share, all.map((_, p) => share(p, p === 3 ? "card-store-v1-101.store" : KEY))],
+					[share, all.map((_, p) => share(p, p === 0 ? "" : KEY))],
+				] as const) {
+					const { engine, calls, stored } = lacking([1], later, held as typeof all);
+					expect((await engine.cardTypeCounts()).creature).toBe(N);
+					expect(calls.filter((c) => c.startsWith("catalogPart"))).toEqual(["catalogPart:1"]);
+					expect(stored()).toBeUndefined();
+				}
+			});
+
+			test("one that fails again fails the read: never a part of the tables, and nothing is kept", async () => {
+				const { engine, calls, stored } = lacking([1], async () => {
+					throw new Error("partition 1 is down");
+				});
+				await expect(engine.cardTypeCounts()).rejects.toThrow("partition 1 is down");
+				// Not on to asking all N: the one that failed has had its own retry and its neighbour already.
+				expect(calls.filter((c) => c.startsWith("catalogPart"))).toEqual(["catalogPart:1"]);
+				expect(stored()).toBeUndefined();
+			});
+
+			test("an object that was silent has its own share asked of the neighbour; one that failed does not", async () => {
+				for (const [err, first] of [
+					[new EngineCallTimeoutError("did not answer within 2000ms"), 1],
+					[new Error("Network connection lost."), 0],
+				] as const) {
+					const { engine, calls } = lacking([]);
+					const inner = engine as unknown as { engines: Map<number, object>; at(p: number): object };
+					for (let p = 0; p < N; p++) Object.assign(inner.at(p), { catalogTables: () => Promise.reject(err) });
+					expect((await engine.cardTypeCounts()).creature).toBe(N);
+					const parts = calls.filter((c) => c.startsWith("catalogPart"));
+					expect([parts.length, parts.filter((c) => c.endsWith("neighbour first")).length]).toEqual([N, first]);
+				}
+			});
 		});
 
 		test("a colo entry that is not the tables' shape falls through to the fan-out", async () => {

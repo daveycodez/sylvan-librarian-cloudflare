@@ -17,7 +17,8 @@
 //   with extras)                       N-1 siblings are asked and all N summed —
 //                                      ONCE per store generation per colo
 //                                      (CATALOG_TABLES); every later call is 0.
-//                                      1 + N when the coordinator cannot
+//                                      1 more for each share it did not get,
+//                                      1 + N when it cannot answer
 //   random                             1, partition weighted by card_count
 //   scryfall_id / external-keyed       1 when the routing filter knows the id
 //                                      (routing-filter.ts, ~740KB in KV), else
@@ -115,6 +116,7 @@ import {
 	type MergedCatalog,
 	mergeCatalogParts,
 	parseCatalogTables,
+	readCatalogReply,
 } from "./catalog-tables";
 import { emptyCollectionAnswer } from "./collection-batch";
 import { edgeCacheUrl, matchEdgeCache, putEdgeCache, readThroughEdgeCache } from "./edge-cache";
@@ -623,9 +625,11 @@ export function mergeAutocomplete(lists: string[][], prefix: string, limit: numb
  *   2. the colo's Cache API entry (edge-cache.ts), keyed by the store key — immutable per
  *      generation, so a day's TTL only bounds how long an old build's copy lingers;
  *   3. ONE partition object, which reads its own share, asks its siblings for theirs and answers
- *      the merged tables as JSON (SearchEngine.catalogTables). Only when it cannot — it is on the
- *      code before the method, it or a sibling failed, or it took CATALOG_COORDINATOR_MS — does
- *      this isolate ask every partition itself and merge what they say.
+ *      the merged tables as JSON (SearchEngine.catalogTables). A share it did not get — the sibling
+ *      failed, or is late — this isolate asks for itself, with the retry and the neighbour region
+ *      every engine call has, and merges in. Only when the object does not answer at all — it is on
+ *      the code before the method, it failed, or it took CATALOG_COORDINATOR_MS — does this isolate
+ *      ask every partition.
  *
  * Tier 2 is what turned "N Durable Object requests per cold isolate" into "N per colo per
  * generation". The extras-gate asks for `setsWithExtras` on every set-scoped `/cards/search`, the
@@ -1323,20 +1327,33 @@ export class PartitionedEngine implements Engine {
 		return merged;
 	}
 
-	/** Tier 3: merged by one partition object — with the bytes it sent — else by this isolate. */
+	/** Tier 3: merged by one partition object — with the bytes it sent — and by this isolate for what it lacks. */
 	private async mergedCatalogTables(key: string): Promise<MergedCatalog & { bytes?: Uint8Array }> {
 		const coordinator = gatherPartitionOf(`catalog:${key}`, this.n);
+		let silent = false;
+		let got: ReturnType<typeof readCatalogReply>;
 		try {
-			const { bytes, storeKey, partitions } = await this.at(coordinator).catalogTables();
-			// Summed over another partition count than this manifest's: not known to be the whole corpus.
-			if (partitions !== this.n) throw new Error(`summed ${partitions} partitions, not ${this.n}`);
-			const tables = parseCatalogTables(bytes);
-			if (tables === null) throw new Error("answered something that is not the tables");
-			return { tables, storeKey, bytes };
+			const reply = await this.at(coordinator).catalogTables();
+			// Refused when gathered at another partition count than this manifest's: not known to be the corpus.
+			got = readCatalogReply(reply, this.n);
+			const whole = got.missing.length === 0 && got.held.size === 1 ? got.held.get(0) : undefined;
+			if (whole) {
+				const { storeKey = null, ...tables } = whole;
+				return { tables, storeKey, bytes: reply.runs[0]?.bytes };
+			}
+			console.warn(`catalog tables for ${key}: partition ${coordinator} lacks ${got.missing.join(",")}; asking those`);
 		} catch (err) {
-			console.warn(`catalog tables for ${key}: partition ${coordinator} could not merge them; asking all: ${err}`);
+			silent = err instanceof EngineCallTimeoutError;
+			got = { held: new Map(), missing: Array.from({ length: this.n }, (_, p) => p) };
+			console.warn(`catalog tables for ${key}: partition ${coordinator} did not answer them; asking all: ${err}`);
 		}
-		return mergeCatalogParts(await this.all((e) => e.catalogPart()));
+		const { held, missing } = got;
+		// An object that has just been silent is not waited on a second time before its neighbour is asked.
+		const asked = missing.map(async (p) => {
+			held.set(p, await this.at(p).catalogPart(silent && p === coordinator));
+		});
+		await Promise.all(asked);
+		return mergeCatalogParts([...held].sort(([a], [b]) => a - b).map(([, part]) => part));
 	}
 
 	async cardCount(): Promise<number> {

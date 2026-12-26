@@ -5,7 +5,10 @@
 // (SearchEngine.typeAndKeywordCounts); the tables are the sum. One partition object does the summing
 // (SearchEngine.catalogTables) and hands the Worker JSON, because rebuilding twelve replies of ~660
 // counted names each is what a request paid ~15ms of local CPU for: the calls themselves are cheap.
-// The Worker can still merge the shares itself, through the same function, when that object cannot.
+// The shares that object does not get, the Worker asks for itself and merges in; when the object cannot
+// answer at all, that is every share.
+
+import { SIBLING_HEDGE_PEER_FACTOR, SIBLING_HEDGE_QUORUM, SIBLING_HEDGE_WAKING_FLOOR_MS } from "./sibling-hedge";
 
 /** The corpus-global constants a store generation carries: both catalogs and the extras-set table. */
 export interface CatalogTables {
@@ -27,28 +30,97 @@ export interface MergedCatalog {
 	storeKey: string | null;
 }
 
-/** `MergedCatalog` as a coordinating partition object sends it. */
-export interface CatalogReply {
-	/** The tables as `encodeCatalogTables` writes them — the bytes a colo entry holds. */
+/** The merged shares of the `count` neighbouring partitions from `first` on. */
+export interface CatalogRun {
+	first: number;
+	count: number;
+	/** Their tables as `encodeCatalogTables` writes them: the bytes a colo entry holds, when the run is all. */
 	bytes: Uint8Array;
 	storeKey: string | null;
-	/** How many partitions were summed. */
-	partitions: number;
 }
 
 /**
- * How long a coordinating object may take over the tables before it, and the Worker waiting on it,
- * give up and the Worker asks every partition itself. A region that is awake answers in tens of
- * milliseconds and one that is waking usually within a second; when it takes longer, the calls that
- * follow join the store loads already running, so giving up costs N more requests and no time. An
- * object that hangs costs this much time, because only then do the calls begin that are retried and
- * hedged to a neighbour region (ENGINE_HEDGE_MS). This one is neither.
+ * What a coordinating partition object sends: one run when it got every share, otherwise a run each
+ * side of every partition it did not. Merged by run rather than all together because the tables' key
+ * order is partition order, and a missing share has to go back in its own place.
+ */
+export interface CatalogReply {
+	/** The partition count it gathered at. */
+	partitions: number;
+	runs: CatalogRun[];
+}
+
+/**
+ * How long the Worker waits on a coordinating object before it asks every partition itself: N more
+ * requests, so it sits above a healthy read of a cold region. Of the 129 production requests that made
+ * the Worker's own fan-out (13–15 subrequests; daveycodez 2026-11-27 to 12-26, DeckGen 12-25 10:00 to
+ * 12-26 10:50 UTC) the median took 0.3s, 4 over 1.5s, 2 over 2s and none 3s, the search that followed
+ * included. Waiting longer costs an object that hangs that much more; it is half ENGINE_HEDGE_MS.
  */
 export let CATALOG_COORDINATOR_MS = 2_000;
 
-/** For tests: shorten the wait on a coordinating object. */
-export function setCatalogCoordinatorForTests(ms: number): void {
-	CATALOG_COORDINATOR_MS = ms;
+/**
+ * How long the object collects, from the call's arrival, before it sends what it has. The rest of the
+ * Worker's wait is for what the object's clock does not see: its own start and the trip each way.
+ */
+export let CATALOG_SHARES_MS = 1_500;
+
+/** The least a share may be out before it is late (`collectShares`): a waking sibling mostly answers sooner. */
+export let CATALOG_LATE_MS = SIBLING_HEDGE_WAKING_FLOOR_MS;
+
+/** For tests: other waits, or none to put these back. */
+export function setCatalogWaitsForTests(coordinator = 2_000, shares = 1_500, late = SIBLING_HEDGE_WAKING_FLOOR_MS) {
+	[CATALOG_COORDINATOR_MS, CATALOG_SHARES_MS, CATALOG_LATE_MS] = [coordinator, shares, late];
+}
+
+/**
+ * Every partition's share, null for one that failed or that is not worth waiting for: past `deadline`
+ * (epoch ms) none is, and before it one is late by the rule a gather hedges by (sibling-hedge.ts) — half
+ * of the shares are in, and it has been out CATALOG_LATE_MS and four times their median. A region
+ * waking all its stores at once is therefore waited for, and a call on a stuck path (3.1–3.4s) is not.
+ *
+ * `ask` calls `sent` when partition `p`'s call goes out, which may be after a wait for a slot.
+ */
+export function collectShares(
+	count: number,
+	ask: (p: number, sent: () => void) => Promise<CatalogPart>,
+	deadline: number,
+): Promise<(CatalogPart | null)[]> {
+	return new Promise((resolve) => {
+		const shares = new Array<CatalogPart | null>(count).fill(null);
+		const waiting = new Map<number, number>();
+		const took: number[] = [];
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const look = () => {
+			clearTimeout(timer);
+			const now = Date.now();
+			let until = deadline;
+			if (took.length >= count * SIBLING_HEDGE_QUORUM) {
+				const median = [...took].sort((a, b) => a - b)[took.length >> 1] as number;
+				const late = Math.max(CATALOG_LATE_MS, SIBLING_HEDGE_PEER_FACTOR * median);
+				until = Math.min(deadline, Math.max(...waiting.values()) + late);
+			}
+			if (waiting.size === 0 || now >= until) resolve([...shares]);
+			else timer = setTimeout(look, until - now);
+		};
+		for (let p = 0; p < count; p++) waiting.set(p, Number.POSITIVE_INFINITY);
+		for (let p = 0; p < count; p++) {
+			ask(p, () => waiting.set(p, Date.now())).then(
+				(share) => {
+					shares[p] = share;
+					took.push(Date.now() - (waiting.get(p) as number));
+					waiting.delete(p);
+					look();
+				},
+				(err) => {
+					console.warn(`catalog tables: no share from partition ${p}: ${err}`);
+					waiting.delete(p);
+					look();
+				},
+			);
+		}
+		look();
+	});
 }
 
 /** Sum per-partition histograms key-wise (catalog types/keywords). */
@@ -60,7 +132,7 @@ export function sumCounts(parts: Record<string, number>[]): Record<string, numbe
 	return out;
 }
 
-/** Every partition's share, in partition order (which is what fixes the tables' key order). */
+/** Every partition's share, or runs of them merged, in partition order (which fixes the tables' key order). */
 export function mergeCatalogParts(parts: CatalogPart[]): MergedCatalog {
 	const storeKey = parts[0]?.storeKey || null;
 	return {
@@ -71,6 +143,45 @@ export function mergeCatalogParts(parts: CatalogPart[]): MergedCatalog {
 		},
 		storeKey: parts.every((p) => p.storeKey === storeKey) ? storeKey : null,
 	};
+}
+
+/** `shares` as a coordinating object sends them. */
+export function catalogReply(shares: (CatalogPart | null)[]): CatalogReply {
+	const runs: CatalogRun[] = [];
+	for (let first = 0; first < shares.length; first++) {
+		const parts: CatalogPart[] = [];
+		for (let share = shares[first]; share; share = shares[first + parts.length]) parts.push(share);
+		if (parts.length === 0) continue;
+		const { tables, storeKey } = mergeCatalogParts(parts);
+		runs.push({ first, count: parts.length, bytes: encodeCatalogTables(tables), storeKey });
+		first += parts.length;
+	}
+	return { partitions: shares.length, runs };
+}
+
+/**
+ * A reply's runs as shares at the first partition of each, and the partitions no run covers. Throws for
+ * a reply that is not `count` partitions' worth of whole, ordered runs: none of it is then used.
+ */
+export function readCatalogReply(
+	reply: CatalogReply,
+	count: number,
+): { held: Map<number, CatalogPart>; missing: number[] } {
+	if (reply.partitions !== count) throw new Error(`summed ${reply.partitions} partitions, not ${count}`);
+	const held = new Map<number, CatalogPart>();
+	const missing: number[] = [];
+	let next = 0;
+	for (const run of reply.runs) {
+		const tables = parseCatalogTables(run.bytes);
+		if (tables === null || !(run.first >= next && run.first + run.count <= count)) {
+			throw new Error("answered something that is not the tables");
+		}
+		while (next < run.first) missing.push(next++);
+		held.set(run.first, run.storeKey ? { ...tables, storeKey: run.storeKey } : tables);
+		next += run.count;
+	}
+	while (next < count) missing.push(next++);
+	return { held, missing };
 }
 
 const text = { decoder: new TextDecoder(), encoder: new TextEncoder() };

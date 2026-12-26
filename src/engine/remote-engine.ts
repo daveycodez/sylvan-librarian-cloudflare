@@ -443,14 +443,15 @@ function failsOverToNeighbour(err: unknown): boolean {
 function hedgedCall<T>(
 	primary: (abandoned: () => boolean) => Promise<T>,
 	hedge: (() => Promise<T>) | null,
-	describe: { region: string; hedgeRegion: string; partition: number; method: string },
+	/** `neighbourFirst`: this caller has just waited on the object in vain; treat it as cooling. */
+	describe: { region: string; hedgeRegion: string; partition: number; method: string; neighbourFirst?: boolean },
 	dispose?: (loser: T) => void,
 ): Promise<{ value: T; from: HedgeWinner }> {
 	if (hedge === null || !Number.isFinite(ENGINE_HEDGE_MS)) {
 		return primary(() => false).then((value) => ({ value, from: "primary" as const }));
 	}
 	const key = `${describe.region}/p${describe.partition}`;
-	if (Date.now() < (engineCooling.get(key)?.coolUntil ?? 0)) {
+	if (describe.neighbourFirst || Date.now() < (engineCooling.get(key)?.coolUntil ?? 0)) {
 		// COOLING: the neighbour is asked first, and this region's object is its hedge — the same
 		// race with the roles exchanged, so a neighbour that is silent or failing still falls back
 		// here. The neighbour's call gets the deadline `primary` carries for itself.
@@ -967,6 +968,7 @@ export class RemoteEngine implements Engine {
 	private read<T>(
 		method: string,
 		call: (stub: SearchEngineStub, reportedShards: number | undefined) => Promise<T>,
+		neighbourFirst = false,
 	): Promise<{ value: T; from: HedgeWinner }> {
 		const hedge = this.hedge;
 		return hedgedCall(
@@ -974,7 +976,13 @@ export class RemoteEngine implements Engine {
 				withRetry(() => call(this.stub, this.reported(currentShardWidth(this.region))), this.reconnect, abandoned),
 			// No width of this region's — and with a vouch, the 1 an absent width already reads as.
 			hedge ? () => unwrap(call(hedge.connect(), this.reported(undefined))) : null,
-			{ region: this.region, hedgeRegion: hedge?.region ?? "", partition: hedge?.partition ?? -1, method },
+			{
+				region: this.region,
+				hedgeRegion: hedge?.region ?? "",
+				partition: hedge?.partition ?? -1,
+				method,
+				neighbourFirst,
+			},
 		);
 	}
 
@@ -1227,8 +1235,9 @@ export class RemoteEngine implements Engine {
 	}
 
 	/**
-	 * The whole corpus's tables, merged by this partition's object. ONE attempt, neither retried nor
-	 * hedged: every call it stands in for is both, and the caller makes those when this fails.
+	 * The corpus's tables, merged by this partition's object as far as it got the shares. ONE attempt,
+	 * neither retried nor hedged: every call it stands in for is both, and the caller makes those when
+	 * this fails.
 	 */
 	async catalogTables(): Promise<CatalogReply> {
 		return withDeadline(
@@ -1238,9 +1247,11 @@ export class RemoteEngine implements Engine {
 		);
 	}
 
-	/** This partition's own share of the tables. */
-	catalogPart(): Promise<CatalogPart> {
-		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts()).then((r) => r.value);
+	/** This partition's own share of the tables. `neighbourFirst`: as in `hedgedCall`. */
+	catalogPart(neighbourFirst = false): Promise<CatalogPart> {
+		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts(), neighbourFirst).then(
+			(r) => r.value,
+		);
 		return this.catalogOnce;
 	}
 
