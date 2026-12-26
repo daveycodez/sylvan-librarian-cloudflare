@@ -83,19 +83,15 @@ export function bangIsEqualsAfter(keyword: string): boolean {
 }
 
 // Aliases that have BOTH a NUMERIC and a TEXT mapping (only cn / number today).
-const DUAL_NUM_TEXT: ReadonlySet<string> = (() => {
-	const set = new Set<string>();
-	for (const [alias, fis] of ALIAS_TO_FIELD_INFOS) {
-		if (fis.some((fi) => fi.parserClass === PC.NUMERIC) && fis.some((fi) => fi.parserClass === PC.TEXT)) {
-			set.add(alias.toLowerCase());
-		}
-	}
-	return set;
-})();
+// Asked of the one alias in hand, like the two below: a Set of them was built in every isolate.
+function isDualNumText(alias: string): boolean {
+	const fis = ALIAS_TO_FIELD_INFOS.get(alias) ?? [];
+	return fis.some((fi) => fi.parserClass === PC.NUMERIC) && fis.some((fi) => fi.parserClass === PC.TEXT);
+}
 
-const NUMERIC_ALIASES: ReadonlySet<string> = new Set(
-	[...ALIAS_TO_PC].filter(([, pc]) => pc === PC.NUMERIC).map(([alias]) => alias),
-);
+function isNumericAlias(alias: string): boolean {
+	return ALIAS_TO_PC.get(alias) === PC.NUMERIC;
+}
 
 // The set-valued names (`azorius`, `rainbow`) and the COUNT-valued ones (`m`, `gold`,
 // `multicolored`) are one vocabulary as far as the value parser is concerned: both are words
@@ -158,11 +154,10 @@ const ARITH_OPS: ReadonlySet<TT> = new Set([TT.PLUS, TT.MINUS, TT.STAR, TT.SLASH
  * The spellings of mana value — every alias db-info maps onto the `cmc` column, so a spelling
  * added there takes `even`/`odd` on the same commit.
  */
-const MANA_VALUE_ALIASES: ReadonlySet<string> = new Set(
-	[...ALIAS_TO_FIELD_INFOS]
-		.filter(([, fis]) => fis.some((fi) => fi.parserClass === PC.NUMERIC && pyLower(fi.dbColumnName) === "cmc"))
-		.map(([alias]) => alias.toLowerCase()),
-);
+function isManaValueAlias(alias: string): boolean {
+	const fis = ALIAS_TO_FIELD_INFOS.get(alias);
+	return fis?.some((fi) => fi.parserClass === PC.NUMERIC && fi.dbColumnName === "cmc") ?? false;
+}
 
 /**
  * `mv:even` and `mv:odd` — the two WORDS Scryfall takes where a mana value goes, and the
@@ -561,7 +556,7 @@ export class Parser {
 		}
 
 		// ── dual-class alias (cn / number): dispatch on value shape ──
-		if (DUAL_NUM_TEXT.has(wl) && nextTok.type === TT.OP) {
+		if (nextTok.type === TT.OP && isDualNumText(wl)) {
 			const op = this.consume().value as string;
 			if (this.valueStartsNumber()) {
 				return new CardBinaryOperatorNode(new CardAttributeNode(wl, PC.NUMERIC), op, this.parseNumExprValue());
@@ -638,7 +633,7 @@ export class Parser {
 	 * See MANA_VALUE_PARITY for the measurements.
 	 */
 	private parseManaValueParity(alias: string, op: string): QueryNode | null {
-		if ((op !== ":" && op !== "=") || !MANA_VALUE_ALIASES.has(alias)) {
+		if ((op !== ":" && op !== "=") || !isManaValueAlias(alias)) {
 			return null;
 		}
 		const tok = this.peek();
@@ -713,7 +708,7 @@ export class Parser {
 		return (
 			tok.type === TT.NUMBER ||
 			tok.type === TT.LPAREN ||
-			(tok.type === TT.WORD && NUMERIC_ALIASES.has(pyLower(tok.value as string)))
+			(tok.type === TT.WORD && isNumericAlias(pyLower(tok.value as string)))
 		);
 	}
 
@@ -737,7 +732,7 @@ export class Parser {
 			this.consume();
 			return new NumericValueNode(tok.value as PyNumber);
 		}
-		if (tok.type === TT.WORD && NUMERIC_ALIASES.has(pyLower(tok.value as string))) {
+		if (tok.type === TT.WORD && isNumericAlias(pyLower(tok.value as string))) {
 			this.consume();
 			return new CardAttributeNode(pyLower(tok.value as string), PC.NUMERIC);
 		}

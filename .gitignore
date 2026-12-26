@@ -2,6 +2,7 @@ node_modules/
 target/
 # engine/wasm/pkg is COMMITTED (built artifact) so Workers Builds needs no Rust.
 .wrangler/
+.worker/
 .dev.vars
 .env
 *.store

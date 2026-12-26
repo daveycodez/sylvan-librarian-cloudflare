@@ -325,12 +325,48 @@ start an isolate, 2.5ms on one where about 2% do. A cold search over 10ms relies
 the leeway Cloudflare gives a Worker that goes over "infrequently", which it does
 not put a number on.
 
+**Most of a first search is V8 compiling it.** V8 pre-parses every function when a
+script loads and parses it again, in full, on its first call. In local workerd that
+second parse was ~27M of the ~47M instructions of `lightning bolt` asked of a fresh
+isolate, and a function the isolate has already run costs nothing of the kind. So the
+deployed bundle is not `src/index.ts` as wrangler would bundle it:
+[`scripts/build-worker.ts`](scripts/build-worker.ts), which wrangler runs before every
+deploy, writes the functions listed in `scripts/eager-functions.json` in the form V8
+compiles while it loads the script. The list is what at least half of a set of
+representative first searches run; `bun scripts/eager-functions.ts` remakes it (it
+needs Node), and a test fails when a listed function is no longer in the bundle.
+`bun dev` does without all this.
+
+That moves work into isolate start, which every isolate pays, Durable Objects
+included. It was paid for by module-scope tables that no longer get built
+(`src/once.ts`, `expansionOf` in `src/parser/rewrite.ts`). Local workerd, a fresh
+process per sample, medians of 7–21, millions of instructions with this machine's CPU
+time beside them:
+
+| | before | after |
+|---|---:|---:|
+| isolate start, the bundle as deployed | 516 | 514 |
+| first `lightning bolt` | 47.3 (7.9ms) | 32.7 (6.0ms) |
+| first `t:goblin c:r` | 55.3 (8.7ms) | 36.7 (6.7ms) |
+| first `!"Lightning Bolt"` | 49.5 (7.8ms) | 34.4 (6.4ms) |
+| first `otag:ramp` | 68.8 (10.3ms) | 53.0 (8.7ms) |
+| first `is:fetchland` | 73.5 (10.8ms) | 57.4 (8.9ms) |
+| searches two to five of an isolate, together | 39.4 | 35.6 |
+
+Production spends about twice the CPU time this machine does on a cold search, so
+**expect cold searches to stay over 10ms there, by less**. What the change does in
+production is not measured yet. When comparing builds, compare instructions, and once
+with `--min-semi-space-size=16`: a build that allocates less while it starts can have
+its first garbage collection (~3.6M) land in the first request instead, which looks
+like a regression and is not one.
+
 Three rules follow. A lookup in a fresh isolate should not index what it reads once:
 a tag is looked up in the oracle-tags blob's text rather than in a Map of all of it.
 Nor may a lookup a query can repeat cost a scan: that text is binary-searched,
 because a query holds up to ~300 tags. And do not warm the parser at module scope: in
 local workerd that took ~1.2ms off the first search and added ~12ms to every isolate
-start, the Durable Objects' included.
+start, the Durable Objects' included. The list above is held to the same test: whatever
+is added to it has to leave isolate start where it was.
 
 The routing filter's load stays on an isolate's first request, though most searches
 never read it. Putting it off to the second saves the first about 1ms of local CPU,
@@ -1154,7 +1190,8 @@ bun run clippy          # the RUST gate. Pinned to 1.97.1 — the toolchain
                         # which reads exactly like a clean pass
 bun run build:wasm          # rebuild query-engine wasm after touching Rust
 bun run build:wasm-import   # rebuild import wasm after touching Rust
-bun run cf-typegen      # regenerate types after wrangler.jsonc changes
+bun run cf-typegen      # regenerate types after a binding changes (reads
+                        # wrangler.dev.jsonc: the deploy config's `main` is a bundle)
 
 # The two differential harnesses, which compare this mirror against
 # api.scryfall.com rather than against its own fixtures:

@@ -579,12 +579,14 @@ export const SUPPORTED_IS_VALUES: ReadonlySet<string> = new Set([
  * A FALLBACK rather than entries folded into HAS_EXPANSIONS, so the presence half keeps precedence:
  * `has:watermark` asks whether a watermark is PRESENT and must not become `is:watermark`.
  */
-for (const value of SUPPORTED_IS_VALUES) {
-	const key = makeKey("has", value);
-	if (!DERIVED_EXPANSIONS.has(key)) {
-		(DERIVED_EXPANSIONS as Map<string, string>).set(key, `is:${value}`);
-	}
+function expansionOf(key: string): string | undefined {
+	const dsl = DERIVED_EXPANSIONS.get(key);
+	if (dsl !== undefined || !key.startsWith(HAS_KEY)) return dsl;
+	const value = key.slice(HAS_KEY.length);
+	return SUPPORTED_IS_VALUES.has(value) ? `is:${value}` : undefined;
 }
+/** `makeKey("has", "")`. Asked per term, not written out per value: that was 0.36ms of every isolate start. */
+const HAS_KEY = "has\u0000";
 
 /**
  * Every `has:` value this parser can answer. Same contract as SUPPORTED_IS_VALUES, and the same
@@ -666,12 +668,13 @@ function expand(
 		return changed ? [new NotNode(newOp), true] : [node, false];
 	}
 	const key = leafKey(node);
-	if (key !== null && DERIVED_EXPANSIONS.has(key) && !inProgress.has(key)) {
+	const expansion = key === null ? undefined : expansionOf(key);
+	if (key !== null && expansion !== undefined && !inProgress.has(key)) {
 		// Recurse into the expansion so a definition may itself reference another
 		// derived predicate; `inProgress` breaks any (mis)configured cycle.
 		const nested = new Set(inProgress);
 		nested.add(key);
-		const [subtree] = expand(parseExpansion(DERIVED_EXPANSIONS.get(key) as string), nested, expanded);
+		const [subtree] = expand(parseExpansion(expansion), nested, expanded);
 		// Only the OUTERMOST expansion is recorded: `is:watermark` expands to `has:watermark`, which
 		// expands again to `watermark:/./`, and the term the caller wrote — the one any rule keyed on
 		// the spelling has to read — is the first of those three, not the second.
