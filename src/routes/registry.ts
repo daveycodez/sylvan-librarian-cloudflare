@@ -11,7 +11,8 @@ import type { Engine, Env } from "../engine/types";
 
 export interface RouteContext {
 	env: Env;
-	/** Resolves the loaded engine, or throws EngineUnavailableError (503 parity). */
+	/** Resolves the loaded engine — one per request (request-engine.ts) — or throws EngineUnavailableError
+	 * (503 parity). */
 	getEngine(): Promise<Engine>;
 	/**
 	 * The alias -> slug tables of the store build this request queries, for the parse

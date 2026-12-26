@@ -35,6 +35,7 @@ import { httpError, optionsResponse, securityHeaders } from "./routes/http";
 import { resolveProxyOrigin } from "./routes/proxy-origin";
 import { enforceRateLimit, isRateLimitedRoute, isTrustedRequest, RateLimiter } from "./routes/rate-limit";
 import { answerInTime, REQUEST_DEADLINE_MS, RequestStages } from "./routes/request-deadline";
+import { engineOfRequest } from "./routes/request-engine";
 import { prepareScryfallQueryParams } from "./routes/scryfall-compat/query-input";
 import { scryfallHttpError } from "./routes/scryfall-compat/respond";
 import { NOT_FOUND_DETAILS } from "./routes/scryfall-compat/routes";
@@ -367,10 +368,11 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, record:
 				entry.handler(
 					{
 						env,
-						getEngine: () =>
+						getEngine: engineOfRequest(() =>
 							stages
 								.track("manifest", () => resolveEngine(request, env, ctx, engineSource))
 								.then((e) => stages.watch(e)),
+						),
 						// Read from the manifest the isolate holds (cached for 60s): nearly always the build that
 						// will answer, and an answer from another one checks the tags (tag-check.ts).
 						tagAliases: () =>

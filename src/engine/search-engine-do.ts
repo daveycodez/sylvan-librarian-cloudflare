@@ -734,13 +734,16 @@ export class SearchEngine extends DurableObject<Env> {
 	 * This object's own share is read in-process, so the whole costs N Durable Object requests, what
 	 * N calls from the Worker cost. Siblings are asked through the method they have always had, so one
 	 * still on the previous code answers too; its share names no build, and the reply then vouches for
-	 * none. Nothing here is retried: the first failure, or CATALOG_COORDINATOR_MS, ends it, the calls
-	 * still waiting for a slot are not sent, and the Worker asks every partition itself.
+	 * none. Nothing here is retried: the first failure, or CATALOG_COORDINATOR_MS from the call's
+	 * arrival (finding the width included), ends it, no call not yet sent is sent any more, and the
+	 * Worker asks every partition itself.
 	 */
 	async catalogTables(): Promise<CatalogReply> {
 		const limiter = new SiblingLimiter(this.siblingLoad);
-		try {
+		const collect = async (): Promise<{ width: number; parts: CatalogPart[] }> => {
 			const { width, manifest } = await this.gatherWidth();
+			// A cold object's width can take a KV read or a load: too late, the Worker is asking already.
+			if (limiter.closed) throw new GatherAbandonedError();
 			// As before a gather's fan-out: a cold object grows its memory before its calls go out.
 			if (manifest) this.reserveOwnStore(manifest, width);
 			const own = parseEngineName(this.label)?.partition;
@@ -755,11 +758,10 @@ export class SearchEngine extends DurableObject<Env> {
 					return sibling.typeAndKeywordCounts();
 				});
 			};
-			const parts = await withDeadline(
-				Promise.all(Array.from({ length: width }, (_, p) => share(p))),
-				CATALOG_COORDINATOR_MS,
-				`${this.label} catalogTables`,
-			);
+			return { width, parts: await Promise.all(Array.from({ length: width }, (_, p) => share(p))) };
+		};
+		try {
+			const { width, parts } = await withDeadline(collect(), CATALOG_COORDINATOR_MS, `${this.label} catalogTables`);
 			const { tables, storeKey } = mergeCatalogParts(parts);
 			return { bytes: encodeCatalogTables(tables), storeKey, partitions: width };
 		} catch (err) {

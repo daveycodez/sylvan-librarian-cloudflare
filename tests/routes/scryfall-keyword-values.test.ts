@@ -5,14 +5,18 @@
 // beside KEYWORD_ABILITY_KEYWORDS in src/routes/scryfall-compat/query-terms.ts.
 
 import { describe, expect, test } from "bun:test";
+import { encodeCatalogTables } from "../../src/engine/catalog-tables";
+import { PartitionedEngine, resetCatalogMemoForTests } from "../../src/engine/partitioned-engine";
 import { catalogKey, encodeCountedArray } from "../../src/engine/reference-kv";
+import { RemoteEngine } from "../../src/engine/remote-engine";
 import { EMPTY_TAG_ALIASES, parseScryfallQueryWithDirectives } from "../../src/parser";
+import { engineOfRequest } from "../../src/routes/request-engine";
 import {
 	type KeywordTables,
 	scryfallTermPolicy,
 	scryfallTermPolicyFor,
 } from "../../src/routes/scryfall-compat/query-terms";
-import { FakeEngine, FakeKV, json, makeCtx, testDispatch } from "./harness";
+import { FakeEngine, FakeKV, FIXTURE_CARDS, json, makeCtx, testDispatch } from "./harness";
 
 const ignored = (echo: string, reason: string) => `Invalid expression “${echo}” was ignored. ${reason}`;
 
@@ -238,6 +242,62 @@ describe("through /cards/search, against the store's own keywords and the mirror
 		expect(await ask(`${q} include:extras`)).toEqual({ reads: ["keywords"], warnings, closed: false });
 		expect(await ask(q, "&include_extras=true")).toEqual({ reads: ["keywords"], warnings, closed: false });
 		expect(await ask("e:lea", "&include_extras=true")).toEqual({ reads: [], warnings: undefined, closed: false });
+	});
+
+	test("tables no cache may keep are read ONCE for the keyword check and the extras gate", async () => {
+		const N = 12;
+		const tables = { types: {}, keywords: { Flying: 2 }, setsWithExtras: ["khm"] };
+		const card = new TextEncoder().encode(JSON.stringify([FIXTURE_CARDS[0]]));
+		for (const storeKey of [null, "card-store-v5-another-build.store"]) {
+			for (const path of ["/cards/search", "/cards/random"]) {
+				resetCatalogMemoForTests();
+				let [coordinated, direct, resolved] = [0, 0, 0];
+				const stub = {
+					catalogTables: async () => {
+						coordinated++;
+						return { bytes: encodeCatalogTables(tables), storeKey, partitions: N };
+					},
+					typeAndKeywordCounts: async () => {
+						direct++;
+						return tables;
+					},
+					fetch: async () => new Response('{"object":"list"}'),
+					randomCardsAsJson: async () => ({ totalCards: 1, cardsBytes: card, rowCount: 1 }),
+				};
+				const manifest = { store_key: "card-store-v5-routed.store", built_at: "1", partition_count: N };
+				const ctx = {
+					...makeCtx({ kv: kv() }),
+					getEngine: engineOfRequest(async () => {
+						resolved++;
+						return new PartitionedEngine(
+							() => new RemoteEngine(stub as never, "wnam"),
+							manifest as never,
+							async () => manifest as never,
+						);
+					}),
+				};
+				const res = await testDispatch(ctx, `${path}?q=${encodeURIComponent("kw:flying e:khm")}`);
+				expect({ path, status: res.status }).toEqual({ path, status: 200 });
+				expect({ path, storeKey, coordinated, direct, resolved }).toEqual({
+					path,
+					storeKey,
+					coordinated: 1,
+					direct: 0,
+					resolved: 1,
+				});
+			}
+		}
+		resetCatalogMemoForTests();
+	});
+
+	test("one engine a request, resolved again only after a failure", async () => {
+		const [first, second] = [engine(), engine()];
+		const answers = [Promise.reject(new Error("KV is down")), Promise.resolve(first), Promise.resolve(second)];
+		const getEngine = engineOfRequest(() => answers.shift() as Promise<FakeEngine>);
+		await expect(getEngine()).rejects.toThrow("KV is down");
+		expect(await Promise.all([getEngine(), getEngine()])).toEqual([first, first]);
+		expect(await getEngine()).toBe(first);
+		expect(answers.length).toBe(1);
 	});
 
 	test("an unknown keyword alone is the 400 carrying the sentence", async () => {

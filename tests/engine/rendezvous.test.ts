@@ -1347,7 +1347,12 @@ describe("one object merges the catalog tables of every partition (catalog-table
 	});
 
 	/** Partition 0's object among eleven siblings; `answer` is what sibling `p` does. */
-	function region(answer: (p: number) => Promise<Part> = async (p) => part(p), loaded = true) {
+	function region(
+		answer: (p: number) => Promise<Part> = async (p) => part(p),
+		loaded = true,
+		/** What a cold object with no record of its own reads the width from. */
+		kvManifest?: () => Promise<string | null>,
+	) {
 		const asked: string[] = [];
 		let open = 0;
 		const seen = { most: 0 };
@@ -1361,6 +1366,7 @@ describe("one object merges the catalog tables of every partition (catalog-table
 			ops: null,
 		};
 		const env = {
+			STORE_KV: { get: kvManifest },
 			SEARCH_ENGINE: {
 				idFromName: (name: string) => name,
 				get: (name: string) => ({
@@ -1377,7 +1383,7 @@ describe("one object merges the catalog tables of every partition (catalog-table
 				}),
 			},
 		};
-		const live = loaded ? null : JSON.stringify(MANIFEST);
+		const live = loaded || kvManifest ? null : JSON.stringify(MANIFEST);
 		const storage = {
 			sql: {
 				exec: (q: string) => ({
@@ -1459,6 +1465,21 @@ describe("one object merges the catalog tables of every partition (catalog-table
 		setCatalogCoordinatorForTests(20);
 		const { engine } = region((p) => (p === 9 ? new Promise<Part>(() => {}) : Promise.resolve(part(p))));
 		await expect(engine.catalogTables()).rejects.toThrow(/did not answer within 20ms/);
+	});
+
+	test("the time covers finding the width: one found too late reserves nothing and asks no sibling", async () => {
+		const read = Promise.withResolvers<string | null>();
+		const { engine, asked, events } = region(undefined, false, () => read.promise);
+		setCatalogCoordinatorForTests(20);
+		await expect(engine.catalogTables()).rejects.toThrow(/did not answer within 20ms/);
+		read.resolve(JSON.stringify(MANIFEST));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect({ asked, events }).toEqual({ asked: [], events: [] });
+		// The same read in time is an ordinary merge, so the width did come from it.
+		setCatalogCoordinatorForTests(2_000);
+		const inTime = region(undefined, false, async () => JSON.stringify(MANIFEST));
+		expect((await inTime.engine.catalogTables()).partitions).toBe(12);
+		expect(inTime.asked.length).toBe(11);
 	});
 });
 
