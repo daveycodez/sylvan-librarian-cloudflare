@@ -1368,7 +1368,9 @@ async function cutPage(
 
 	const legacy = gateReplies(replies, shaping.shape);
 
-	if (accept !== undefined && stillWanted !== undefined && !(await calls.wait(stillWanted()))) {
+	// Asked wherever a reply may be a frame, whichever ask offered it: the keys' own or the rows' beside them.
+	const framed = accept ?? carry?.accept;
+	if (framed !== undefined && stillWanted !== undefined && !(await calls.wait(stillWanted()))) {
 		return { ...NO_PAGE, acquireMs, builtAt, discarded: true };
 	}
 

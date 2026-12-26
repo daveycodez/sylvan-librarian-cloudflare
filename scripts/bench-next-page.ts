@@ -8,8 +8,9 @@
 //   bun build scripts/bench-next-page.ts --target=node --outfile "$LAB/bench.mjs"
 //   node "$LAB/bench.mjs" "$LAB/stores" [query,query,…] [pages]
 //
-// CPU is this thread's, over synchronous work: `siblings` is summed over the eleven, which work at once
-// in production. It says nothing of the network, of workerd, or of memory.
+// Sibling calls leave out the Worker's own call to the coordinator; requests, which are what is billed,
+// count it. CPU is this thread's, over synchronous work: `siblings` is summed over the eleven, which work
+// at once in production. It says nothing of the network, of workerd, or of memory.
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -100,10 +101,12 @@ const cpu = () => {
 /** What an arm's pages came to. */
 const none = () => ({
 	pages: 0,
+	/** Calls to siblings. The Worker's to the coordinator is one more request a page. */
 	calls: 0,
-	saved: 0,
+	/** CPU: the siblings' partitions, the coordinator's own, and the rest of what the coordinator does. */
 	siblings: 0,
-	coordinator: 0,
+	own: 0,
+	gathering: 0,
 	keyBytes: 0,
 	rowBytes: 0,
 	largest: 0,
@@ -124,7 +127,7 @@ class WrongCuts extends PageCuts {
 async function gather(opts: EngineSearchOptions, own: number, cuts: PageCuts | undefined, tally: Tally) {
 	let siblings = 0;
 	let local = 0;
-	let calls = 1;
+	let calls = 0;
 	const clients = engines.map((glue, p): PartitionClient => {
 		const timed = <R>(run: () => R): R => {
 			const at = cpu();
@@ -197,7 +200,8 @@ async function gather(opts: EngineSearchOptions, own: number, cuts: PageCuts | u
 	const at = cpu();
 	const page = await runTwoPhase(clients, opts, shaping, undefined, observer);
 	const body = joinJsonArray(page.slots);
-	tally.coordinator += cpu() - at - siblings - local;
+	tally.gathering += cpu() - at - siblings - local;
+	tally.own += local;
 	tally.siblings += siblings;
 	tally.calls += calls;
 	tally.pages++;
@@ -210,10 +214,11 @@ const totals = Object.fromEntries(arms.map((a) => [a, none()])) as Record<(typeo
 const show = (name: string, t: Tally) => {
 	const per = (n: number) => n / t.pages;
 	console.log(
-		`  ${name.padEnd(11)} calls ${per(t.calls).toFixed(2).padStart(5)}  rows sent ahead ${per(t.sent).toFixed(0).padStart(3)}, ` +
+		`  ${name.padEnd(11)} sibling calls ${per(t.calls).toFixed(2).padStart(5)}, requests ${(per(t.calls) + 1).toFixed(2).padStart(5)}  rows sent ahead ${per(t.sent).toFixed(0).padStart(3)}, ` +
 			`used ${per(t.used).toFixed(0).padStart(3)}  row KB ${(per(t.rowBytes) / 1000).toFixed(0).padStart(4)}  ` +
 			`largest ${(t.largest / 1000).toFixed(0).padStart(2)} KB  CPU ms: siblings ${(per(t.siblings) / 1000).toFixed(2)}, ` +
-			`coordinator ${(per(t.coordinator) / 1000).toFixed(2)}`,
+			`coordinator ${(per(t.own + t.gathering) / 1000).toFixed(2)} (its own partition ${(per(t.own) / 1000).toFixed(2)}, ` +
+			`gathering ${(per(t.gathering) / 1000).toFixed(2)})`,
 	);
 };
 

@@ -1556,8 +1556,9 @@ export class SearchEngine extends DurableObject<Env> {
 		// A call that was hedged around, or given up on, is still out when this has answered, and its keys
 		// come to this isolate. The gather's own room goes back with this answer; this is for those, at
 		// what was asked of each: the replies that came say nothing of the ones that did not.
-		const each = keyBytes(keysAsked(opts, shaping)) + (shaping.carry === undefined ? 0 : carriedBytes(1));
-		asked.charge(ISOLATE_KEYS.hold(asked.out * each));
+		asked.charge(ISOLATE_KEYS.hold(asked.out * keyBytes(keysAsked(opts, shaping))));
+		// The rows beside them on a lease of their own, so that they still count against AHEAD_BUDGET_BYTES.
+		if (shaping.carry) asked.charge(ISOLATE_KEYS.hold(carriedBytes(asked.out), null, true));
 		asked.end();
 		return {
 			calls: settled.map((outcome, i): GroupedKeys => {

@@ -15,9 +15,9 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
-import { ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
+import { AHEAD_BUDGET_BYTES, ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
 import type { RowShaping } from "../../src/engine/gather";
-import { carryRows } from "../../src/engine/next-page";
+import { carriedBytes, carryRows } from "../../src/engine/next-page";
 import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
@@ -2149,9 +2149,17 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 		searchKeys(o: unknown, inline: number, shaping: unknown): Promise<Record<string, unknown>>;
 	};
 
+	interface Region {
+		cold?: boolean;
+		old?: number[];
+		stuck?: number;
+		landing?: Promise<void>;
+		dropped?: number;
+		broken?: boolean;
+	}
 	/** The coordinator and its siblings: `old` ones have never heard of `carry`; `stuck` is late with its
-	 * first answer, `dropped` loses it. */
-	function region({ cold = false, old = [] as number[], stuck = -1, dropped = -1, broken = false } = {}) {
+	 * first answer, until `landing` if given, and `dropped` loses it. */
+	function region({ cold = false, old = [], stuck = -1, landing, dropped = -1, broken = false }: Region = {}) {
 		gatherStore = {
 			ownLoad: Promise.resolve(),
 			loaded: !cold,
@@ -2181,7 +2189,7 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 					setTimeout(() => {
 						clock += 600;
 					}, 3);
-					await new Promise((resolve) => setTimeout(resolve, 40));
+					await (landing ?? new Promise((resolve) => setTimeout(resolve, 40)));
 				}
 				const storeKey = `card-store-v1-7-p${p}.store`;
 				const packed = keys(p, opts);
@@ -2287,6 +2295,32 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 				await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
 			}
 		} finally {
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
+
+	test("a split gather's late rows count as rows sent ahead until they land", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		const { promise: landing, resolve: land } = Promise.withResolvers<void>();
+		try {
+			await region().get("late", LIMIT);
+			resetSiblingMemoryForTests();
+			const { get, seen } = region({ cold: true, stuck: 10, landing });
+			expect(await get("late", 2 * LIMIT)).toMatchObject({ keys: 12, rows: 0, carries: 12 });
+			expect(seen.groups).toBe(1);
+			// The page is out and p10's first call is not back: one sibling's rows are still to come.
+			expect(ISOLATE_KEYS.held).toBeGreaterThan(carriedBytes(1));
+			expect(ISOLATE_KEYS.spare(AHEAD_BUDGET_BYTES)).toBeNull();
+			const rest = ISOLATE_KEYS.spare(AHEAD_BUDGET_BYTES - carriedBytes(1));
+			expect(rest).not.toBeNull();
+			rest?.release();
+			land();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(ISOLATE_KEYS.held).toBe(0);
+		} finally {
+			land();
 			quiet.mockRestore();
 			restoreHedge();
 		}

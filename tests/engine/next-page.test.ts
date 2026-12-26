@@ -280,6 +280,43 @@ describe("a walk through a query", () => {
 		expect(sentBytes).toBeLessThan(sent * 1_000);
 	});
 
+	test("a page nobody wants any more is said to be, before a frame is undone, a cut kept or a row fetched", async () => {
+		const held = corpus(1_000, 7, 4_800);
+		const cuts = new PageCuts();
+		await page(held, cuts, 0);
+		const gather = async (offset: number, wanted: boolean) => {
+			// One sibling sends no rows ahead, so that a page that goes on has some to fetch.
+			const { clients, seen } = region(held, (p) => ({ old: p === 3 }));
+			let undone = 0;
+			let asked = 0;
+			const shaping: GatherShaping = {
+				...shapingWith(cuts),
+				decodeLz4: (frame) => {
+					undone++;
+					return decode(frame);
+				},
+				stillWanted: async () => {
+					asked++;
+					return wanted;
+				},
+			};
+			const got = await runTwoPhase(clients, { ...OPTS, offset }, shaping, noSleep, null, new KeyBudget());
+			return {
+				undone,
+				asked,
+				carried: seen.carried,
+				fetches: seen.rows,
+				discarded: got.discarded,
+				rows: got.slots.length,
+			};
+		};
+		const dropped = { undone: 0, asked: 1, carried: N - 2, fetches: 0, discarded: true as const, rows: 0 };
+		expect(await gather(LIMIT, false)).toEqual(dropped);
+		expect(cuts.find({ ...OPTS, offset: 2 * LIMIT }, [...Array(N).keys()])).toBeUndefined();
+		expect(await gather(LIMIT, true)).toMatchObject({ undone: N - 2, asked: 1, fetches: 1, rows: LIMIT });
+		expect(cuts.find({ ...OPTS, offset: 2 * LIMIT }, [...Array(N).keys()])).toBeDefined();
+	});
+
 	test("no row on the page keeps the section it came in", async () => {
 		const held = corpus(1_000, 8, 480);
 		const cuts = new PageCuts();

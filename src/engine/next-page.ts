@@ -62,8 +62,8 @@ export const carriedBytes = (siblings: number): number => siblings * CARRY_MAX_B
 /**
  * How far over the mean share to ask, in standard deviations. A partition's share of a page is
  * Binomial(rows, 1/N), as in inlineRowBudget. Measured over 356 later pages of a real store at twelve
- * partitions (scripts/bench-next-page.ts), against 22.4 calls a page without: 2 sigmas 13.1, 3 sigmas
- * 12.5 for about the same CPU, 4 sigmas 12.3 for some 2 ms more of the siblings' between them.
+ * partitions (scripts/bench-next-page.ts), against 21.4 sibling calls a page without: 2 sigmas 12.1,
+ * 3 sigmas 11.5 for about the same CPU, 4 sigmas 11.3 for some 2 ms more of the siblings' between them.
  */
 export const CARRY_SLACK_SIGMAS = 3;
 
