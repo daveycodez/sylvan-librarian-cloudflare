@@ -132,9 +132,10 @@ function maskOf(hex: string, limit: number): number {
 }
 
 /**
- * A blob, for one modulus. A slug is looked up in the TEXT, which is already sorted into one line per
- * slug: a search asks about one tag, usually in a fresh isolate, and splitting 4,614 lines into a Map
- * for it was a third of that first search's instructions, on a request with 10ms of CPU.
+ * A blob, for one modulus. A slug is looked up in the TEXT by binary search, its lines being sorted:
+ * a search usually asks about one tag in a fresh isolate, and splitting 4,614 lines into a Map for it
+ * was a third of that first search's instructions, on a request with 10ms of CPU. Not by `indexOf`
+ * from the top either: a query can hold hundreds of tags, and each would scan the blob again.
  */
 export class OracleTagPartitions {
 	private constructor(
@@ -146,17 +147,36 @@ export class OracleTagPartitions {
 	) {}
 
 	/**
+	 * What follows the tab on `slug`'s line, or null when no line is the slug's. By halves of the text:
+	 * the middle of what is left falls in some line, and that line's slug says which half to keep. The
+	 * comparison is the encoder's sort (UTF-16 code units), and `slugs` checks the order it needs.
+	 */
+	private maskTextOf(slug: string): string | null {
+		// Both are where a line starts, or for `end` the text's end; the lines between are still possible.
+		let start = this.linesAt + 1;
+		let end = this.text.length;
+		while (start < end) {
+			const lineAt = this.text.lastIndexOf("\n", ((start + end) >>> 1) - 1) + 1;
+			const lineEnd = this.text.indexOf("\n", lineAt);
+			const line = this.text.slice(lineAt, lineEnd);
+			const tab = line.indexOf("\t");
+			const at = tab === -1 ? line : line.slice(0, tab);
+			if (at === slug) return line.slice(at.length + 1);
+			if (at < slug) start = lineEnd + 1;
+			else end = lineAt;
+		}
+		return null;
+	}
+
+	/**
 	 * The partitions holding a card that carries `slug`, ascending — EMPTY for a slug no card of the
 	 * build carries, which is a query term no row of any partition matches. A line whose mask cannot be
 	 * read names every partition, which is what a search without the blob asks.
 	 */
 	partitionsOf(slug: string): number[] {
-		// The slug is a client's: with a tab or a line break in it, it could match across lines.
-		if (!spellable(slug)) return [];
-		const at = this.text.indexOf(`\n${slug}\t`, this.linesAt);
-		if (at === -1) return [];
-		const hexAt = at + slug.length + 2;
-		const mask = maskOf(this.text.slice(hexAt, this.text.indexOf("\n", hexAt)), 2 ** this.partitionCount);
+		const hex = this.maskTextOf(slug);
+		if (hex === null) return [];
+		const mask = maskOf(hex, 2 ** this.partitionCount);
 		const out: number[] = [];
 		let rest = Number.isNaN(mask) ? 2 ** this.partitionCount - 1 : mask;
 		for (let p = 0; p < this.partitionCount && rest > 0; p++) {

@@ -133,7 +133,53 @@ describe("the reader", () => {
 		const lines = [...written].flatMap(([slug, at]) => at.map((p) => `${p}\t${slug}\n`)).join("");
 		const tags = OracleTagPartitions.parse(encodeOracleTagPartitions([enc.encode(lines)], 12, HASH), expectN(12));
 		expect(tags.slugs()).toEqual([...written.keys()].sort());
-		for (const [slug, at] of written) expect(tags.partitionsOf(slug)).toEqual(at);
+		for (const [slug, at] of written) {
+			expect(tags.partitionsOf(slug)).toEqual(at);
+			// Its neighbours in the sort, and what sorts before every line or after them all.
+			for (const absent of [`${slug}!`, `${slug}~`, slug.slice(0, -1), "!", "~"]) {
+				if (!written.has(absent)) expect(tags.partitionsOf(absent)).toEqual([]);
+			}
+		}
+	});
+
+	test("a lookup passes over a few lines, not the blob, however many a query makes", () => {
+		const slugs = Array.from({ length: 4_600 }, (_, i) => `synergy-tag-${String(i).padStart(5, "0")}`);
+		const lines = slugs.map((slug, i) => `${i % 12}\t${slug}\n`).join("");
+		const blob = encodeOracleTagPartitions([enc.encode(lines)], 12, HASH);
+		const tags = OracleTagPartitions.parse(blob, expectN(12));
+		const { indexOf, lastIndexOf } = String.prototype;
+		let passed = 0;
+		String.prototype.indexOf = function (this: string, wanted: string, from = 0) {
+			const at = indexOf.call(this, wanted, from);
+			passed += (at === -1 ? this.length : at) - from;
+			return at;
+		};
+		String.prototype.lastIndexOf = function (this: string, wanted: string, from = this.length) {
+			const at = lastIndexOf.call(this, wanted, from);
+			passed += from - at;
+			return at;
+		};
+		const most: number[] = [];
+		try {
+			for (const slug of [slugs[0] as string, slugs[4_599] as string, "synergy-tag-02300x", "zzz", "aaa"]) {
+				passed = 0;
+				tags.partitionsOf(slug);
+				most.push(passed);
+			}
+		} finally {
+			Object.assign(String.prototype, { indexOf, lastIndexOf });
+		}
+		expect(Math.min(...most)).toBeGreaterThan(0);
+		expect(Math.max(...most)).toBeLessThan(blob.byteLength / 50);
+	});
+
+	test("slugs outside ASCII are found where the encoder's sort put them", () => {
+		const slugs = ["a", "z", "é", "ézé", "\uffee", "\u{1f409}", "\u{1f409}-2"];
+		const lines = slugs.map((slug, p) => `${p}\t${slug}\n`).join("");
+		const tags = OracleTagPartitions.parse(encodeOracleTagPartitions([enc.encode(lines)], 12, HASH), expectN(12));
+		slugs.forEach((slug, p) => {
+			expect(tags.partitionsOf(slug)).toEqual([p]);
+		});
 	});
 });
 
