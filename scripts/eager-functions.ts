@@ -26,7 +26,7 @@ import {
 	routingFilterKey,
 } from "../src/engine/store-kv";
 import { tagAliasesKey } from "../src/engine/tag-aliases";
-import { bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT, topLevelFunctions } from "./build-worker";
+import { bundledFunctions, bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT } from "./build-worker";
 
 const SHARE = 0.5;
 
@@ -120,7 +120,7 @@ async function remake(share: number): Promise<void> {
 	const dir = mkdtempSync(join(tmpdir(), "eager-functions-"));
 	try {
 		const bundleFile = join(dir, "worker.mjs");
-		const bundle = await bundleWorker(bundleFile);
+		const { code: bundle } = await bundleWorker();
 		writeFileSync(bundleFile, bundle);
 		writeFileSync(join(dir, "kv.json"), JSON.stringify(await syntheticStore()));
 		const probe = spawnSync(
@@ -142,11 +142,12 @@ async function remake(share: number): Promise<void> {
 		const list: FunctionList = {};
 		let count = 0;
 		let bytes = 0;
-		for (const f of topLevelFunctions(bundle)) {
+		for (const f of bundledFunctions(bundle)) {
 			if (!f.module.startsWith("src/") || (searches.get(f.end) ?? 0) < share * FIRST_SEARCHES.length) continue;
 			// esbuild numbers a name two modules share; the list keeps the name the source spells.
-			const name = f.name.replace(/\d+$/, (n) => (sourceDeclares(f.module, f.name) ? n : ""));
-			list[f.module] = [...(list[f.module] ?? []), name];
+			const spelled = f.owner ?? f.name;
+			const name = spelled.replace(/\d+$/, (n) => (sourceDeclares(f.module, spelled) ? n : ""));
+			list[f.module] = [...(list[f.module] ?? []), f.owner ? `${name}.${f.name}` : name];
 			count++;
 			bytes += f.end - f.start;
 		}
@@ -164,7 +165,7 @@ async function remake(share: number): Promise<void> {
 }
 
 function sourceDeclares(module: string, name: string): boolean {
-	return new RegExp(`function\\*?\\s+${name}\\b`).test(readFileSync(join(ROOT, module), "utf8"));
+	return new RegExp(`(?:function\\*?|class)\\s+${name}\\b`).test(readFileSync(join(ROOT, module), "utf8"));
 }
 
 if (import.meta.main) await remake(shareOf(process.argv.slice(2)));

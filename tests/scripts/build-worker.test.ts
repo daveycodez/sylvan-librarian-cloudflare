@@ -1,27 +1,31 @@
 // scripts/build-worker.ts reprints the deployed bundle so that V8 compiles a listed function when the
 // script loads. What must hold: every listed function is still there to be reprinted, the bundle is
-// otherwise untouched, and the parentheses that make V8 do it survive wrangler's own esbuild pass.
+// otherwise untouched, a method means what it meant in its class, and the parentheses that make V8
+// do it are in the file wrangler uploads.
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import {
+	type BundledFunction,
+	bundledFunctions,
 	bundleWorker,
 	compileEagerly,
-	esbuild,
+	DEFINE_METHODS,
 	type FunctionList,
 	functionNamed,
 	ROOT,
 	readEagerFunctions,
-	topLevelFunctions,
+	stripWhitespace,
 } from "../../scripts/build-worker";
 
-const bundle = await bundleWorker();
+const { code: bundle, files } = await bundleWorker();
 const list = readEagerFunctions();
 const built = compileEagerly(bundle, list);
-const functions = topLevelFunctions(bundle);
 const EAGER_RE = /^var [\w$]+ = \((?:async )?function\*? ?[\w$]+\(/gm;
+const EAGER_METHOD_RE = /^[\w$]+: \((?:async )?function\*? \(/gm;
+const uploaded = await stripWhitespace(built.code);
 
 function config(name: string): Record<string, unknown> {
 	return ts.parseConfigFileTextToJson(name, readFileSync(join(ROOT, name), "utf8")).config;
@@ -37,31 +41,73 @@ describe("the deployed bundle", () => {
 	});
 
 	test("differs from the plain one only in where, and how, those functions are written", () => {
-		const chosen = new Set(
-			Object.entries(list).flatMap(([module, names]) => {
+		// Put back by hand what compileEagerly moved, last one first, and it is the plain bundle again.
+		const functions = bundledFunctions(bundle);
+		const chosen = Object.entries(list)
+			.flatMap(([module, names]) => {
 				const candidates = functions.filter((f) => f.module === module);
-				return names.map((name) => functionNamed(candidates, name)?.start);
-			}),
-		);
-		let head = "";
-		let rest = bundle;
-		for (const f of functions.toReversed()) {
-			if (!chosen.has(f.start)) continue;
-			head = `var ${f.name} = (${bundle.slice(f.start, f.end)});\n${head}`;
-			rest = rest.slice(0, f.start) + rest.slice(f.end);
+				return names.map((name) => functionNamed(candidates, name));
+			})
+			.filter((f): f is BundledFunction => f !== undefined)
+			.sort((a, b) => a.start - b.start);
+		let left = bundle;
+		for (const f of chosen.toReversed()) left = left.slice(0, f.start) + left.slice(f.end);
+		let code = built.code;
+		for (const f of chosen) {
+			const text = bundle.slice(f.start, f.end);
+			const moved =
+				f.owner === undefined
+					? `var ${f.name} = (${text});\n`
+					: `${f.name}: (${text.replace(/^(async )?(\*?)\s*[\w$]+/, "$1function$2 ")})`;
+			expect(code.split(moved).length).toBe(2);
+			code = code.replace(moved, () => "");
 		}
-		expect(built.code === head + rest).toBe(true);
+		code = code.replace(/^var __defineMethods = [\s\S]*?^\}\);\n/m, "");
+		code = code.replace(/\n {2}static \{\n {4}__defineMethods\(this\.prototype, \{\n[,\n]*\n {4}\}\);\n {2}\}/g, "");
+		expect(code === left).toBe(true);
 	});
 
-	test("keeps the parentheses when wrangler's esbuild prints it again", async () => {
-		const { code } = await esbuild().transform(built.code, { format: "esm", target: "es2024" });
-		expect(code.match(EAGER_RE)?.length).toBe(built.count);
+	test("compiles both kinds: top-level functions, and methods of the parser, its nodes and the engine", () => {
+		expect(built.code.match(EAGER_RE)?.length).toBe(
+			Object.values(list)
+				.flat()
+				.filter((f) => !f.includes(".")).length + 1,
+		);
+		const methods = Object.values(list)
+			.flat()
+			.filter((f) => f.includes("."));
+		expect(built.code.match(EAGER_METHOD_RE)?.length).toBe(methods.length);
+		expect(new Set(methods.map((m) => m.split(".")[0]))).toContain("Parser");
+		expect(methods.length).toBeGreaterThan(25);
+	});
+
+	test("keeps the parentheses and the names, loses the indentation, and is one module", () => {
+		const eager = uploaded.match(/[=:]\((?:async )?function\b/g)?.length ?? 0;
+		expect(eager).toBeGreaterThanOrEqual(built.count + 1);
+		expect(uploaded.length).toBeLessThan(built.code.length * 0.75);
+		for (const name of ["parseScryfallQueryAst", "RemoteEngine", "pinnedOrGatheredOnce"])
+			expect(uploaded).toContain(name);
+		// Not a single line: a trace's line number has to lead somewhere.
+		expect(uploaded.split("\n").length).toBeGreaterThan(1000);
+		expect([...uploaded.matchAll(/\bfrom"([^"]+)"/g)].map((m) => m[1]).sort()).toEqual([
+			"./assets.gen.txt",
+			"./sylvan_engine_wasm_bg.wasm",
+			"./sylvan_wasm_import.wasm",
+			...Array(uploaded.match(/\bfrom"cloudflare:workers"/g)?.length ?? 0).fill("cloudflare:workers"),
+		]);
+		expect([...files.keys()].sort()).toEqual([
+			"assets.gen.txt",
+			"sylvan_engine_wasm_bg.wasm",
+			"sylvan_wasm_import.wasm",
+		]);
 	});
 
 	test("is what wrangler deploys, and `bun dev` bundles the source by itself", () => {
 		const deployed = config("wrangler.jsonc");
 		expect(deployed.main).toBe(".worker/index.js");
 		expect(deployed.build).toEqual({ command: "bun scripts/build-worker.ts" });
+		// Otherwise wrangler prints it again, with the indentation back.
+		expect(deployed.no_bundle).toBe(true);
 		const dev = config("wrangler.dev.jsonc");
 		expect(dev.main).toBe("src/index.ts");
 		expect(dev.build).toBeUndefined();
@@ -135,5 +181,176 @@ globalThis.__built = { early, twice, twice2, later, steps, left };
 
 	test("an empty list leaves the bundle as it was", () => {
 		expect(compileEagerly(SOURCE, {}).code).toBe(SOURCE);
+	});
+});
+
+describe("a class's methods", () => {
+	const SOURCE = `// src/c.ts
+function twice(n) {
+  return n * 2;
+}
+var Base = class {
+  greet() {
+    return "base";
+  }
+  shout() {
+    return this.greet() + "!";
+  }
+};
+var Thing = class _Thing extends Base {
+  static made = _Thing.of(3).twice(2);
+  static of(n) {
+    return new _Thing(n);
+  }
+  #n;
+  constructor(n) {
+    super();
+    this.#n = n;
+  }
+  get n() {
+    return this.#n;
+  }
+  twice(times = 1) {
+    return times < 1 ? this.#n : twice(this.twice(times - 1));
+  }
+  async later(...more) {
+    await null;
+    return [this.#n, ...more, arguments.length];
+  }
+  *steps() {
+    yield this.#n;
+    yield* [_Thing.of(9).n];
+  }
+  async *slowSteps() {
+    yield this.#n;
+  }
+  greet() {
+    return super.greet() + this.#n;
+  }
+  target() {
+    return new.target;
+  }
+  again() {
+    return 1;
+  }
+  again() {
+    return 2;
+  }
+  ["computed"]() {
+    return 3;
+  }
+  #hidden() {
+    return 4;
+  }
+  fail() {
+    throw new Error("from fail");
+  }
+};
+var Runtime = class {
+  fetch() {
+    return 5;
+  }
+};
+globalThis.__built = { Base, Thing, Runtime };
+export {
+  Runtime as default
+};
+`;
+	const MOVED = [
+		"Base.greet",
+		"Base.shout",
+		"Thing.fail",
+		"Thing.later",
+		"Thing.slowSteps",
+		"Thing.steps",
+		"Thing.twice",
+	];
+	const { code, missing, count } = compileEagerly(SOURCE, { "src/c.ts": ["twice", ...MOVED] });
+
+	// biome-ignore lint/suspicious/noExplicitAny: classes made of the text above
+	const load = (text: string): Record<string, any> => {
+		new Function(text.replace(/export\s*\{[^}]*\};?/, ""))();
+		const g = globalThis as { __built?: Record<string, unknown> };
+		const { __built } = g;
+		delete g.__built;
+		return __built as Record<string, unknown>;
+	};
+	const thrown = (f: () => unknown) => {
+		try {
+			return f();
+		} catch (err) {
+			return (err as Error).constructor.name;
+		}
+	};
+	const describeThing = async (text: string) => {
+		const { Base, Thing } = load(text);
+		const thing = new Thing(3);
+		const slow: unknown[] = [];
+		for await (const step of thing.slowSteps()) slow.push(step);
+		const shape = (c: { prototype: object }) =>
+			Object.fromEntries(
+				Object.entries(Object.getOwnPropertyDescriptors(c.prototype))
+					.map(([key, d]) => [key, { ...d, value: d.value?.name, length: d.value?.length, get: typeof d.get }] as const)
+					.sort(([a], [b]) => (a < b ? -1 : 1)),
+			);
+		const { greet, shout } = Base.prototype;
+		let trace = "";
+		try {
+			thing.fail();
+		} catch (err) {
+			trace = (err as Error).stack ?? "";
+		}
+		return {
+			made: Thing.made,
+			calls: [thing.twice(), thing.twice(2), thing.shout(), new Base().shout(), thing.again(), thing.computed()],
+			later: await thing.later("a", "b"),
+			rejects: await Thing.prototype.later.call({}).then(
+				() => "resolved",
+				(err: Error) => err.constructor.name,
+			),
+			steps: [...thing.steps()],
+			slow,
+			enumerable: Object.keys(thing).concat(Object.keys(Thing.prototype)),
+			shapes: [shape(Base), shape(Thing)],
+			detached: greet(),
+			strict: thrown(shout),
+			traced: /\bfail\b/.test(trace.split("\n").slice(0, 2).join("\n")),
+		};
+	};
+
+	test("mean the same as function expressions: this, private names, async, generators, descriptors, names", async () => {
+		expect(missing).toEqual([]);
+		expect(count).toBe(8);
+		expect(code.match(EAGER_METHOD_RE)?.length).toBe(MOVED.length);
+		const before = await describeThing(`"use strict";${SOURCE}`);
+		expect(before.calls).toEqual([6, 12, "base3!", "base!", 2, 3]);
+		expect(before.made).toBe(12);
+		expect(before.traced).toBe(true);
+		expect(await describeThing(`"use strict";${code}`)).toEqual(before);
+		expect(await describeThing(`"use strict";${await stripWhitespace(code)}`)).toEqual(before);
+	});
+
+	test("one that only a method can be, or that the runtime calls, is refused and left where it was", () => {
+		const refused = ["greet", "target", "again", "computed", "hidden", "n", "of", "constructor", "gone"].map(
+			(m) => `Thing.${m}`,
+		);
+		const only = compileEagerly(SOURCE, { "src/c.ts": [...refused, "Runtime.fetch", "Nothing.fail", "Thing"] });
+		expect(only.count).toBe(0);
+		expect(only.missing.length).toBe(refused.length + 3);
+		expect(only.code).toBe(SOURCE);
+	});
+
+	test("a class esbuild numbered is found by the name its source gives it", () => {
+		const source = "// src/d.ts\nvar Kept2 = class {\n  m() {\n    return 1;\n  }\n};\n";
+		expect(compileEagerly(source, { "src/d.ts": ["Kept.m"] }).missing).toEqual([]);
+		// Two could be meant, so neither is.
+		const two = source + source.slice(12).replace("Kept2", "Kept3");
+		expect(compileEagerly(two, { "src/d.ts": ["Kept.m"] }).missing).toEqual(["src/d.ts: Kept.m"]);
+	});
+
+	test("a bundle that already has the helper's name stops the build", () => {
+		expect(() => compileEagerly(`${SOURCE}var ${DEFINE_METHODS} = 1;\n`, { "src/c.ts": ["Base.greet"] })).toThrow(
+			DEFINE_METHODS,
+		);
 	});
 });
