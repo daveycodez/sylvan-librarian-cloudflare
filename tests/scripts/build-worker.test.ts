@@ -365,6 +365,7 @@ describe("a method whose name something else also decides", () => {
 			write: false,
 			format: "esm",
 			target: "es2024",
+			external: ["cloudflare:*"],
 			logLevel: "error", // it warns of the duplicates these are about
 		});
 		return (outputFiles[0] as { text: string }).text;
@@ -442,6 +443,40 @@ describe("a method whose name something else also decides", () => {
 		// Asked for by its own name, C2 is moved.
 		const { missing, count } = compileEagerly(await bundleOf(`class C {}\n${other}`), { "src/e.js": ["C2.m"] });
 		expect({ missing, count }).toEqual({ missing: [], count: 1 });
+	});
+
+	test("nor does a name bound any other way: destructured, imported, or a var in a block", async () => {
+		for (const bind of [
+			(name: string, value: string) => `const { ${name} } = { ${name}: ${value} };`,
+			(name: string, value: string) => `const { a: [, { b: ${name} = 1 }] } = { a: [0, { b: ${value} }] };`,
+			(name: string, value: string) => `const [...${name}] = [${value}];`,
+			(name: string, value: string) => `{ var ${name} = ${value}; }`,
+			(name: string, value: string) => `for (var ${name} of [${value}]) globalThis.__last = ${name};`,
+			(name: string) => `import { ${name} } from "cloudflare:workers";`,
+			(name: string) => `import { other as ${name} } from "cloudflare:workers";`,
+			(name: string) => `import ${name} from "cloudflare:workers";`,
+			(name: string) => `import * as ${name} from "cloudflare:workers";`,
+		]) {
+			for (const [name, value, entry, beside] of [
+				["C", "class { m() {} }", "C.m", "class C2 { m() {} }"],
+				["f", "() => {}", "f", "function f2() {}"],
+			] as const) {
+				const text = `${bind(name, value)}\n${beside}\nglobalThis.__made = [${name}, ${name}2];`;
+				const plain = await bundleOf(text);
+				const { code, missing, count } = compileEagerly(plain, { "src/e.js": [entry] });
+				expect({ text, code, missing, count }).toEqual({
+					text,
+					code: plain,
+					missing: [`src/e.js: ${entry}`],
+					count: 0,
+				});
+			}
+		}
+		// A name inside a function is not the module's, and stops nothing.
+		const inside = await bundleOf(
+			"function g() { const { f } = {}; return f; }\nfunction f2() {}\nglobalThis.__made = [g, f2];",
+		);
+		expect(compileEagerly(inside, { "src/e.js": ["f"] }).missing).toEqual([]);
 	});
 
 	test("nor does a function that cannot be moved, or a class the bundle exports", () => {

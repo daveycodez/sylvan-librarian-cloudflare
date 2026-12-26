@@ -148,12 +148,27 @@ export function bundledModules(bundle: string): Map<string, BundledModule> {
 	return found;
 }
 
+/**
+ * Every name a statement binds outside the functions and classes in it: declared, destructured,
+ * imported, or a `var` in a block. A block's own `let` is taken too, which can only leave a function
+ * where it is and say so.
+ */
 function declaredNames(statement: ts.Statement): string[] {
-	if (ts.isVariableStatement(statement)) {
-		return statement.declarationList.declarations.flatMap(({ name }) => (ts.isIdentifier(name) ? [name.text] : []));
-	}
-	const declares = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement);
-	return declares && statement.name ? [statement.name.text] : [];
+	const names: string[] = [];
+	const visit = (node: ts.Node): void => {
+		const binds =
+			ts.isVariableDeclaration(node) ||
+			ts.isBindingElement(node) ||
+			ts.isFunctionDeclaration(node) ||
+			ts.isClassDeclaration(node) ||
+			ts.isImportClause(node) ||
+			ts.isImportSpecifier(node) ||
+			ts.isNamespaceImport(node);
+		if (binds && node.name && ts.isIdentifier(node.name)) names.push(node.name.text);
+		if (!ts.isFunctionLike(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
+	};
+	visit(statement);
+	return names;
 }
 
 /** `export class C`, `export default class C`, `export const C = class`, `export function f`. */
