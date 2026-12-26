@@ -334,15 +334,22 @@ deployed bundle is not `src/index.ts` as wrangler would bundle it:
 [`scripts/build-worker.ts`](scripts/build-worker.ts), which wrangler runs before every
 deploy, writes the functions listed in `scripts/eager-functions.json` in the form V8
 compiles while it loads the script. The list is what at least half of a set of
-representative first searches run; `bun scripts/eager-functions.ts` remakes it (it
-needs Node), and a test fails when a listed function is no longer in the bundle.
-`bun dev` does without all this.
+representative first searches run, methods of the parser, its nodes and the engine
+client included; `bun scripts/eager-functions.ts` remakes it (it needs Node), and a
+test fails when a listed function is no longer in the bundle, or no longer in a form
+that can be rewritten without changing what it means. `bun dev` does without all this.
+
+The script also takes the indentation out, and `no_bundle` in
+[wrangler.jsonc](wrangler.jsonc) uploads its output as it is, because wrangler's own
+pass would put the indentation back. Function names stay, and so do line breaks about
+every 200 characters: the logs carry stack traces. (wrangler's `minify` takes another
+~18M off isolate start by renaming everything, and next to nothing off a search.)
 
 That moves work into isolate start, which every isolate pays, Durable Objects
-included. It was paid for by module-scope tables that no longer get built
-(`src/once.ts`, `expansionOf` in `src/parser/rewrite.ts`). Local workerd, a fresh
-process per sample, medians of 7–21, millions of instructions with this machine's CPU
-time beside them:
+included. For the top-level functions it was paid for by module-scope tables that no
+longer get built (`src/once.ts`, `expansionOf` in `src/parser/rewrite.ts`). Local
+workerd, a fresh process per sample, medians of 7–21, millions of instructions with
+this machine's CPU time beside them:
 
 | | before | after |
 |---|---:|---:|
@@ -353,6 +360,24 @@ time beside them:
 | first `otag:ramp` | 68.8 (10.3ms) | 53.0 (8.7ms) |
 | first `is:fetchland` | 73.5 (10.8ms) | 57.4 (8.9ms) |
 | searches two to five of an isolate, together | 39.4 | 35.6 |
+
+The methods, and the indentation that paid for them, came after (2026-12-26, the files
+a dry run writes, stub engines, medians of 15; its figures are not comparable with the
+table above, whose bundles were older and measured otherwise):
+
+| | before | methods only | whitespace only | both, as deployed |
+|---|---:|---:|---:|---:|
+| isolate start | 518 | 522 | 493 | 495 |
+| first `lightning bolt` | 29.3 (5.3ms) | 24.7 | 29.1 | 24.7 (4.8ms) |
+| first `t:goblin c:r` | 33.1 (5.5ms) | 28.5 | 32.7 | 28.2 (5.2ms) |
+| first `!"Lightning Bolt"` | 30.7 (5.8ms) | 28.1 | 30.4 | 28.0 (5.5ms) |
+| first `otag:ramp` | 49.0 (7.9ms) | 44.3 | 48.9 | 44.1 (7.4ms) |
+| first `is:fetchland` | 53.8 (8.3ms) | 49.6 | 53.4 | 48.8 (7.8ms) |
+| fourth search of an isolate | 11.7 | 11.6 | 11.8 | 11.5 |
+| process memory after a first `lightning bolt` | 84 MB | 84 MB | 81 MB | 77 MB |
+
+With `--min-semi-space-size=16` the first searches keep the same gain (9–16% fewer
+instructions) and isolate start goes from 514 to 491.
 
 Production spends about twice the CPU time this machine does on a cold search, so
 **expect cold searches to stay over 10ms there, by less**. What the change does in
@@ -402,7 +427,9 @@ What reaches startup is what the isolate must *load*, and only that. Measured, e
 as its own uploaded version: minifying (212KB→118KB of JS), dropping the import
 pipeline (56KB of JS plus its 1.1MB wasm) and dropping the 1.4MB engine wasm
 all reported the same 10ms — one of them 12ms, which puts the metric's noise at
-±2ms. Do not spend effort on any of those. (The engine wasm has since grown to
+±2ms. Do not spend effort on any of those. (Taking the whitespace out, above, is worth
+4–5% of isolate start in local workerd, which loads the script from its text; expect
+nothing of it here.) (The engine wasm has since grown to
 ~1.55MB with upstream's bitmap-materialize arms; the sizes above are the ones
 that were measured, and the conclusion is that this axis does not move startup.
 Re-measured on disk 2026-08-16: the engine wasm is 2,120,635 bytes and the

@@ -16,6 +16,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { parseArgs } from "node:util";
+import ts from "typescript";
 import { encodeOracleTagPartitions, oracleTagsKey } from "../src/engine/oracle-tag-partitions";
 import { buildRoutingFilter, nameKey, scryfallIdKey } from "../src/engine/routing-filter";
 import {
@@ -26,7 +27,7 @@ import {
 	routingFilterKey,
 } from "../src/engine/store-kv";
 import { tagAliasesKey } from "../src/engine/tag-aliases";
-import { bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT, topLevelFunctions } from "./build-worker";
+import { bundledModules, bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT } from "./build-worker";
 
 const SHARE = 0.5;
 
@@ -120,7 +121,7 @@ async function remake(share: number): Promise<void> {
 	const dir = mkdtempSync(join(tmpdir(), "eager-functions-"));
 	try {
 		const bundleFile = join(dir, "worker.mjs");
-		const bundle = await bundleWorker(bundleFile);
+		const { code: bundle } = await bundleWorker();
 		writeFileSync(bundleFile, bundle);
 		writeFileSync(join(dir, "kv.json"), JSON.stringify(await syntheticStore()));
 		const probe = spawnSync(
@@ -142,11 +143,12 @@ async function remake(share: number): Promise<void> {
 		const list: FunctionList = {};
 		let count = 0;
 		let bytes = 0;
-		for (const f of topLevelFunctions(bundle)) {
+		for (const f of [...bundledModules(bundle).values()].flatMap((module) => module.functions)) {
 			if (!f.module.startsWith("src/") || (searches.get(f.end) ?? 0) < share * FIRST_SEARCHES.length) continue;
 			// esbuild numbers a name two modules share; the list keeps the name the source spells.
-			const name = f.name.replace(/\d+$/, (n) => (sourceDeclares(f.module, f.name) ? n : ""));
-			list[f.module] = [...(list[f.module] ?? []), name];
+			const spelled = f.owner ?? f.name;
+			const name = spelled.replace(/\d+$/, (n) => (sourceNames(f.module).has(spelled) ? n : ""));
+			list[f.module] = [...(list[f.module] ?? []), f.owner ? `${name}.${f.name}` : name];
 			count++;
 			bytes += f.end - f.start;
 		}
@@ -163,8 +165,21 @@ async function remake(share: number): Promise<void> {
 	}
 }
 
-function sourceDeclares(module: string, name: string): boolean {
-	return new RegExp(`function\\*?\\s+${name}\\b`).test(readFileSync(join(ROOT, module), "utf8"));
+/**
+ * The functions and classes a source file has at its top level, by the name the module knows them by:
+ * `C2` for `const C2 = class C {}`, whose `C` only the class itself can say.
+ */
+export function sourceNames(module: string, text = readFileSync(join(ROOT, module), "utf8")): Set<string> {
+	const names = new Set<string>();
+	for (const statement of ts.createSourceFile(module, text, ts.ScriptTarget.Latest).statements) {
+		if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+			if (statement.name) names.add(statement.name.text);
+		} else if (ts.isVariableStatement(statement)) {
+			for (const { name, initializer } of statement.declarationList.declarations)
+				if (ts.isIdentifier(name) && initializer && ts.isClassExpression(initializer)) names.add(name.text);
+		}
+	}
+	return names;
 }
 
 if (import.meta.main) await remake(shareOf(process.argv.slice(2)));

@@ -5,7 +5,13 @@
 	// compiled once, when the script loads, instead of being parsed again inside that request. wrangler
 	// runs the command before every deploy, dry run and version upload. `wrangler dev` takes
 	// wrangler.dev.jsonc, which names src/index.ts itself.
+	//
+	// `no_bundle` uploads that directory as it is. A second pass of wrangler's would only put back the
+	// whitespace the script takes out; its own `minify` would also rename every function, and the logs
+	// carry stack traces. So `alias` and `keep_names` below are read by nothing here: they are what
+	// the script does itself, kept for a deploy that has to go back to wrangler's bundling.
 	"main": ".worker/index.js",
+	"no_bundle": true,
 	"build": { "command": "bun scripts/build-worker.ts" },
 	"compatibility_date": "2026-08-01",
 	// No compatibility flags, and that is a MEASURED choice (2026-09-09, three
@@ -195,11 +201,12 @@
 		"sylvan-engine-wasm": "./src/engine/wasm-shim.ts"
 	},
 
-	// Bundle the wasm engine + wasm import module and the vendored upstream
-	// static assets.
+	// The wasm engine, the wasm import module and the vendored upstream static assets, which
+	// build-worker.ts puts beside the bundle. No fallthrough: wrangler's default rules match the same
+	// files, and it warns about each one twice.
 	"rules": [
-		{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true },
-		{ "type": "Text", "globs": ["**/*.css", "**/*.html", "**/*.txt"], "fallthrough": true },
-		{ "type": "Data", "globs": ["**/*.ico", "**/*.webp"], "fallthrough": true }
+		{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false },
+		{ "type": "Text", "globs": ["**/*.css", "**/*.html", "**/*.txt"], "fallthrough": false },
+		{ "type": "Data", "globs": ["**/*.ico", "**/*.webp"], "fallthrough": false }
 	]
 }
