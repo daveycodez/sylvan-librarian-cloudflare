@@ -15,6 +15,7 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
+import { sampleKeys } from "../../src/engine/deep-page";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
@@ -1800,6 +1801,172 @@ describe("a full gather keeps at most six sibling calls outstanding (x44)", () =
 		expect(seen.peak).toBe(12);
 		expect(new TextDecoder().decode(a.cardsBytes)).toBe(WHOLE_PAGE);
 		expect(new TextDecoder().decode(b.cardsBytes)).toBe(WHOLE_PAGE);
+	});
+});
+
+describe("a deep page through the real coordinator (deep-page.ts)", () => {
+	const N = 12;
+	const OWN = 9;
+	const COUNT = 2_000;
+	/** Rank `r` of the merged order is partition `r % 12`'s key `floor(r / 12)`. */
+	const keys = (p: number, opts: { offset: number; limit: number }) => {
+		const n = Math.max(0, Math.min(COUNT, opts.offset + opts.limit) - opts.offset);
+		const entries = Array.from({ length: n }, (_, i) => {
+			const key = new Uint8Array(4);
+			new DataView(key.buffer).setUint32(0, (opts.offset + i) * N + p);
+			return { key, vpid: opts.offset + i };
+		});
+		return encodeKeyPacket({ total: COUNT, entries });
+	};
+	const rows = (p: number, vpids: number[]) =>
+		encodeRowPacket(vpids.map((v) => new TextEncoder().encode(`${v * N + p}`)));
+	const OFFSET = 12_250;
+	const OPTS = {
+		filterTreeJson: "{}",
+		unique: "printing",
+		orderby: "name",
+		limit: 175,
+		offset: OFFSET,
+		fields: ["name"],
+	};
+	const PAGE = `[${Array.from({ length: 175 }, (_, i) => OFFSET + i).join(",")}]`;
+	const MANIFEST = {
+		store_key: "card-store-v1-7.store",
+		store_bytes: 10 * N,
+		built_at: "7",
+		card_count: N,
+		partition_count: N,
+		format_version: ARCHIVE_FORMAT_VERSION,
+		partitions: Array.from({ length: N }, (_, p) => ({
+			store_key: `card-store-v1-7-p${p}.store`,
+			store_bytes: 10,
+			chunk_count: 1,
+			card_count: 1,
+		})),
+	};
+	type Shaping = { shape: string; sample?: { keys: number; samples: number } };
+
+	function region({ cold = false, stuck = -1, failing = -1 } = {}) {
+		type Opts = { offset: number; limit: number };
+		gatherStore = {
+			ownLoad: Promise.resolve(),
+			loaded: !cold,
+			ownLoadMs: 0,
+			events: [],
+			manifest: MANIFEST,
+			ops: {
+				storeKey: `card-store-v1-7-p${OWN}.store`,
+				sortKeyVersion: () => 1,
+				queryKeys: (opts: Opts) => keys(OWN, opts),
+				fetchRows: (vpids: number[]) => rows(OWN, vpids),
+			},
+		};
+		const seen = { asked: [] as string[], keyBytes: 0, groups: 0 };
+		const sibling = (p: number) => ({
+			async searchKeys(opts: Opts, _inline: number, shaping: Shaping) {
+				const what = `${shaping.sample ? "sample" : "keys"}:${p}`;
+				seen.asked.push(what);
+				await new Promise((resolve) => setTimeout(resolve, 1));
+				if (what === `sample:${stuck}` && seen.asked.filter((a) => a === what).length === 1) {
+					setTimeout(() => {
+						clock += 600;
+					}, 3);
+					await new Promise((resolve) => setTimeout(resolve, 40));
+				}
+				if (p === failing && !shaping.sample) throw new Error("partition is out of order");
+				const answer = shaping.sample
+					? sampleKeys((offset, limit) => keys(p, { offset, limit }), shaping.sample)
+					: { packed: keys(p, opts) };
+				seen.keyBytes += answer.packed.byteLength;
+				return {
+					...answer,
+					storeKey: `card-store-v1-7-p${p}.store`,
+					sortKeyVersion: 1,
+					shape: shaping.shape,
+					acquireMs: 0,
+				};
+			},
+			async fetchRows(vpids: number[]) {
+				seen.asked.push(`rows:${p}`);
+				return { rowsBytes: rows(p, vpids), shape: "rows" };
+			},
+		});
+		const selfId = { name: `engine-enam-p${OWN}` };
+		type Coordinator = {
+			gatherSearchAsJson(o: unknown, shape: string): Promise<{ totalCards: number; cardsBytes: Uint8Array }>;
+			searchKeysGroup(...args: unknown[]): Promise<unknown>;
+		};
+		let engine: Coordinator;
+		const env = {
+			SEARCH_ENGINE: {
+				idFromName: (name: string) => name,
+				get: (id: string | typeof selfId) => {
+					if (id !== selfId) return sibling(Number((id as string).slice("engine-enam-p".length)));
+					return {
+						// Cloned, as an RPC's arguments are: a sample left out of the relay's shaping is lost here.
+						searchKeysGroup: (...args: unknown[]) => {
+							seen.groups++;
+							return engine.searchKeysGroup(...structuredClone(args));
+						},
+					};
+				},
+			},
+		};
+		const live = JSON.stringify(MANIFEST);
+		const sql = {
+			exec: (query: string) => ({
+				toArray: () => (query.trim().startsWith("SELECT json FROM live_manifest") ? [{ json: live }] : []),
+			}),
+		};
+		engine = new SearchEngine({ waitUntil: () => {}, storage: { sql }, id: selfId } as never, env as never) as never;
+		return { engine, seen };
+	}
+	const askedOf = (seen: { asked: string[] }, kind: string) => seen.asked.filter((a) => a.startsWith(kind)).length;
+
+	beforeEach(() => resetSiblingMemoryForTests());
+	afterEach(() => {
+		gatherStore = null;
+	});
+
+	for (const cold of [false, true]) {
+		test(`${cold ? "cold, through its second invocation" : "warm"}: every sibling sampled, then one window each`, async () => {
+			const { engine, seen } = region({ cold });
+			const page = await engine.gatherSearchAsJson(OPTS, "rows");
+			expect(page.totalCards).toBe(N * COUNT);
+			expect(new TextDecoder().decode(page.cardsBytes)).toBe(PAGE);
+			expect(seen.groups).toBe(cold ? 1 : 0);
+			// Three rounds of eleven, which is what the one-key probe, the keys and the rows came to.
+			expect([askedOf(seen, "sample"), askedOf(seen, "keys"), askedOf(seen, "rows")]).toEqual([11, 11, 11]);
+			// All of eleven siblings' keys are 220,000 bytes.
+			expect(seen.keyBytes).toBeLessThan(50_000);
+		});
+	}
+
+	test("a sibling late with its sample is hedged once, and that is the only call added", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const { engine, seen } = region({ stuck: 4 });
+			const page = await engine.gatherSearchAsJson(OPTS, "rows");
+			expect(new TextDecoder().decode(page.cardsBytes)).toBe(PAGE);
+			expect(seen.asked.filter((a) => a === "sample:4")).toHaveLength(2);
+			expect(seen.asked).toHaveLength(3 * (N - 1) + 1);
+			await new Promise((resolve) => setTimeout(resolve, 45)); // let the first call land
+		} finally {
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
+
+	test("a sibling that fails its window fails that page alone; the next is whole", async () => {
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await expect(region({ failing: 4 }).engine.gatherSearchAsJson(OPTS, "rows")).rejects.toThrow();
+			const page = await region().engine.gatherSearchAsJson(OPTS, "rows");
+			expect(new TextDecoder().decode(page.cardsBytes)).toBe(PAGE);
+		} finally {
+			quiet.mockRestore();
+		}
 	});
 });
 

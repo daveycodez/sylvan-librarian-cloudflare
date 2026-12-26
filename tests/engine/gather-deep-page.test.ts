@@ -1,5 +1,7 @@
-// What a DEEP page costs the object that coordinates it, in memory. Phase 1 asks every partition for
-// its best `offset + limit` keys, so past the partitions' own match counts the coordinator is sent the
+// What a DEEP page costs the object that coordinates it, in memory, when it is asked for whole: a page
+// short of DEEP_OFFSET_PROBE, and any page while a partition is on a build that cannot sample its keys,
+// as the partitions here are (deep-page.test.ts has the sampled road). Phase 1 then asks every partition
+// for its best `offset + limit` keys, so past the partitions' own match counts the coordinator is sent the
 // query's whole match set: 107k keys, 10MB, for a broad `unique=prints` query over twelve partitions.
 // The page needs 175 of them. Two rules keep the rest from piling up, and each has a test here:
 //

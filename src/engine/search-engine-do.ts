@@ -61,6 +61,7 @@ import { mayBeNameOnly } from "./card-names";
 import { collectionPacketRanks } from "./collection-batch";
 import { assembleColumnar, columnKeys, columnsGather } from "./columnar";
 import { CSV_ROW_FIELDS, csvCardBytes, csvGather } from "./csv-page";
+import { sampleKeys } from "./deep-page";
 import { type EngineReport, healthReport, noteHealth } from "./engine-health";
 import { ownStub, parseEngineName, placeEngineStub, seedSiblingStub, siblingStub } from "./engine-namespace";
 import {
@@ -1086,6 +1087,8 @@ export class SearchEngine extends DurableObject<Env> {
 	 *
 	 * `shaping.accept` lets this object answer a large card packet compressed; the reply then says so
 	 * (`encoding`, reply-lz4.ts). Nobody who does not send it is ever answered that way.
+	 *
+	 * `shaping.sample` asks for a sample of the keys instead of a page of them (deep-page.ts).
 	 */
 	async searchKeys(
 		opts: EngineSearchOptions,
@@ -1103,9 +1106,11 @@ export class SearchEngine extends DurableObject<Env> {
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
 		return {
-			...encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
-				replyLz4(this.label).encode(packet),
-			),
+			...(shaping.sample === undefined
+				? encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
+						replyLz4(this.label).encode(packet),
+					)
+				: sampleKeys((offset, limit) => ops.queryKeys({ ...opts, offset, limit }, 0, shaping), shaping.sample)),
 			storeKey: ops.storeKey,
 			sortKeyVersion: ops.sortKeyVersion(),
 			shape: shaping.shape,
@@ -1445,6 +1450,7 @@ export class SearchEngine extends DurableObject<Env> {
 					shape: shaping.shape,
 					baseUrl: shaping.baseUrl,
 					...(shaping.accept === undefined ? {} : { accept: shaping.accept }),
+					...(shaping.sample === undefined ? {} : { sample: shaping.sample }),
 				};
 				const group = (self: SelfStub) => self.searchKeysGroup(opts, inlineRows, asked, plan.grouped, width);
 				const relay = tally?.relayCall(group);
