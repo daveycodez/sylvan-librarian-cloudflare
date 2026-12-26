@@ -15,34 +15,36 @@
  * isolate manifest means a stale modulus.
  */
 
-// The offset basis 0xcbf29ce484222325 and the prime 0x100000001b3 (2^40 + 0x1b3), in 32-bit halves.
-const FNV_OFFSET_HI = 0xcbf29ce4 | 0;
-const FNV_OFFSET_LO = 0x84222325 | 0;
+// The offset basis 0xcbf29ce484222325 in 16-bit limbs, lowest first. The prime is 2^40 + 0x1b3.
+const FNV_OFFSET = [0x2325, 0x8422, 0x9ce4, 0xcbf2] as const;
 const FNV_PRIME_LOW = 0x1b3;
 
 /**
  * FNV-1a 64 over the ASCII bytes of the lowercase hyphenated oracle_id.
  *
- * In two 32-bit halves, and a BigInt only for the result: `gatherPartitionOf` runs this over a whole
+ * In four 16-bit limbs, and a BigInt only for the result: `gatherPartitionOf` runs this over a whole
  * filter tree, in the Worker, where a list of thirty names is about 16KB of it. As BigInts that was
  * three allocations a character, and the largest single cost of routing such a search
- * (scripts/bench-search-routing.ts).
+ * (scripts/bench-search-routing.ts). As two 32-bit halves it was still the most an isolate's first
+ * search allocated, about 40KB: a value past 31 bits is a heap number until the loop is compiled.
+ * Every value below stays under 2^26.
  */
 export function fnv1a64OracleId(oracleId: string): bigint {
-	let hi = FNV_OFFSET_HI;
-	let lo = FNV_OFFSET_LO;
+	let [a, b, c, d] = FNV_OFFSET as readonly number[] as [number, number, number, number];
 	const lowered = oracleId.toLowerCase();
 	for (let i = 0; i < lowered.length; i++) {
-		lo ^= lowered.charCodeAt(i);
-		// (hi:lo) * (2^40 + 0x1b3) mod 2^64. The 2^40 term is lo << 8 in the high half; the low half's
-		// product is taken 16 bits at a time, so those partial products are int32 and the
-		// carry into the high half is exact. The high half's sum can pass 32 bits; `| 0` reduces it.
-		const low = (lo & 0xffff) * FNV_PRIME_LOW;
-		const mid = (lo >>> 16) * FNV_PRIME_LOW + (low >>> 16);
-		hi = (Math.imul(hi, FNV_PRIME_LOW) + (mid >>> 16) + (lo << 8)) | 0;
-		lo = (mid << 16) | (low & 0xffff);
+		a ^= lowered.charCodeAt(i);
+		// (d:c:b:a) * (2^40 + 0x1b3) mod 2^64. The 2^40 term is `a << 8` in limb c and `b << 8` in limb d.
+		const ra = a * FNV_PRIME_LOW;
+		const rb = b * FNV_PRIME_LOW + (ra >>> 16);
+		const rc = c * FNV_PRIME_LOW + (rb >>> 16) + (a << 8);
+		const rd = d * FNV_PRIME_LOW + (rc >>> 16) + (b << 8);
+		a = ra & 0xffff;
+		b = rb & 0xffff;
+		c = rc & 0xffff;
+		d = rd & 0xffff;
 	}
-	return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+	return (BigInt(d * 0x10000 + c) << 32n) | BigInt(b * 0x10000 + a);
 }
 
 /** The partition owning `oracleId` in a store cut into `partitionCount` partitions. */

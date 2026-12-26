@@ -43,6 +43,7 @@
  * typographic-quote fold), which is the property that keeps this off the hot path's conscience.
  */
 
+import { isAscii, once } from "../../once";
 import {
 	bangIsEqualsAfter,
 	bareReading,
@@ -2651,7 +2652,7 @@ function unknownIsValueReason(
 }
 
 /** The spelling this parser stores a value under, by the value with its separators removed. */
-const IS_VALUE_SPELLINGS: ReadonlyMap<string, string> = (() => {
+const isValueSpellings = once((): ReadonlyMap<string, string> => {
 	const spellings = new Map<string, string>();
 	for (const value of SUPPORTED_IS_VALUES) {
 		const key = value.replace(IS_VALUE_SEPARATORS_RE, "");
@@ -2660,7 +2661,7 @@ const IS_VALUE_SPELLINGS: ReadonlyMap<string, string> = (() => {
 		if (!spellings.has(key) || value === key) spellings.set(key, value);
 	}
 	return spellings;
-})();
+});
 
 /**
  * The term an `is:` / `has:` / `not:` value Scryfall spells differently is answered with here, or
@@ -2672,7 +2673,7 @@ function scryfallIsTerm(keyword: string, negated: boolean, loweredValue: string)
 	if (supported.has(loweredValue)) return null;
 	const key = loweredValue.replace(IS_VALUE_SEPARATORS_RE, "");
 	const polarity = negated !== (keyword === "not") ? "-" : "";
-	const spelling = supported.has(key) ? key : IS_VALUE_SPELLINGS.get(key);
+	const spelling = supported.has(key) ? key : isValueSpellings().get(key);
 	if (spelling !== undefined) return `${polarity}${keyword === "has" ? "has" : "is"}:${spelling}`;
 	const synonym = SCRYFALL_IS_SYNONYMS.get(key);
 	return synonym === undefined ? null : `${polarity}${synonym}`;
@@ -3886,7 +3887,9 @@ const BARE_WORDS_SHAPE_RE = /^-?(?!-)[\w.~*/,[\]\u0080-\uffff-]+$/;
 /** What the parser could read as arithmetic or a number: a digit, a slash, a star or a hyphen. */
 const MAY_READ_AS_VALUE_RE = /[\d/*-]/;
 /** Every character `collateName` deletes (pystr.ts): what a `name:` word may shed unchanged. */
-const COLLATED_AWAY_RE = /[^\p{L}\p{Nd}\p{Nl}\p{No}]/gu;
+const collatedAwayRe = once(() => /[^\p{L}\p{Nd}\p{Nl}\p{No}]/gu);
+/** The same characters of a word that is ASCII throughout. */
+const ASCII_COLLATED_AWAY_RE = /[^A-Za-z0-9]/g;
 /** A word the collation leaves alone, which most are. */
 const ASCII_ALNUM_RE = /^[A-Za-z0-9]+$/;
 
@@ -3956,7 +3959,9 @@ function bareValueWords(text: string): string | null {
 	if (words.length === 0) return null;
 	return words
 		.map((word, i) => {
-			const collated = ASCII_ALNUM_RE.test(word) ? word : word.replace(COLLATED_AWAY_RE, "");
+			const collated = ASCII_ALNUM_RE.test(word)
+				? word
+				: word.replace(isAscii(word) ? ASCII_COLLATED_AWAY_RE : collatedAwayRe(), "");
 			const term = word.includes("~") ? word : `name:${collated || "*"}`;
 			return negated && i === 0 ? `-${term}` : term;
 		})
@@ -3987,16 +3992,24 @@ function bareValueWords(text: string): string | null {
 const KEPT_IN_NAMES_RE = /[#+=^]/;
 const KEPT_IN_NAMES_GLOBAL_RE = /[#+=^]/g;
 /** Every character Scryfall's name collation deletes: all but letters, digits and the four it keeps. */
-const SCRYFALL_NAME_COLLATED_AWAY_RE = /[^\p{L}\p{Nd}\p{Nl}\p{No}#+=^]/gu;
+const scryfallNameCollatedAwayRe = once(() => /[^\p{L}\p{Nd}\p{Nl}\p{No}#+=^]/gu);
+const ASCII_SCRYFALL_NAME_COLLATED_AWAY_RE = /[^A-Za-z0-9#+=^]/g;
 /** A run of kept characters, with the letter or digit glued to either side of it in the collated word. */
-const KEPT_RUN_RE = /[\p{L}\p{Nd}\p{Nl}\p{No}]?[#+=^]+[\p{L}\p{Nd}\p{Nl}\p{No}]?/gu;
+const keptRunRe = once(() => /[\p{L}\p{Nd}\p{Nl}\p{No}]?[#+=^]+[\p{L}\p{Nd}\p{Nl}\p{No}]?/gu);
+const ASCII_KEPT_RUN_RE = /[A-Za-z0-9]?[#+=^]+[A-Za-z0-9]?/g;
+
+/** `word` as Scryfall's name collation leaves it: letters, digits and the four kept characters. */
+function scryfallNameCollated(word: string): string {
+	return word.replace(isAscii(word) ? ASCII_SCRYFALL_NAME_COLLATED_AWAY_RE : scryfallNameCollatedAwayRe(), "");
+}
 
 /** One name word as Scryfall's collation reads it, spelled as terms this parser reads alike. */
 function scryfallNameTerm(word: string, negated: boolean): string {
-	const collated = word.replace(SCRYFALL_NAME_COLLATED_AWAY_RE, "");
+	const collated = scryfallNameCollated(word);
 	const base = collated.replace(KEPT_IN_NAMES_GLOBAL_RE, "");
 	const terms = base === "" && KEPT_IN_NAMES_RE.test(collated) ? [] : [`name:${base === "" ? "*" : base}`];
-	for (const run of collated.matchAll(KEPT_RUN_RE)) terms.push(`name:"${run[0]}"`);
+	for (const run of collated.matchAll(isAscii(collated) ? ASCII_KEPT_RUN_RE : keptRunRe()))
+		terms.push(`name:"${run[0]}"`);
 	const body = terms.length === 1 ? (terms[0] as string) : `(${terms.join(" ")})`;
 	return negated ? `-${body}` : body;
 }
@@ -4080,7 +4093,7 @@ function scryfallBareWords(text: string): string | null {
 	// A negated chunk with nothing left of it is the negated empty word, which matches nothing.
 	if (terms.length === 0) return negated ? "-name:*" : body.includes("\\") ? "" : null;
 	// `-,`: the lexer skips a lone comma, so the negation would have nothing to negate.
-	if (negated && body.includes(",") && body.replace(SCRYFALL_NAME_COLLATED_AWAY_RE, "") === "") return "-name:*";
+	if (negated && body.includes(",") && scryfallNameCollated(body) === "") return "-name:*";
 	return respelled ? terms.join(" ") : null;
 }
 

@@ -20,7 +20,8 @@ jobs:
       # postinstall is gated on WORKERS_CI=1, so this does NOT pull Scryfall data or touch KV.
       - run: bun install --frozen-lockfile
       - name: runtime types from the newest wrangler
-        run: bunx wrangler@latest types worker-configuration.d.ts
+        # The dev config: its `main` is src/index.ts, which the Durable Object types are imported from.
+        run: bunx wrangler@latest types worker-configuration.d.ts -c wrangler.dev.jsonc
       - run: git --no-pager diff --stat -- worker-configuration.d.ts
       - name: REGIONS satisfies Record<DurableObjectLocationHint, …>
         run: bun run typecheck

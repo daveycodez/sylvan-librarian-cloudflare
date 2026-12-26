@@ -1,0 +1,147 @@
+{
+	"src/engine/card-names.ts": ["cardNamesOf"],
+	"src/engine/edge-cache.ts": ["edgeCache", "edgeCacheUrl", "matchEdgeCache", "readThroughEdgeCache"],
+	"src/engine/engine-namespace.ts": [
+		"currentEngine",
+		"engineMoveRecord",
+		"engineName",
+		"epochFloorOf",
+		"placeEngineStub"
+	],
+	"src/engine/gather-telemetry.ts": ["gatherLogSuffix", "gatherSampleRate", "sampleGather"],
+	"src/engine/partition.ts": ["fnv1a64OracleId", "gatherPartitionOf"],
+	"src/engine/partitioned-engine.ts": [
+		"adoptRoutingFilter",
+		"commitManifest",
+		"livePartitionedManifest",
+		"liveRoutingFilter",
+		"startRoutingLoad",
+		"usableManifest"
+	],
+	"src/engine/pinned-oracle.ts": ["pinnedExactName", "pinnedOracleId", "pinnedScryfallId"],
+	"src/engine/placement-policy.ts": [
+		"blockOf",
+		"effectiveRegion",
+		"generationOf",
+		"hedgeRegionFor",
+		"isHint",
+		"routableRegions"
+	],
+	"src/engine/region.ts": ["hintForColo", "regionHint"],
+	"src/engine/remote-engine.ts": [
+		"askFor",
+		"hedgedCall",
+		"noteHedgeOutcome",
+		"noteTagCheck",
+		"pageAttempt",
+		"raceNeighbour",
+		"sampleWarmRpc",
+		"withDeadline"
+	],
+	"src/engine/shard-controller.ts": [
+		"contractIdleMs",
+		"currentShardWidth",
+		"effectiveShardCap",
+		"pickShard",
+		"reportEngineLatency",
+		"stateFor",
+		"takeWarmTarget"
+	],
+	"src/engine/store-kv.ts": [
+		"isPartitionedManifest",
+		"readRoutingFilterFromColo",
+		"routingFilterKey",
+		"routingFilterKeyFor"
+	],
+	"src/engine/store-vouch.ts": ["ridable", "vouchingWidth"],
+	"src/engine/tag-check.ts": ["decodeTagCheck"],
+	"src/import-budget.ts": [
+		"cacheHighWaterFactor",
+		"manifestPoolShardCap",
+		"partitionCacheBytes",
+		"poolShardCap",
+		"stagingBytesOf"
+	],
+	"src/index.ts": ["handle", "resolveEngine"],
+	"src/parser/card-query-nodes.ts": ["resolveAttribute", "rhsStringValue", "withTagLookup"],
+	"src/parser/index.ts": ["finalizeQuery", "parseScryfallQueryAst", "parseScryfallQueryDeferringTags"],
+	"src/parser/nodes.ts": ["flattenNestedOperations", "nodeToJson"],
+	"src/parser/parser.ts": ["isConnector", "isDualNumText", "parseQuery", "textOf"],
+	"src/parser/pystr.ts": ["pyLower", "pyStr", "pyStrip"],
+	"src/parser/query-budget.ts": ["checkQueryByteLength", "checkSearchParamLengths", "utf8ByteLength"],
+	"src/parser/regex-budget.ts": ["collectRegexPatterns", "validateRegexPatterns"],
+	"src/parser/rewrite.ts": [
+		"dedupKeyOf",
+		"flattenAndDeduplicateCompounds",
+		"hasRewritableLeaf",
+		"leafHashKey",
+		"normalizeCompoundOperands",
+		"rewriteQuery"
+	],
+	"src/parser/serialize.ts": ["canonicalStringify"],
+	"src/parser/tokenizer.ts": [
+		"foldTypographicQuotes",
+		"isAsciiAlnum",
+		"isNonAsciiLetter",
+		"isScryfallWordCont",
+		"isWordStart",
+		"scanScryfallWordEnd",
+		"tokenize"
+	],
+	"src/routes/admin.ts": ["isAdminPath"],
+	"src/routes/enums.ts": ["resolveDirection"],
+	"src/routes/extras-gate.ts": [
+		"applyExtrasGate",
+		"extrasTriggers",
+		"notIsTagNode",
+		"termValues",
+		"walkExtrasTriggers",
+		"withoutIsTags"
+	],
+	"src/routes/http.ts": ["securityHeaders"],
+	"src/routes/index.ts": ["resolveAction"],
+	"src/routes/parser-bridge.ts": ["loadParser"],
+	"src/routes/proxy-origin.ts": ["resolveProxyOrigin"],
+	"src/routes/query-validation.ts": ["isWireNode", "usesValueAsPredicate"],
+	"src/routes/rate-limit.ts": ["enforceRateLimit", "isRateLimitedRoute", "isTrustedRequest"],
+	"src/routes/request-deadline.ts": ["answerInTime", "answerWithin"],
+	"src/routes/scryfall-compat/objects.ts": ["buildPageUrl"],
+	"src/routes/scryfall-compat/query-input.ts": [
+		"collapseScryfallQueryWhitespace",
+		"prepareScryfallQueryParams",
+		"truncateScryfallQuery"
+	],
+	"src/routes/scryfall-compat/query-shape.ts": ["queryShape", "shapeOf", "valueShape"],
+	"src/routes/scryfall-compat/query-terms.ts": [
+		"bareValueWords",
+		"classifyLeaf",
+		"dateValueReason",
+		"emptyQuotedTail",
+		"exceedsScryfallRegexBudget",
+		"hasNestedScryfallDisplayOption",
+		"isDisplayKeyword",
+		"isRegexLiteral",
+		"numericValueSplit",
+		"policyLevel",
+		"readsNumber",
+		"regexKeywordReason",
+		"scanPieces",
+		"scryfallBareWords",
+		"scryfallTermPolicy",
+		"scryfallTermPolicyFor",
+		"unbalancedParens",
+		"unquote"
+	],
+	"src/routes/scryfall-compat/respond.ts": ["asBool"],
+	"src/routes/scryfall-compat/routes.ts": [
+		"apiBaseUrl",
+		"cardsSearchHandler",
+		"keywordTables",
+		"scryfallPage",
+		"selfBaseUrl"
+	],
+	"src/routes/scryfall-compat/trees.ts": ["namesFaceStat", "scryfallNegations"],
+	"src/routes/search.ts": ["applyDirectives"],
+	"src/routes/slow-request.ts": ["noteRequestStart", "reportIfSlow"],
+	"src/routes/tag-trees.ts": ["resolveTags"]
+}

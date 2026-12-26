@@ -57,21 +57,20 @@ const GENERIC_HYBRID_VALUE = "2";
 // has the generic side first and the phyrexian side last, so those two are one-directional.
 const HYBRID_ATOMS: ReadonlySet<string> = new Set([...COLORS, "C"]);
 
-function permutations2(items: ReadonlySet<string>): string[][] {
-	const out: string[][] = [];
-	for (const a of items) for (const b of items) if (a !== b) out.push([a, b]);
-	return out;
+/**
+ * Whether a 2- or 3-part symbol has a valid shape. Asked of the parts in hand rather than looked up
+ * in a Set of every shape, which each isolate built at start.
+ */
+function isPartShape(parts: readonly string[]): boolean {
+	const [a, b, c] = parts as [string, string, string?];
+	if (parts.length === 3) return c === "P" && COLORS.has(a) && COLORS.has(b) && a !== b; // hybrid-phyrexian, colours either order
+	if (parts.length !== 2) return false;
+	if (HYBRID_ATOMS.has(a) && HYBRID_ATOMS.has(b)) return a !== b; // hybrid & colourless hybrid, either order
+	if (a === GENERIC_HYBRID_VALUE) return COLORS.has(b); // generic hybrid, generic first: {2/W}
+	// Phyrexian, colour first: {W/P}. LOCAL PATCH: and colourless, {C/P}, honored on Scryfall though no
+	// cost prints it — see UN_SET_ATOMS.
+	return b === "P" && HYBRID_ATOMS.has(a);
 }
-
-// Every valid 2- or 3-part shape, as the exact "/"-joined string `symbol.split("/")` must produce.
-// Permutations never repeat an element in one draw, so {W/W}, {2/2} and {C/C} are excluded for free.
-const PART_SHAPES: ReadonlySet<string> = new Set([
-	...permutations2(HYBRID_ATOMS).map((p) => p.join("/")), // hybrid & colourless hybrid, either order
-	...[...COLORS].map((c) => `${GENERIC_HYBRID_VALUE}/${c}`), // generic hybrid, generic first: {2/W}
-	...[...COLORS].map((c) => `${c}/P`), // phyrexian, colour first: {W/P}
-	...permutations2(COLORS).map(([a, b]) => `${a}/${b}/P`), // hybrid-phyrexian, colours either order
-	"C/P", // LOCAL PATCH: colourless phyrexian, honored on Scryfall though no cost prints it — see UN_SET_ATOMS
-]);
 
 /** Whether `part` is a whole one-part symbol: generic mana of any size, or a single atom. */
 function isAtom(part: string): boolean {
@@ -84,7 +83,7 @@ export function isValidManaSymbol(symbol: string): boolean {
 	if (symbol.length === 0) return false;
 	const parts = symbol.split("/");
 	if (parts.length === 1) return isAtom(parts[0] as string);
-	return PART_SHAPES.has(symbol);
+	return isPartShape(parts);
 }
 
 /**

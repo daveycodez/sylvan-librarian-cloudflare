@@ -34,7 +34,7 @@
     "art-reps": "bun scripts/generate-art-reps.ts",
     "is-lists": "bun scripts/generate-is-lists.ts",
     "seed:local": "scripts/seed-local.sh",
-    "cf-typegen": "wrangler types"
+    "cf-typegen": "wrangler types -c wrangler.dev.jsonc"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.1.2",

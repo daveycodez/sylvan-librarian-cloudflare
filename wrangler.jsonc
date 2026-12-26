@@ -1,7 +1,12 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "sylvan-librarian",
-	"main": "src/index.ts",
+	// src/index.ts, bundled by scripts/build-worker.ts so that the functions a first search runs are
+	// compiled once, when the script loads, instead of being parsed again inside that request. wrangler
+	// runs the command before every deploy, dry run and version upload. `wrangler dev` takes
+	// wrangler.dev.jsonc, which names src/index.ts itself.
+	"main": ".worker/index.js",
+	"build": { "command": "bun scripts/build-worker.ts" },
 	"compatibility_date": "2026-08-01",
 	// No compatibility flags, and that is a MEASURED choice (2026-09-09, three
 	// unpromoted `wrangler versions upload` per arm, interleaved, reading the
