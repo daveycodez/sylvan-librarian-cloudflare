@@ -76,6 +76,7 @@ import {
 	ROWS_GATHER,
 	ROWS_SHAPING,
 	type RowShaping,
+	replyBytes,
 	runTwoPhase,
 	type SearchKeysReply,
 	type SentObserver,
@@ -84,6 +85,7 @@ import {
 import { gatherHealthOf, type SiblingCallTiming, SLOW_GATHER_LOG_MS, slowGatherLine, stallOf } from "./gather-health";
 import { CallTally, GATHER_REPORT_HEADER, GatherMeter } from "./gather-telemetry";
 import { nameReplySettles } from "./name-settle";
+import { carriedBytes, carryRows, ISOLATE_CUTS } from "./next-page";
 import { probePlacement } from "./placement";
 import {
 	ENGINE_SHED_ERROR,
@@ -1093,6 +1095,9 @@ export class SearchEngine extends DurableObject<Env> {
 	 *
 	 * `shaping.sample` asks for a sample of the keys instead of a page of them, and `shaping.ranks`
 	 * for the keys at some ranks of it (deep-page.ts); the reply says which of the two it is.
+	 *
+	 * `shaping.carry` asks for rows from the middle of the answer beside its keys (next-page.ts). The
+	 * keys are the same with or without it, and rows that cannot be read are left for fetchRows.
 	 */
 	async searchKeys(
 		opts: EngineSearchOptions,
@@ -1109,17 +1114,26 @@ export class SearchEngine extends DurableObject<Env> {
 		const acquireMs = Date.now() - acquireStart;
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
-		const keys = (): Pick<SearchKeysReply, "packed" | "encoding" | "sampled" | "ranked"> => {
-			const { sample, ranks } = shaping;
+		const keys = (): Pick<SearchKeysReply, "packed" | "encoding" | "sampled" | "ranked" | "carried"> => {
+			const { sample, ranks, carry } = shaping;
 			if (sample) {
 				return sampleKeys((limit, at, few) => ops.queryKeyRanks({ ...opts, offset: 0, limit }, at, few), sample);
 			}
 			if (ranks) {
 				return { packed: ops.queryKeyRanks({ ...opts, offset: 0, limit: ranks.keys }, ranks, 0), ranked: true };
 			}
-			return encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
-				replyLz4(this.label).encode(packet),
-			);
+			const encode = (packet: Uint8Array) => replyLz4(this.label).encode(packet);
+			const packed = ops.queryKeys(opts, inlineRows, shaping);
+			if (carry === undefined) return encodeReply(packed, inlineRows, shaping, encode);
+			try {
+				const partition = parseEngineName(this.label)?.partition;
+				const fetch = (vpids: number[]) => ops.fetchRows(vpids, opts.fields, shaping);
+				const carried = carryRows(carry, partition, ops.storeKey, packed, fetch, encode);
+				return carried === undefined ? { packed } : { packed, carried };
+			} catch (err) {
+				console.warn(`[${this.label}] sending keys without the next page's rows: ${err}`);
+				return { packed };
+			}
 		};
 		return {
 			...keys(),
@@ -1478,6 +1492,7 @@ export class SearchEngine extends DurableObject<Env> {
 					...(shaping.accept === undefined ? {} : { accept: shaping.accept }),
 					...(shaping.sample === undefined ? {} : { sample: shaping.sample }),
 					...(shaping.ranks === undefined ? {} : { ranks: shaping.ranks }),
+					...(shaping.carry === undefined ? {} : { carry: shaping.carry }),
 				};
 				const group = (self: SelfStub) =>
 					tellSent(self.searchKeysGroup(opts, inlineRows, asked, plan.grouped, width), onSent);
@@ -1498,7 +1513,7 @@ export class SearchEngine extends DurableObject<Env> {
 			},
 			(entry) => {
 				if (entry.timing) trace.push(entry.timing);
-				if (entry.ok) tally?.relayed(entry.partition, entry.reply.packed.byteLength);
+				if (entry.ok) tally?.relayed(entry.partition, replyBytes(entry.reply));
 			},
 		);
 	}
@@ -1541,7 +1556,8 @@ export class SearchEngine extends DurableObject<Env> {
 		// A call that was hedged around, or given up on, is still out when this has answered, and its keys
 		// come to this isolate. The gather's own room goes back with this answer; this is for those, at
 		// what was asked of each: the replies that came say nothing of the ones that did not.
-		asked.charge(ISOLATE_KEYS.hold(asked.out * keyBytes(keysAsked(opts, shaping))));
+		const each = keyBytes(keysAsked(opts, shaping)) + (shaping.carry === undefined ? 0 : carriedBytes(1));
+		asked.charge(ISOLATE_KEYS.hold(asked.out * each));
 		asked.end();
 		return {
 			calls: settled.map((outcome, i): GroupedKeys => {
@@ -1886,6 +1902,7 @@ export class SearchEngine extends DurableObject<Env> {
 			baseUrl,
 			reshape: (row) => encodeUtf8(stringifyScryfall(toScryfallCard(row as EngineRow, baseUrl))),
 			decodeLz4: (frame) => replyLz4(this.label).decode(frame),
+			cuts: ISOLATE_CUTS,
 		});
 		// The widening flag rides every phase-1 packet (KEY_PACKET_VERSION 3), so this object no
 		// longer binds the filter a second time on its own store to learn it. `/cards/search`

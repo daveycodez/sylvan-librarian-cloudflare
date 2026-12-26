@@ -17,7 +17,8 @@
 //   - A number is reported only if this gather saw it. A hedge that lost is counted as sent, because
 //     that is known; what it computed or moved is not, because it is not.
 
-import type { GatherObserver, GatherPhase, MergedRef, PartitionClient } from "./gather";
+import { type GatherObserver, type GatherPhase, type MergedRef, type PartitionClient, replyBytes } from "./gather";
+import type { CarriedPage } from "./next-page";
 import type { HedgeNote } from "./sibling-hedge";
 import type { SlotObserver } from "./sibling-limit";
 
@@ -240,6 +241,10 @@ class Pass {
 	inlineUsed = 0;
 	inlineBytes = 0;
 	inlineUsedBytes = 0;
+	/** What GatherObserver.followed said, when the page could have had rows sent ahead. */
+	followed: { known: boolean; ahead: CarriedPage | null } | null = null;
+	aheadUsed = 0;
+	aheadUsedBytes = 0;
 
 	constructor(
 		readonly startedAt: number,
@@ -316,6 +321,10 @@ export class GatherMeter implements GatherObserver {
 		this.current = { phase, since: now };
 	}
 
+	followed(known: boolean, ahead: CarriedPage | null): void {
+		if (this.pass) this.pass.followed = { known, ahead };
+	}
+
 	page(page: readonly MergedRef[], inlineRows: readonly (readonly Uint8Array[])[], locals: readonly boolean[]): void {
 		const pass = this.pass;
 		if (!pass) return;
@@ -329,8 +338,12 @@ export class GatherMeter implements GatherObserver {
 		}
 		for (const ref of page) {
 			const row = inlineRows[ref.partition]?.[ref.index];
+			const ahead = pass.followed?.ahead?.rows[ref.partition]?.[ref.index];
 			if (locals[ref.partition]) pass.ownRows += 1;
-			else if (row === undefined) pass.rowsAsked += 1;
+			else if (ahead !== undefined) {
+				pass.aheadUsed += 1;
+				pass.aheadUsedBytes += ahead.byteLength;
+			} else if (row === undefined) pass.rowsAsked += 1;
 			else {
 				pass.inlineUsed += 1;
 				pass.inlineUsedBytes += row.byteLength;
@@ -385,6 +398,18 @@ export class GatherMeter implements GatherObserver {
 				rows_asked: pass.rowsAsked,
 			});
 			if (pass.rows.size > 0) this.addLast(fields, "rows", "fetchRows", pass.rows);
+			if (pass.followed) {
+				const { known, ahead } = pass.followed;
+				Object.assign(fields, { next_known: known ? 1 : 0, next_asked: ahead ? 1 : 0 });
+				if (ahead) {
+					Object.assign(fields, {
+						next_rows: ahead.sent,
+						next_bytes: ahead.sentBytes,
+						next_used: pass.aheadUsed,
+						next_used_bytes: pass.aheadUsedBytes,
+					});
+				}
+			}
 			if (pass.probe.size > 0) {
 				fields.probe = pass.spent.probe ?? 0;
 				fields.probe_calls = [...pass.probe.values()].filter((a) => !a.local).length;
@@ -440,7 +465,7 @@ export class GatherMeter implements GatherObserver {
 			who: client.who,
 			searchKeys: (opts, inlineRows, shaping, sent) =>
 				client.searchKeys(opts, inlineRows, shaping, sent).then((reply) => {
-					arrived(this.current?.phase === "probe" ? pass.probe : pass.keys, reply.packed.byteLength);
+					arrived(this.current?.phase === "probe" ? pass.probe : pass.keys, replyBytes(reply));
 					this.acquired(partition, local, reply);
 					return reply;
 				}),

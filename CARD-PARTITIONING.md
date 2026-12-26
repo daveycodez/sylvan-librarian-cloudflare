@@ -245,6 +245,8 @@ Use two phases instead. This is what Elasticsearch calls query-then-fetch.
 | Rows materialized per partition | 5,100 full | 5,100 keys |
 | Round trips | 1 | 2, second is small and parallel |
 
+**The next page (2026-12-26).** A first page usually ends after phase 1, because each partition sends the first few rows of its own order along with its keys. A later page's rows start at a rank nobody knows until the merge, so it took both phases: 22 sibling calls at twelve partitions. The merge that cuts a page of `/cards/search` now keeps where it stopped in each partition, in the isolate's memory, and when the same coordinator is asked for the very next page it has each sibling send the rows from there on beside its keys (`src/engine/next-page.ts`). The keys are asked for and merged exactly as before and decide the page alone. A carried row is used only for the key at its rank and only if it is that key's printing, and phase 2 fetches whatever is missing. Over 356 such pages of a real store that is 12.5 calls instead of 22.4.
+
 Per-route notes:
 
 - **`total_cards`** — sum the per-partition counts from phase 1. Stays the unpaginated count, as `EngineSearchOptions` requires.
