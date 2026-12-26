@@ -26,7 +26,7 @@ import {
 	routingFilterKey,
 } from "../src/engine/store-kv";
 import { tagAliasesKey } from "../src/engine/tag-aliases";
-import { bundledFunctions, bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT } from "./build-worker";
+import { bundledModules, bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT } from "./build-worker";
 
 const SHARE = 0.5;
 
@@ -142,7 +142,7 @@ async function remake(share: number): Promise<void> {
 		const list: FunctionList = {};
 		let count = 0;
 		let bytes = 0;
-		for (const f of bundledFunctions(bundle)) {
+		for (const f of [...bundledModules(bundle).values()].flatMap((module) => module.functions)) {
 			if (!f.module.startsWith("src/") || (searches.get(f.end) ?? 0) < share * FIRST_SEARCHES.length) continue;
 			// esbuild numbers a name two modules share; the list keeps the name the source spells.
 			const spelled = f.owner ?? f.name;

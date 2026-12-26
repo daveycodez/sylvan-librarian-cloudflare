@@ -9,7 +9,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import {
 	type BundledFunction,
-	bundledFunctions,
+	bundledModules,
 	bundleWorker,
 	compileEagerly,
 	DEFINE_METHODS,
@@ -43,12 +43,9 @@ describe("the deployed bundle", () => {
 
 	test("differs from the plain one only in where, and how, those functions are written", () => {
 		// Put back by hand what compileEagerly moved, last one first, and it is the plain bundle again.
-		const functions = bundledFunctions(bundle);
+		const modules = bundledModules(bundle);
 		const chosen = Object.entries(list)
-			.flatMap(([module, names]) => {
-				const candidates = functions.filter((f) => f.module === module);
-				return names.map((name) => functionNamed(candidates, name));
-			})
+			.flatMap(([module, names]) => names.map((name) => functionNamed(modules.get(module), name)))
 			.filter((f): f is BundledFunction => f !== undefined)
 			.sort((a, b) => a.start - b.start);
 		let left = bundle;
@@ -426,6 +423,37 @@ describe("a method whose name something else also decides", () => {
 		const r = await moved(`m() { return this.#m(); } #m() { return 1; } "n"() {} ["o"]() {} 7() {} ${PLAIN}`, ["C.m"]);
 		expect([r.before.m(), r.after.m()]).toEqual([1, 1]);
 		expect(r.missing).toEqual([]);
+	});
+
+	test("a class that keeps its methods does not send the list to the next one of its name", async () => {
+		const other = `class C2 { m() { return "C2"; } }\nglobalThis.__made = [new C(), new C2()];`;
+		for (const first of [
+			`class C { m() { return "C"; } [globalThis.__key]() {} }`,
+			`class C { m() { return "C"; } "m"() { return "C"; } }`,
+			`class C { static m() {} }`,
+			`class C {}`,
+		]) {
+			const plain = await bundleOf(`${first}\n${other}`);
+			const { code, missing, count } = compileEagerly(plain, { "src/e.js": ["C.m"] });
+			expect({ code, missing, count }).toEqual({ code: plain, missing: ["src/e.js: C.m"], count: 0 });
+			// A moved method is an ordinary function, and has a prototype of its own.
+			expect(Object.hasOwn(instance(code)[1].m, "prototype")).toBe(false);
+		}
+		// Asked for by its own name, C2 is moved.
+		const { missing, count } = compileEagerly(await bundleOf(`class C {}\n${other}`), { "src/e.js": ["C2.m"] });
+		expect({ missing, count }).toEqual({ missing: [], count: 1 });
+	});
+
+	test("nor does a function that cannot be moved, or a class the bundle exports", () => {
+		for (const [first, entry] of [
+			["export function f() {}", "f"],
+			["var f = () => {};", "f"],
+			["export class f { m() {} }", "f.m"],
+		] as const) {
+			const source = `// src/e.js\n${first}\nfunction f2() {}\nclass f3 { m() {} }\n`;
+			const { code, missing } = compileEagerly(source, { "src/e.js": [entry] });
+			expect({ code, missing }).toEqual({ code: source, missing: [`src/e.js: ${entry}`] });
+		}
 	});
 
 	test("__proto__ is refused, and an object keeps its methods and its prototype", async () => {

@@ -113,29 +113,47 @@ export interface BundledFunction {
 	classBody?: number;
 }
 
+/** What the bundle has of one source file. */
+export interface BundledModule {
+	/** Every name it declares at the top level, whether or not anything of it can be moved. */
+	names: Set<string>;
+	functions: BundledFunction[];
+}
+
 /**
  * Every top-level function declaration of a bundle, and every method of its top-level classes that a
  * function expression can stand in for, by the `// src/…` line esbuild puts over each module.
  */
-export function bundledFunctions(bundle: string): BundledFunction[] {
+export function bundledModules(bundle: string): Map<string, BundledModule> {
 	const modules = [...bundle.matchAll(/^\/\/ (\S+)$/gm)].map((m) => ({ at: m.index, path: m[1] as string }));
 	const file = ts.createSourceFile("worker.js", bundle, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
 	const exported = exportedNames(file);
-	const found: BundledFunction[] = [];
+	const found = new Map<string, BundledModule>();
 	let m = -1;
 	for (const statement of file.statements) {
 		const start = statement.getStart(file);
 		while (m + 1 < modules.length && (modules[m + 1] as { at: number }).at < start) m++;
 		const module = modules[m]?.path ?? "";
+		const { names, functions } = found.get(module) ?? { names: new Set(), functions: [] };
+		found.set(module, { names, functions });
+		for (const name of declaredNames(statement)) names.add(name);
 		const declared = topLevelClass(statement);
 		// The runtime calls an exported class's methods, so how it finds them is not ours to test.
 		if (declared && !exported.has(declared.name) && !hasExport(statement))
-			found.push(...methodsOf(bundle, file, declared.node, module, declared.name));
+			functions.push(...methodsOf(bundle, file, declared.node, module, declared.name));
 		// An exported declaration would lose its `export`; esbuild exports by name at the end instead.
 		if (!ts.isFunctionDeclaration(statement) || !statement.name || hasExport(statement)) continue;
-		found.push({ module, name: statement.name.text, start, end: statement.end });
+		functions.push({ module, name: statement.name.text, start, end: statement.end });
 	}
 	return found;
+}
+
+function declaredNames(statement: ts.Statement): string[] {
+	if (ts.isVariableStatement(statement)) {
+		return statement.declarationList.declarations.flatMap(({ name }) => (ts.isIdentifier(name) ? [name.text] : []));
+	}
+	const declares = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement);
+	return declares && statement.name ? [statement.name.text] : [];
 }
 
 /** `export class C`, `export default class C`, `export const C = class`, `export function f`. */
@@ -233,20 +251,17 @@ export function spelledInBundle(names: Iterable<string>, name: string): string |
 	return numbered.length === 1 ? numbered[0] : undefined;
 }
 
-/** The function the list calls `entry`: `name`, or `Class.method`. */
-export function functionNamed(candidates: readonly BundledFunction[], entry: string): BundledFunction | undefined {
+/**
+ * The function the list calls `entry`: `name`, or `Class.method`. The name is looked for among all the
+ * module declares, so that `C.m` never comes to mean `C2.m` because C has no method that can be moved.
+ */
+export function functionNamed(module: BundledModule | undefined, entry: string): BundledFunction | undefined {
 	const [first, method] = entry.split(".") as [string, string | undefined];
-	if (method === undefined) {
-		const functions = candidates.filter((f) => f.owner === undefined);
-		const name = spelledInBundle(
-			functions.map((f) => f.name),
-			first,
-		);
-		return functions.find((f) => f.name === name);
-	}
-	const methods = candidates.filter((f) => f.owner !== undefined);
-	const owner = spelledInBundle(new Set(methods.map((f) => f.owner as string)), first);
-	return methods.find((f) => f.owner === owner && f.name === method);
+	const spelled = module && spelledInBundle(module.names, first);
+	if (spelled === undefined) return undefined;
+	return module?.functions.find((f) =>
+		method === undefined ? f.owner === undefined && f.name === spelled : f.owner === spelled && f.name === method,
+	);
 }
 
 /** Defines functions as a class body would define methods: writable, configurable, not enumerable. */
@@ -265,17 +280,12 @@ const DEFINE_METHODS_SOURCE = `var ${DEFINE_METHODS} = (function ${DEFINE_METHOD
  * what fails.
  */
 export function compileEagerly(bundle: string, list: FunctionList): { code: string; missing: string[]; count: number } {
-	const byModule = new Map<string, BundledFunction[]>();
-	for (const f of bundledFunctions(bundle)) {
-		const module = byModule.get(f.module);
-		if (module) module.push(f);
-		else byModule.set(f.module, [f]);
-	}
+	const modules = bundledModules(bundle);
 	const chosen = new Set<BundledFunction>();
 	const missing: string[] = [];
 	for (const [module, names] of Object.entries(list)) {
 		for (const name of names) {
-			const f = functionNamed(byModule.get(module) ?? [], name);
+			const f = functionNamed(modules.get(module), name);
 			if (f) chosen.add(f);
 			else missing.push(`${module}: ${name}`);
 		}
