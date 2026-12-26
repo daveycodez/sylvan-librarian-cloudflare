@@ -277,8 +277,8 @@ describe("answerInTime", () => {
 
 describe("dispatch", () => {
 	// `src/index.ts` imports `cloudflare:workers` and cannot be loaded here, so its wiring is pinned
-	// by its text: every handler runs under the deadline, with the manifest read, the alias read and
-	// the engine's calls each tracked — and it adds no retry of its own.
+	// by its text: every handler runs under the deadline, with ONE engine for the request
+	// (request-engine.ts), and the manifest read, the alias read and the engine's calls each tracked — and it adds no retry of its own.
 	const source = readFileSync(join(import.meta.dir, "../../src/index.ts"), "utf8");
 
 	test("every handler runs under the request deadline, with its stages tracked", () => {
@@ -287,7 +287,7 @@ describe("dispatch", () => {
 			/await answerInTime\(\s*\{ method: request\.method, key: resolved\.key, scryfallSurface \},\s*\(stages\) =>\s+entry\.handler\(/,
 		);
 		expect(source).toMatch(
-			/stages\s*\.track\("manifest", \(\) => resolveEngine\(request, env, ctx, engineSource\)\)\s*\.then\(\(e\) => stages\.watch\(e\)\)/,
+			/getEngine: engineOfRequest\(\(\) =>\s+stages\s*\.track\("manifest", \(\) => resolveEngine\(request, env, ctx, engineSource\)\)\s*\.then\(\(e\) => stages\.watch\(e\)\)/,
 		);
 		expect(source).toMatch(/stages\.track\("tag-aliases", \(\) =>/);
 	});
