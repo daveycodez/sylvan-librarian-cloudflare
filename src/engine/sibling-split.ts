@@ -123,7 +123,10 @@ export function splitClients(
 					return client.searchKeys(opts, inlineRows, shaping);
 				}
 				const answered = await group.reply;
-				const entry = answered?.calls.find((c) => c.partition === partition);
+				// Taken out, not looked up: `group` lives as long as the gather does, and a reply left in it
+				// would keep its keys through phase 2 (gather.ts cutPage).
+				const at = answered?.calls.findIndex((c) => c.partition === partition) ?? -1;
+				const entry = at < 0 ? undefined : answered?.calls.splice(at, 1)[0];
 				if (entry?.ok) {
 					heard(entry);
 					return entry.reply;

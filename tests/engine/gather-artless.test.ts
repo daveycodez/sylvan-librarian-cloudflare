@@ -18,6 +18,7 @@ import {
 	encodeRowPacket,
 	KEY_PACKET_FLAG_ARTLESS,
 	type KeyEntry,
+	KeyStream,
 	mergeKeyStreams,
 	mergeWithArtless,
 	NOT_INLINE,
@@ -97,7 +98,7 @@ describe("choosing and placing the art-less group's row", () => {
 	});
 
 	test("the row merges in by its own key and comes out owned by the partition that sent it", () => {
-		const streams: KeyEntry[][] = [
+		const streams = [
 			[
 				{ key: bytes(10), vpid: 0 },
 				{ key: bytes(40), vpid: 1 },
@@ -106,7 +107,7 @@ describe("choosing and placing the art-less group's row", () => {
 				{ key: bytes(20), vpid: 0 },
 				{ key: bytes(50), vpid: 1 },
 			],
-		];
+		].map(KeyStream.of);
 		// Partition 0's candidate ranks second and sorts first; partition 1's represents the group.
 		const candidates: (ArtlessCandidate | undefined)[] = [
 			{ rank: bytes(2), key: bytes(5), vpid: 77 },
@@ -124,7 +125,7 @@ describe("choosing and placing the art-less group's row", () => {
 	});
 
 	test("with no candidate the merge is the merge", () => {
-		const streams: KeyEntry[][] = [[{ key: bytes(2), vpid: 0 }], [{ key: bytes(1), vpid: 0 }]];
+		const streams = [[{ key: bytes(2), vpid: 0 }], [{ key: bytes(1), vpid: 0 }]].map(KeyStream.of);
 		expect(mergeWithArtless(streams, [undefined, undefined])).toEqual({ merged: mergeKeyStreams(streams), artless: 0 });
 	});
 });

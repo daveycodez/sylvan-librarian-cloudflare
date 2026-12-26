@@ -110,11 +110,66 @@ export interface SharedCandidate extends ArtlessCandidate {
 	art: Uint8Array;
 }
 
+/**
+ * One partition's phase-1 keys, in page order, left in the bytes they arrived in: `length` entries
+ * of `keylen: u16, key bytes, vpid: u32` from `start`.
+ *
+ * NOT AN ARRAY OF ENTRIES, and that is the point. A page at an offset past every partition's match
+ * count is merged from the query's WHOLE match set — 107k printings for a broad `unique=prints`
+ * query — and an object and a view per key came to 26–32MB a gather, held until phase 2 answered.
+ * Four such gathers at once are more than an isolate has left beside its store: DeckGen's
+ * engine-enam-p9 was reset for memory four times on 2026-12-25 while one query's deep pages were
+ * being walked, every one of them coordinated by the object its filter tree hashes to. The merge
+ * reads these bytes where they lie and allocates for the page alone.
+ */
+export class KeyStream {
+	readonly view: DataView;
+
+	constructor(
+		readonly bytes: Uint8Array,
+		readonly start: number,
+		readonly length: number,
+	) {
+		this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	}
+
+	/** `entries` framed as a packet frames them: the candidates' stream, and the tests'. */
+	static of(entries: readonly KeyEntry[]): KeyStream {
+		const bytes = new Uint8Array(entries.reduce((size, e) => size + entrySize(e), 0));
+		writeEntries(entries, bytes, new DataView(bytes.buffer), 0);
+		return new KeyStream(bytes, 0, entries.length);
+	}
+
+	/** Every entry as an object. For reading a small packet whole; the merge never does. */
+	*[Symbol.iterator](): Generator<KeyEntry> {
+		let at = this.start;
+		for (let i = 0; i < this.length; i++) {
+			const end = at + 2 + this.view.getUint16(at, true);
+			yield { key: this.bytes.subarray(at + 2, end), vpid: this.view.getUint32(end, true) };
+			at = end + 4;
+		}
+	}
+}
+
+const entrySize = (e: KeyEntry): number => 2 + e.key.byteLength + 4;
+
+/** Frame `entries` into `out` from `at`; returns where the next byte goes. */
+function writeEntries(entries: readonly KeyEntry[], out: Uint8Array, view: DataView, at: number): number {
+	for (const e of entries) {
+		view.setUint16(at, e.key.byteLength, true);
+		out.set(e.key, at + 2);
+		view.setUint32(at + 2 + e.key.byteLength, e.vpid, true);
+		at += entrySize(e);
+	}
+	return at;
+}
+
 /** A partition's phase-1 reply, decoded. */
 export interface KeyPacket {
 	/** The partition's UNPAGINATED match count (total_cards sums these). */
 	total: number;
-	entries: KeyEntry[];
+	/** Its keys, still in the packet's bytes. Checked end to end when the packet was decoded. */
+	entries: KeyStream;
 	/**
 	 * Rows for `entries[0 .. inlineRows.length)`, each still ENCODED, in whichever
 	 * shape the reply that carried the packet names (`SearchKeysReply.shape`). They
@@ -158,16 +213,15 @@ export function decodeKeyPacket(packed: Uint8Array): KeyPacket {
 	const inlineCount = view.getUint32(12, true);
 	const flags = view.getUint32(16, true);
 	const widened = (flags & KEY_PACKET_FLAG_WIDENED) !== 0;
-	const entries: KeyEntry[] = [];
 	let at = 20;
 	for (let i = 0; i < n; i++) {
 		if (at + 2 > packed.byteLength) throw new Error(`key packet truncated in entry ${i} header`);
 		const keylen = view.getUint16(at, true);
 		at += 2;
 		if (at + keylen + 4 > packed.byteLength) throw new Error(`key packet truncated in entry ${i} body`);
-		entries.push({ key: packed.subarray(at, at + keylen), vpid: view.getUint32(at + keylen, true) });
 		at += keylen + 4;
 	}
+	const entries = new KeyStream(packed, 20, n);
 	if (inlineCount > n) throw new Error(`key packet claims ${inlineCount} inline rows for ${n} entries`);
 	const inlineRows: Uint8Array[] = [];
 	for (let i = 0; i < inlineCount; i++) {
@@ -232,7 +286,7 @@ export function encodeKeyPacket(packet: {
 	const candidateSize = (c: ArtlessCandidate) => 2 + c.rank.byteLength + 2 + c.key.byteLength + 4;
 	const size =
 		20 +
-		packet.entries.reduce((s, e) => s + 2 + e.key.byteLength + 4, 0) +
+		packet.entries.reduce((s, e) => s + entrySize(e), 0) +
 		inlineRows.reduce((s, r) => s + 4 + r.byteLength, 0) +
 		(artless ? candidateSize(artless) : 0) +
 		(shared.length > 0 ? 2 + shared.reduce((s, c) => s + 16 + candidateSize(c), 0) : 0);
@@ -249,13 +303,7 @@ export function encodeKeyPacket(packet: {
 			(shared.length > 0 ? KEY_PACKET_FLAG_SHARED : 0),
 		true,
 	);
-	let at = 20;
-	for (const e of packet.entries) {
-		view.setUint16(at, e.key.byteLength, true);
-		out.set(e.key, at + 2);
-		view.setUint32(at + 2 + e.key.byteLength, e.vpid, true);
-		at += 2 + e.key.byteLength + 4;
-	}
+	let at = writeEntries(packet.entries, out, view, 20);
 	for (const row of inlineRows) {
 		view.setUint32(at, row.byteLength, true);
 		out.set(row, at + 4);
@@ -384,46 +432,90 @@ export interface MergedRef {
 	index: number;
 }
 
+/** The rows `[from, to)` of the merged order: what a merge is asked to return. */
+export interface MergeWindow {
+	from: number;
+	to: number;
+}
+
+const WHOLE: MergeWindow = { from: 0, to: Number.POSITIVE_INFINITY };
+
 /**
- * K-way merge of per-partition key streams into the global order.
+ * K-way merge of per-partition key streams into the global order, returning the refs of `window`.
  *
  * Each partition's entries arrive ALREADY SORTED by the engine (its own page of
  * `offset + limit` best keys); the merge interleaves them by memcmp. A byte-equal
  * tie — which the key encoding makes unreachable for real keys, since a total
  * order over scryfall_id rides in the suffix — breaks deterministically by
- * (partition, vpid), so the differential test's synthetic streams have one
+ * (vpid, partition), so the differential test's synthetic streams have one
  * defined answer too.
  *
- * Linear scan over k heads rather than a heap: k is the manifest's
- * partition_count (~8), so the constant matters more than the asymptote.
+ * It walks the packets' own bytes and stops at the end of the window: an entry before it costs its
+ * comparisons and nothing on the heap (see KeyStream).
+ *
+ * The streams with an entry left are kept sorted by their head entry, so the next row is always the
+ * first of them, and its stream's next entry finds its place by binary search: about four
+ * comparisons a row at twelve partitions, where scanning every head took eleven.
  */
-export function mergeKeyStreams(streams: KeyEntry[][]): MergedRef[] {
-	const heads = streams.map(() => 0);
-	const out: MergedRef[] = [];
-	for (;;) {
-		let best = -1;
-		for (let p = 0; p < streams.length; p++) {
-			const at = heads[p] as number;
-			const entries = streams[p] as KeyEntry[];
-			if (at >= entries.length) continue;
-			if (best === -1) {
-				best = p;
-				continue;
-			}
-			const bestEntries = streams[best] as KeyEntry[];
-			const bestEntry = bestEntries[heads[best] as number] as KeyEntry;
-			const entry = entries[at] as KeyEntry;
-			const cmp = compareKeys(entry.key, bestEntry.key);
-			if (cmp < 0 || (cmp === 0 && entry.vpid < bestEntry.vpid)) best = p;
-			// cmp === 0 with equal vpids across partitions: lower partition index
-			// wins by iteration order (p ascends and strict < never replaces).
+export function mergeKeyStreams(streams: readonly KeyStream[], { from, to }: MergeWindow = WHOLE): MergedRef[] {
+	/** Per stream, its head entry: the key's bounds in the stream's bytes, its vpid, its local index. */
+	const keyAt = streams.map(() => 0);
+	const keyEnd = streams.map(() => 0);
+	const vpid = streams.map(() => 0);
+	const index = streams.map(() => 0);
+	const readHead = (p: number, at: number): void => {
+		const { view } = streams[p] as KeyStream;
+		const end = at + 2 + view.getUint16(at, true);
+		keyAt[p] = at + 2;
+		keyEnd[p] = end;
+		vpid[p] = view.getUint32(end, true);
+	};
+	/** Whether stream `a`'s head comes before stream `b`'s. Total: `a !== b`. */
+	const before = (a: number, b: number): boolean => {
+		const aBytes = (streams[a] as KeyStream).bytes;
+		const bBytes = (streams[b] as KeyStream).bytes;
+		let i = keyAt[a] as number;
+		let j = keyAt[b] as number;
+		const aLength = (keyEnd[a] as number) - i;
+		const bLength = (keyEnd[b] as number) - j;
+		for (const end = i + Math.min(aLength, bLength); i < end; i++, j++) {
+			const d = (aBytes[i] as number) - (bBytes[j] as number);
+			if (d !== 0) return d < 0;
 		}
-		if (best === -1) return out;
-		const entries = streams[best] as KeyEntry[];
-		const index = heads[best] as number;
-		out.push({ partition: best, vpid: (entries[index] as KeyEntry).vpid, index });
-		heads[best] = index + 1;
+		if (aLength !== bLength) return aLength < bLength;
+		const d = (vpid[a] as number) - (vpid[b] as number);
+		return d !== 0 ? d < 0 : a < b;
+	};
+	/** The streams with an entry left, LAST first, so that taking the next row is a pop. */
+	const order: number[] = [];
+	const place = (p: number): void => {
+		let low = 0;
+		let high = order.length;
+		while (low < high) {
+			const mid = (low + high) >> 1;
+			if (before(p, order[mid] as number)) low = mid + 1;
+			else high = mid;
+		}
+		order.splice(low, 0, p);
+	};
+	for (let p = 0; p < streams.length; p++) {
+		const { length, start } = streams[p] as KeyStream;
+		if (length === 0) continue;
+		readHead(p, start);
+		place(p);
 	}
+	const out: MergedRef[] = [];
+	for (let rank = 0; rank < to; rank++) {
+		const p = order.pop();
+		if (p === undefined) break;
+		const at = index[p] as number;
+		if (rank >= from) out.push({ partition: p, vpid: vpid[p] as number, index: at });
+		index[p] = at + 1;
+		if (at + 1 === (streams[p] as KeyStream).length) continue;
+		readHead(p, (keyEnd[p] as number) + 4);
+		place(p);
+	}
+	return out;
 }
 
 /**
@@ -462,13 +554,13 @@ export function pickArtless(candidates: readonly (ArtlessCandidate | undefined)[
  * the order was never claimed.
  */
 export function mergeWithArtless(
-	streams: KeyEntry[][],
+	streams: readonly KeyStream[],
 	candidates: readonly (ArtlessCandidate | undefined)[],
 ): { merged: MergedRef[]; artless: 0 | 1 } {
 	const owner = pickArtless(candidates);
 	if (owner === undefined) return { merged: mergeKeyStreams(streams), artless: 0 };
 	const { key, vpid } = candidates[owner] as ArtlessCandidate;
-	const merged = mergeKeyStreams([...streams, [{ key, vpid }]]);
+	const merged = mergeKeyStreams([...streams, KeyStream.of([{ key, vpid }])]);
 	for (let i = 0; i < merged.length; i++) {
 		if ((merged[i] as MergedRef).partition === streams.length) {
 			merged[i] = { partition: owner, vpid, index: NOT_INLINE };
@@ -504,7 +596,7 @@ export function pickShared(
 /**
  * {@link mergeKeyStreams}, with every row a `unique=art` answer keeps apart merged in by its own
  * key: the art-less group's one, and one for each artwork two cards share. `apart` is how many
- * there are, which is what the gather adds to the summed total.
+ * there are, in `window` or not, which is what the gather adds to the summed total.
  *
  * The chosen candidates join the merge as ONE more stream, sorted by key — however many there are
  * (a query matching every card with extras has a few hundred), the merge stays one comparison a
@@ -514,18 +606,20 @@ export function pickShared(
  * one after them is past the window.
  */
 export function mergeApart(
-	streams: KeyEntry[][],
+	streams: readonly KeyStream[],
 	artless: readonly (ArtlessCandidate | undefined)[],
 	shared: readonly (readonly SharedCandidate[] | undefined)[],
+	window: MergeWindow = WHOLE,
 ): { merged: MergedRef[]; apart: number } {
 	const chosen: { partition: number; candidate: ArtlessCandidate }[] = pickShared(shared);
 	const owner = pickArtless(artless);
 	if (owner !== undefined) chosen.push({ partition: owner, candidate: artless[owner] as ArtlessCandidate });
-	if (chosen.length === 0) return { merged: mergeKeyStreams(streams), apart: 0 };
+	if (chosen.length === 0) return { merged: mergeKeyStreams(streams, window), apart: 0 };
 	chosen.sort((a, b) => compareKeys(a.candidate.key, b.candidate.key) || a.partition - b.partition);
 	// The extra stream's "vpid" is the candidate's place in `chosen`, so the merge's tiebreak on
 	// equal keys is that order and each ref leads back to its candidate.
-	const merged = mergeKeyStreams([...streams, chosen.map((c, i) => ({ key: c.candidate.key, vpid: i }))]);
+	const candidates = KeyStream.of(chosen.map((c, i) => ({ key: c.candidate.key, vpid: i })));
+	const merged = mergeKeyStreams([...streams, candidates], window);
 	for (let i = 0; i < merged.length; i++) {
 		const ref = merged[i] as MergedRef;
 		if (ref.partition !== streams.length) continue;
@@ -536,22 +630,15 @@ export function mergeApart(
 }
 
 /**
- * The page cut, and the phase-2 shopping list: rows `[offset, offset+limit)` of
- * the merged order, grouped by owning partition WITH their global positions, so
- * the splice can put each fetched row back in merged order.
+ * The phase-2 shopping list: the page's rows grouped by owning partition, in
+ * merged order, so the splice can put each fetched row back where it belongs.
  *
  * `carried` says how many rows each partition already sent inline. A page row
  * whose local index falls inside its partition's carried prefix is NOT in the
  * shopping list — that is the whole saving — and a partition that owes nothing
  * does not appear in the map at all, so it is never called.
  */
-export function selectPage(
-	merged: MergedRef[],
-	offset: number,
-	limit: number,
-	carried: number[] = [],
-): { page: MergedRef[]; byPartition: Map<number, number[]> } {
-	const page = merged.slice(offset, offset + limit);
+export function owedRows(page: readonly MergedRef[], carried: readonly number[] = []): Map<number, number[]> {
 	const byPartition = new Map<number, number[]>();
 	for (const ref of page) {
 		if (ref.index < (carried[ref.partition] ?? 0)) continue;
@@ -559,7 +646,7 @@ export function selectPage(
 		if (list) list.push(ref.vpid);
 		else byPartition.set(ref.partition, [ref.vpid]);
 	}
-	return { page, byPartition };
+	return byPartition;
 }
 
 /**
@@ -946,68 +1033,44 @@ async function askKeys(
 	return replies;
 }
 
+/** What phase 1 leaves for phase 2: the page's refs, who owes which of its rows, and nothing else. */
+interface PageCut extends Omit<GatheredPage, "slots"> {
+	page: MergedRef[];
+	byPartition: Map<number, number[]>;
+	/** Per partition: the rows its keys carried, whether they are a previous build's, and the archive
+	 * they are of. */
+	inlineRows: Uint8Array[][];
+	legacy: boolean[];
+	storeKeys: string[];
+}
+
+const NO_PAGE = {
+	total: 0,
+	widened: false,
+	page: [] as MergedRef[],
+	byPartition: new Map<number, number[]>(),
+	inlineRows: [] as Uint8Array[][],
+	legacy: [] as boolean[],
+	storeKeys: [] as string[],
+};
+
 /**
- * Both phases, start to finish: keys from every partition on ONE pinned
- * generation, merged bytewise, cut to the page, rows fetched from their owners
- * and reassembled in merged order.
- *
- * Returns the page's rows as BYTES in the requested shape. Nothing here parses
- * a row: the card-object page is `joinJsonArray(slots)` and that is the whole
- * cost the coordinator pays per row. The one exception is a partition still on
- * a build that predates row shaping, whose rows arrive as row JSON and are
- * reshaped here — and only the rows the page kept.
+ * Phase 1 and the page cut. A FUNCTION OF ITS OWN so that the replies die with it: past page 1 they
+ * are megabytes of keys (up to 10MB for a query matching the whole corpus) of which the page needs
+ * its own refs, and as locals of runTwoPhase they lived until phase 2 had answered. Whatever is
+ * returned here is held across that wait, so nothing returned may view a key packet, but for a
+ * first page's inline rows, which are the page itself.
  */
-export async function runTwoPhase(
-	partitionClients: PartitionClient[],
+async function cutPage(
+	clients: PartitionClient[],
 	opts: EngineSearchOptions,
-	gatherShaping: GatherShaping,
-	sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-	observer: GatherObserver | null = null,
-): Promise<GatheredPage> {
-	const { decodeLz4, onlyBuild, stillWanted, ...shaping } = gatherShaping;
-	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
-	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
-	const clients = (observer?.observe(partitionClients) ?? partitionClients).map((c) =>
-		tolerateUnknownShape(c, shaping.shape),
-	);
-	// Phase 1 asks every partition for its best `offset + limit` keys FROM ZERO,
-	// never for its own page at `offset`. The distinction is the whole
-	// correctness argument of the merge: the global rows [offset, offset+limit)
-	// are a subset of the union of the per-partition rows [0, offset+limit), and
-	// of NOTHING smaller — a partition's own [offset, offset+limit) window can
-	// miss every row the global page wanted from it, and once `offset` passes a
-	// partition's match count that partition contributes nothing at all. Asking
-	// with the caller's offset made page 1 right (offset 0 is the same request)
-	// and every later page silently wrong, or a 404 when the merge came back
-	// empty. `selectPage` below applies the caller's offset ONCE, to the merged
-	// order, which is the only place it means anything.
-	// DEEP PAGES ARE PROBED FOR THEIR TOTAL FIRST. Phase 1 below asks for
-	// `offset + limit` keys per partition, so a page past the end of a broad
-	// query — `page=99999999`, which Scryfall answers with a 422 and a count —
-	// used to make every partition sort and serialize every match it holds, and
-	// this gather decode all of them, to learn that the offset exceeded the
-	// total. One key per partition carries the exact unpaginated total (the
-	// packet's `total` is never paginated), so a page that starts at or past it
-	// is answered from that alone. `limit: 1` rather than 0 because upstream
-	// gives `limit=0` a meaning of its own. Legitimate deep pages pay one cheap
-	// extra round trip; pages under the threshold are untouched.
-	let acquireMs = 0;
-	if (opts.offset >= DEEP_OFFSET_PROBE) {
-		observer?.phase("probe");
-		const probe = await askKeys(clients, { ...opts, offset: 0, limit: 1 }, 0, shaping, sleep);
-		observer?.phase("page");
-		acquireMs = probe.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), 0);
-		const probed = probe.map((r) => decodeKeyPacket(decodeReply(r, undefined, undefined)));
-		// The art-less group's row is in no partition's total, and neither is the row of an
-		// artwork two cards share — see ArtlessCandidate and SharedCandidate.
-		const total =
-			probed.reduce((sum, p) => sum + p.total, 0) +
-			(pickArtless(probed.map((p) => p.artless)) === undefined ? 0 : 1) +
-			pickShared(probed.map((p) => p.shared)).length;
-		if (opts.offset >= total) {
-			return { total, slots: [], acquireMs, widened: probed[0]?.widened ?? false, builtAt: pinnedBuild(probe) };
-		}
-	}
+	{ decodeLz4, onlyBuild, stillWanted, ...shaping }: GatherShaping,
+	sleep: (ms: number) => Promise<void>,
+	observer: GatherObserver | null,
+	/** Which clients answer in this object, for the observer: a wrapped client no longer says. */
+	locals: readonly boolean[],
+	probedMs: number,
+): Promise<PageCut> {
 	// Clamped to u32 as a safety net: `QueryOptions` deserializes `limit` as a
 	// 32-bit usize on wasm32, and an offset that overflowed it was a 500 where
 	// Scryfall answers 422. With the probe in front this bound is reached only
@@ -1027,11 +1090,11 @@ export async function runTwoPhase(
 	const replies = await askKeys(clients, phase1, budget, asked, sleep);
 	observer?.phase("page");
 
-	acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), acquireMs);
+	const acquireMs = replies.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), probedMs);
 
 	const builtAt = pinnedBuild(replies);
 	if (onlyBuild !== undefined && builtAt !== onlyBuild) {
-		return { total: 0, slots: [], acquireMs, widened: false, builtAt };
+		return { ...NO_PAGE, acquireMs, builtAt };
 	}
 
 	// Version gate BEFORE any merge: memcmp across key encodings is meaningless.
@@ -1067,7 +1130,7 @@ export async function runTwoPhase(
 	}
 
 	if (accept !== undefined && stillWanted !== undefined && !(await stillWanted())) {
-		return { total: 0, slots: [], acquireMs, widened: false, builtAt, discarded: true };
+		return { ...NO_PAGE, acquireMs, builtAt, discarded: true };
 	}
 
 	// The replies are final here — one build, one key encoding, the shape asked — so a compressed one
@@ -1079,20 +1142,87 @@ export async function runTwoPhase(
 	// `unique=art` only, and only when the query matches a printing with no illustration id or
 	// one whose artwork another card carries: one row for all the former, one for each such
 	// artwork, chosen among the partitions' candidates, merged in and counted once each.
-	const { merged, apart } = mergeApart(
+	const { merged: window, apart } = mergeApart(
 		packets.map((p) => p.entries),
 		packets.map((p) => p.artless),
 		packets.map((p) => p.shared),
+		{ from: opts.offset, to: opts.offset + opts.limit },
 	);
 	const total = packets.reduce((s, p) => s + p.total, 0) + apart;
-	const carried = packets.map((p) => p.inlineRows.length);
-	const { page, byPartition } = selectPage(merged, opts.offset, opts.limit, carried);
-	observer?.page(
-		page,
-		packets.map((p) => p.inlineRows),
-		partitionClients.map((c) => c.who?.local === true),
+	const inlineRows = packets.map((p) => p.inlineRows);
+	const carried = inlineRows.map((rows) => rows.length);
+	const byPartition = owedRows(window, carried);
+	observer?.page(window, inlineRows, locals);
+	const storeKeys = replies.map((r) => r.storeKey);
+	return { page: window, byPartition, inlineRows, legacy, storeKeys, total, acquireMs, widened, builtAt };
+}
+
+/**
+ * Both phases, start to finish: keys from every partition on ONE pinned
+ * generation, merged bytewise, cut to the page, rows fetched from their owners
+ * and reassembled in merged order.
+ *
+ * Returns the page's rows as BYTES in the requested shape. Nothing here parses
+ * a row: the card-object page is `joinJsonArray(slots)` and that is the whole
+ * cost the coordinator pays per row. The one exception is a partition still on
+ * a build that predates row shaping, whose rows arrive as row JSON and are
+ * reshaped here — and only the rows the page kept.
+ */
+export async function runTwoPhase(
+	partitionClients: PartitionClient[],
+	opts: EngineSearchOptions,
+	gatherShaping: GatherShaping,
+	sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+	observer: GatherObserver | null = null,
+): Promise<GatheredPage> {
+	const { decodeLz4: _decode, onlyBuild: _only, stillWanted: _wanted, ...shaping } = gatherShaping;
+	// A sibling on the previous build may refuse the shape outright rather than ignore it; see
+	// tolerateUnknownShape, which turns that refusal into the legacy replies reshaped below.
+	const clients = (observer?.observe(partitionClients) ?? partitionClients).map((c) =>
+		tolerateUnknownShape(c, shaping.shape),
 	);
-	if (page.length === 0) return { total, slots: [], acquireMs, widened, builtAt };
+	// Phase 1 asks every partition for its best `offset + limit` keys FROM ZERO,
+	// never for its own page at `offset`. The distinction is the whole
+	// correctness argument of the merge: the global rows [offset, offset+limit)
+	// are a subset of the union of the per-partition rows [0, offset+limit), and
+	// of NOTHING smaller — a partition's own [offset, offset+limit) window can
+	// miss every row the global page wanted from it, and once `offset` passes a
+	// partition's match count that partition contributes nothing at all. Asking
+	// with the caller's offset made page 1 right (offset 0 is the same request)
+	// and every later page silently wrong, or a 404 when the merge came back
+	// empty. The merge's window (cutPage) applies the caller's offset ONCE, to the merged
+	// order, which is the only place it means anything.
+	// DEEP PAGES ARE PROBED FOR THEIR TOTAL FIRST. Phase 1 below asks for
+	// `offset + limit` keys per partition, so a page past the end of a broad
+	// query — `page=99999999`, which Scryfall answers with a 422 and a count —
+	// used to make every partition sort and serialize every match it holds, and
+	// this gather decode all of them, to learn that the offset exceeded the
+	// total. One key per partition carries the exact unpaginated total (the
+	// packet's `total` is never paginated), so a page that starts at or past it
+	// is answered from that alone. `limit: 1` rather than 0 because upstream
+	// gives `limit=0` a meaning of its own. Legitimate deep pages pay one cheap
+	// extra round trip; pages under the threshold are untouched.
+	let acquireMs = 0;
+	if (opts.offset >= DEEP_OFFSET_PROBE) {
+		observer?.phase("probe");
+		const probe = await askKeys(clients, { ...opts, offset: 0, limit: 1 }, 0, shaping, sleep);
+		observer?.phase("page");
+		acquireMs = probe.reduce((max, r) => Math.max(max, r.acquireMs ?? 0), 0);
+		const probed = probe.map((r) => decodeKeyPacket(decodeReply(r, undefined, undefined)));
+		// The art-less group's row is in no partition's total, and neither is the row of an
+		// artwork two cards share — see ArtlessCandidate and SharedCandidate.
+		const total =
+			probed.reduce((sum, p) => sum + p.total, 0) +
+			(pickArtless(probed.map((p) => p.artless)) === undefined ? 0 : 1) +
+			pickShared(probed.map((p) => p.shared)).length;
+		if (opts.offset >= total) {
+			return { total, slots: [], acquireMs, widened: probed[0]?.widened ?? false, builtAt: pinnedBuild(probe) };
+		}
+	}
+	const locals = partitionClients.map((c) => c.who?.local === true);
+	const cut = await cutPage(clients, opts, gatherShaping, sleep, observer, locals, acquireMs);
+	const { page, byPartition, inlineRows, legacy, storeKeys, ...answer } = cut;
+	if (page.length === 0) return { ...answer, slots: [] };
 
 	// The previous build's rows, reshaped: parse, rebuild, encode. Only ever runs
 	// for a legacy partition, and only over the rows the page kept.
@@ -1102,8 +1232,6 @@ export async function runTwoPhase(
 	// Phase 2, only to the partitions that STILL owe rows after the inline prefixes
 	// are accounted for, in parallel, pinned. On the common page this map is empty
 	// and the whole block is skipped.
-	const pinnedKeyOf = new Map<number, string>();
-	for (let p = 0; p < replies.length; p++) pinnedKeyOf.set(p, (replies[p] as SearchKeysReply).storeKey);
 	const fetched = new Map<number, Uint8Array[]>();
 	observer?.phase("rows");
 	await Promise.all(
@@ -1111,7 +1239,7 @@ export async function runTwoPhase(
 			const reply = await (clients[partition] as PartitionClient).fetchRows(
 				vpids,
 				opts.fields,
-				pinnedKeyOf.get(partition) as string,
+				storeKeys[partition] as string,
 				shaping,
 			);
 			let frames: Uint8Array[];
@@ -1141,13 +1269,13 @@ export async function runTwoPhase(
 	// lost the merge are never touched, and the ones that won are never decoded.
 	const cursors = new Map<number, number>();
 	const slots = page.map((ref) => {
-		const inline = (packets[ref.partition] as KeyPacket).inlineRows[ref.index];
+		const inline = (inlineRows[ref.partition] as Uint8Array[])[ref.index];
 		if (inline !== undefined) return legacy[ref.partition] ? reshapeLegacy(inline) : inline;
 		const at = cursors.get(ref.partition) ?? 0;
 		cursors.set(ref.partition, at + 1);
 		return (fetched.get(ref.partition) as Uint8Array[])[at] as Uint8Array;
 	});
-	return { total, slots, acquireMs, widened, builtAt };
+	return { ...answer, slots };
 }
 
 /** The build pinned phase-1 replies answered from (askKeys has made them agree), or "" for none. */

@@ -44,9 +44,10 @@ describe("query_keys wire fixture (Rust packer ↔ gather.ts codec)", () => {
 			expect(entry.vpid).toBeGreaterThanOrEqual(0);
 		}
 		// The stream arrives in page order: bytewise nondecreasing under the merge comparator.
-		for (let i = 1; i < packet.entries.length; i++) {
-			const prev = packet.entries[i - 1];
-			const cur = packet.entries[i];
+		const entries = [...packet.entries];
+		for (let i = 1; i < entries.length; i++) {
+			const prev = entries[i - 1];
+			const cur = entries[i];
 			if (prev === undefined || cur === undefined) throw new Error("unreachable");
 			expect(compareKeys(prev.key, cur.key)).toBeLessThanOrEqual(0);
 		}
@@ -101,12 +102,12 @@ describe("query_keys wire fixture (Rust packer ↔ gather.ts codec)", () => {
 		// The candidate's key is a sort key like any entry's: same version byte, and "wirebeta"
 		// sorts after the entry's "wirealpha" under the one comparator the merge has.
 		expect(artless.key[0]).toBe(fixture.sort_key_version);
-		expect(compareKeys((packet.entries[0] as { key: Uint8Array }).key, artless.key)).toBeLessThan(0);
+		expect(compareKeys(([...packet.entries][0] as { key: Uint8Array }).key, artless.key)).toBeLessThan(0);
 		// With no prefer and a name order, the rank is rule 0 and then that same name-order key.
 		expect(artless.rank[0]).toBe(0);
 		expect([...artless.rank.subarray(1)]).toEqual([...artless.key]);
 		// Wire Beta is the second card of three; its printing is not the entry's.
-		expect(artless.vpid).not.toBe((packet.entries[0] as { vpid: number }).vpid);
+		expect(artless.vpid).not.toBe(([...packet.entries][0] as { vpid: number }).vpid);
 		// Cut anywhere inside the trailer, the packet is refused.
 		const bytes = hexBytes(fixture.artless_packed_hex);
 		expect(() => decodeKeyPacket(bytes.subarray(0, bytes.length - 3))).toThrow();
@@ -128,12 +129,12 @@ describe("query_keys wire fixture (Rust packer ↔ gather.ts codec)", () => {
 		expect(candidate.art.byteLength).toBe(16);
 		// Wire Alpha represents the artwork: a sort key like any entry's, sorting before Wire Gamma's.
 		expect(candidate.key[0]).toBe(fixture.sort_key_version);
-		expect(compareKeys(candidate.key, (packet.entries[0] as { key: Uint8Array }).key)).toBeLessThan(0);
+		expect(compareKeys(candidate.key, ([...packet.entries][0] as { key: Uint8Array }).key)).toBeLessThan(0);
 		// With no prefer: rule 0, then whether the row is the artwork's recorded representative
 		// (neither card's is, here: 2), then the name-order key.
 		expect([...candidate.rank.subarray(0, 2)]).toEqual([0, 2]);
 		expect([...candidate.rank.subarray(2)]).toEqual([...candidate.key]);
-		expect(candidate.vpid).not.toBe((packet.entries[0] as { vpid: number }).vpid);
+		expect(candidate.vpid).not.toBe(([...packet.entries][0] as { vpid: number }).vpid);
 		// Cut anywhere inside the trailer, the packet is refused.
 		const bytes = hexBytes(fixture.shared_packed_hex);
 		for (const cut of [1, 3, 5, 40]) expect(() => decodeKeyPacket(bytes.subarray(0, bytes.length - cut))).toThrow();

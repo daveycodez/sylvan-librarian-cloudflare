@@ -20,6 +20,7 @@ import {
 	KEY_PACKET_FLAG_ARTLESS,
 	KEY_PACKET_FLAG_SHARED,
 	type KeyEntry,
+	KeyStream,
 	mergeApart,
 	mergeKeyStreams,
 	NOT_INLINE,
@@ -136,7 +137,7 @@ describe("choosing and placing the rows of the artworks two cards share", () => 
 	});
 
 	test("each row merges in by its own key and comes out owned by the partition that sent it", () => {
-		const streams: KeyEntry[][] = [
+		const streams = [
 			[
 				{ key: bytes(10), vpid: 0 },
 				{ key: bytes(40), vpid: 1 },
@@ -145,7 +146,7 @@ describe("choosing and placing the rows of the artworks two cards share", () => 
 				{ key: bytes(20), vpid: 0 },
 				{ key: bytes(50), vpid: 1 },
 			],
-		];
+		].map(KeyStream.of);
 		// Artwork 1: partition 0's candidate ranks second and sorts first; partition 1's is the row.
 		// Artwork 2: only partition 0 holds it. And the art-less group, from partition 1.
 		const shared = [[c(1, [2], 5, 77), c(2, [0], 60, 66)], [c(1, [1], 30, 88)]];
@@ -164,7 +165,7 @@ describe("choosing and placing the rows of the artworks two cards share", () => 
 	});
 
 	test("with no candidate the merge is the merge", () => {
-		const streams: KeyEntry[][] = [[{ key: bytes(2), vpid: 0 }], [{ key: bytes(1), vpid: 0 }]];
+		const streams = [[{ key: bytes(2), vpid: 0 }], [{ key: bytes(1), vpid: 0 }]].map(KeyStream.of);
 		expect(mergeApart(streams, [undefined, undefined], [undefined, []])).toEqual({
 			merged: mergeKeyStreams(streams),
 			apart: 0,
