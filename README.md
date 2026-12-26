@@ -238,7 +238,7 @@ remaining wakes skip the network and pay only the in-wasm inflate. Reverting to 
 [src/engine/store-kv.ts](src/engine/store-kv.ts) for both halves measured.
 
 **Publishing** is one chunk per partition (each cut under KV's 25 MiB value cap
-and gzipped before the put), plus the 2MB routing filter, then the manifest
+and gzipped before the put), plus the ~758KB routing filter, then the manifest
 as the commit point — written last, because a manifest naming chunks that are
 not in KV yet is exactly the state a reader must never see. Generations are
 retained by role (`src/engine/kv-retention.ts`): the live one, the one it
@@ -325,13 +325,18 @@ start an isolate, 2.5ms on one where about 2% do. A cold search over 10ms relies
 the leeway Cloudflare gives a Worker that goes over "infrequently", which it does
 not put a number on.
 
-Three rules follow. A first request reads only what it uses: the routing filter
-waits for a request that routes by it or for the isolate's second one, and a tag is
-looked up in the oracle-tags blob's text rather than in a Map of all of it. A lookup
-a query can repeat must not cost a scan: that text is binary-searched, because a
-query holds up to ~300 tags. And do not warm the parser at module scope: in local
-workerd that took ~1.2ms off the first search and added ~12ms to every isolate
+Three rules follow. A lookup in a fresh isolate should not index what it reads once:
+a tag is looked up in the oracle-tags blob's text rather than in a Map of all of it.
+Nor may a lookup a query can repeat cost a scan: that text is binary-searched,
+because a query holds up to ~300 tags. And do not warm the parser at module scope: in
+local workerd that took ~1.2ms off the first search and added ~12ms to every isolate
 start, the Durable Objects' included.
+
+The routing filter's load stays on an isolate's first request, though most searches
+never read it. Putting it off to the second saves the first about 1ms of local CPU,
+and costs Durable Object requests: with no copy in the colo, a by-id lookup that
+comes second then asks all twelve partitions instead of one, and so does each lookup
+overlapping it.
 
 **The history of the startup figure**, from here to "Request work, warm". It was
 written when startup was taken to be most of what a cold `/search` is billed for

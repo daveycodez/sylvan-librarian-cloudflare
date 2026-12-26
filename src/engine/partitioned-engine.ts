@@ -351,17 +351,17 @@ export { nameReplySettles };
 
 // ── The routing filter (src/engine/routing-filter.ts) ─────────────────────────
 //
-// A 2MB KV value (2,000,560 bytes on 2026-12-25) that answers "which partition owns this
-// printing id?" for every addressable id in the build — scryfall_id, illustration_id and the
-// five external namespaces, 1.23M keys on the real corpus — and the same for a card's name. It
-// turns the bare-UUID routes from an N-way fan-out into ONE RPC.
+// A ~740KB KV value that answers "which partition owns this printing id?" for
+// every addressable id in the build — scryfall_id, illustration_id and the five
+// external namespaces, 1.23M keys on the real corpus. It turns the bare-UUID
+// routes from an N-way fan-out into ONE RPC.
 //
-// NEVER WAITED ON FOR KV. The load is started by the first request that has a use for it, or by the
-// isolate's second request whatever it asks (liveRoutingFilter). It reads the colo's Cache API
-// copy first (edge-cache.ts) and KV only on a miss. A ROUTABLE request (a bare id, an address, a
-// name, a collection key) may wait for that first stage — the colo copy, a same-machine read — for
-// at most ROUTING_WAIT_MS; everything else, and every wait that runs out, fans out exactly as before, which is always correct on its own. What must never
-// happen is a 2MB cross-colo KV read in front of a 6ms point lookup.
+// NEVER WAITED ON FOR KV. The first request in a fresh isolate finds nothing cached and starts the
+// load, which reads the colo's Cache API copy first (edge-cache.ts) and KV only on a miss. A
+// ROUTABLE request (a bare id, an address, a collection key) may wait for that first stage — the
+// colo copy, a same-machine read — for at most ROUTING_WAIT_MS; everything else, and every wait
+// that runs out, fans out exactly as before, which is always correct on its own. What must never
+// happen is a 740KB cross-colo KV read in front of a 6ms point lookup.
 //
 // Why wait at all (backlog n1): before this, the first lookups of every fresh isolate asked all ten
 // partitions — 27 of 135 single-address batches right after b3, ~100k DO calls a day.
@@ -452,17 +452,9 @@ function startRoutingLoad(
 	return routingLoad;
 }
 
-/** The build the last request without the filter was pinned to (`liveRoutingFilter`). */
-let routingAskedFor: string | null = null;
-
 /**
- * The routing filter for this request's pinned build, if the isolate already has it, else null. The
- * SECOND request to find it missing starts a background load for the ones after it.
- *
- * Not the first: most searches never look at the filter, one that does loads it itself
- * (`routingFilterSoon`), and an isolate's first request already runs every other line for the first
- * time. On a quiet deployment most isolates answer one request or two, so the 2MB they each read
- * went to nobody. An isolate that is asked again is one worth preparing.
+ * The routing filter for this request's pinned build, if the isolate already has
+ * it — otherwise null, plus a background load so the next request does.
  */
 export function liveRoutingFilter(
 	env: Env,
@@ -473,8 +465,7 @@ export function liveRoutingFilter(
 	if (!builtAt) return null;
 	const cached = routingCache;
 	if (cached?.builtAt === builtAt) return cached.filter;
-	if (routingAskedFor === builtAt) startRoutingLoad(env, manifest, builtAt, waitUntil);
-	else routingAskedFor = builtAt;
+	startRoutingLoad(env, manifest, builtAt, waitUntil);
 	return null;
 }
 
@@ -508,7 +499,6 @@ export async function routingFilterSoon(
 export function forgetLiveRoutingFilter(): void {
 	routingCache = null;
 	routingLoad = null;
-	routingAskedFor = null;
 }
 
 /** Sum per-partition histograms key-wise (catalog types/keywords). */
