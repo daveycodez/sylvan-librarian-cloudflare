@@ -15,7 +15,14 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
-import { AHEAD_BUDGET_BYTES, ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
+import {
+	AHEAD_BUDGET_BYTES,
+	ISOLATE_KEYS,
+	KEY_BUDGET_BYTES,
+	KEY_SAMPLES,
+	keyBytes,
+	sampleKeys,
+} from "../../src/engine/deep-page";
 import type { RowShaping } from "../../src/engine/gather";
 import { carriedBytes, carryRows } from "../../src/engine/next-page";
 import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
@@ -2152,14 +2159,14 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 	interface Region {
 		cold?: boolean;
 		old?: number[];
-		stuck?: number;
+		stuck?: number[];
 		landing?: Promise<void>;
 		dropped?: number;
 		broken?: boolean;
 	}
 	/** The coordinator and its siblings: `old` ones have never heard of `carry`; `stuck` is late with its
 	 * first answer, until `landing` if given, and `dropped` loses it. */
-	function region({ cold = false, old = [], stuck = -1, landing, dropped = -1, broken = false }: Region = {}) {
+	function region({ cold = false, old = [], stuck = [], landing, dropped = -1, broken = false }: Region = {}) {
 		gatherStore = {
 			ownLoad: Promise.resolve(),
 			loaded: !cold,
@@ -2185,7 +2192,7 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 				const first = seen.asked.filter((a) => a === `keys:${p}`).length === 1;
 				await new Promise((resolve) => setTimeout(resolve, 1));
 				if (p === dropped && first) throw Object.assign(new Error("Network connection lost."), { retryable: true });
-				if (p === stuck && first) {
+				if (stuck.includes(p) && first) {
 					setTimeout(() => {
 						clock += 600;
 					}, 3);
@@ -2286,7 +2293,7 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
 		const quiet = spyOn(console, "warn").mockImplementation(() => {});
 		try {
-			for (const fault of [{ stuck: 4 }, { dropped: 4 }]) {
+			for (const fault of [{ stuck: [4] }, { dropped: 4 }]) {
 				const query = JSON.stringify(fault);
 				await region().get(query, LIMIT);
 				const { get, seen } = region(fault);
@@ -2307,15 +2314,12 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 		try {
 			await region().get("late", LIMIT);
 			resetSiblingMemoryForTests();
-			const { get, seen } = region({ cold: true, stuck: 10, landing });
+			const { get, seen } = region({ cold: true, stuck: [10], landing });
 			expect(await get("late", 2 * LIMIT)).toMatchObject({ keys: 12, rows: 0, carries: 12 });
 			expect(seen.groups).toBe(1);
-			// The page is out and p10's first call is not back: one sibling's rows are still to come.
-			expect(ISOLATE_KEYS.held).toBeGreaterThan(carriedBytes(1));
-			expect(ISOLATE_KEYS.spare(AHEAD_BUDGET_BYTES)).toBeNull();
-			const rest = ISOLATE_KEYS.spare(AHEAD_BUDGET_BYTES - carriedBytes(1));
-			expect(rest).not.toBeNull();
-			rest?.release();
+			// The page is out and p10's first call is not back: its rows are still to come, and are counted
+			// once for the invocation that asked and once for the hedge.
+			expect(ISOLATE_KEYS.ahead).toBe(carriedBytes(2));
 			land();
 			await new Promise((resolve) => setTimeout(resolve, 5));
 			expect(ISOLATE_KEYS.held).toBe(0);
@@ -2323,6 +2327,85 @@ describe("a later page of cards through the real coordinator (next-page.ts)", ()
 			land();
 			quiet.mockRestore();
 			restoreHedge();
+		}
+	});
+
+	describe("no copy of a sibling's rows is asked for without room for it", () => {
+		/** Runs `body` with every hedge at once, and gives the most rows ahead that were ever counted. */
+		async function mostAhead(body: () => Promise<void>): Promise<number> {
+			const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+			const quiet = spyOn(console, "warn").mockImplementation(() => {});
+			const { hold } = ISOLATE_KEYS;
+			let most = 0;
+			const watched = spyOn(ISOLATE_KEYS, "hold").mockImplementation((...args) => {
+				const lease = hold.apply(ISOLATE_KEYS, args);
+				most = Math.max(most, ISOLATE_KEYS.ahead);
+				return lease;
+			});
+			try {
+				await body();
+				await new Promise((resolve) => setTimeout(resolve, 45)); // let what is late land
+				expect(ISOLATE_KEYS.held).toBe(0);
+			} finally {
+				watched.mockRestore();
+				quiet.mockRestore();
+				restoreHedge();
+			}
+			expect(most).toBeLessThanOrEqual(AHEAD_BUDGET_BYTES);
+			return most;
+		}
+
+		// How many siblings' rows there is room for, and what the gather then asks. Eleven for the gather;
+		// cold, six more for its second invocation; and one for the hedge.
+		for (const [what, cold, room, asked] of [
+			["warm, a hedge with room", false, 12, { keys: 12, rows: 0, carries: 12 }],
+			["warm, a hedge without", false, 11, { keys: 12, rows: 1, carries: 11 }],
+			["cold, a hedge with room", true, 18, { keys: 12, rows: 0, carries: 12 }],
+			["cold, a hedge without", true, 17, { keys: 12, rows: 1, carries: 11 }],
+			["cold, a second invocation without", true, 16, { keys: 12, rows: 6, carries: 5 }],
+		] as const) {
+			test(what, async () => {
+				await region().get(what, LIMIT);
+				resetSiblingMemoryForTests();
+				const most = await mostAhead(async () => {
+					const others = ISOLATE_KEYS.spare(AHEAD_BUDGET_BYTES - carriedBytes(room));
+					const { get } = region({ cold, stuck: [10] });
+					expect(await get(what, 2 * LIMIT)).toMatchObject(asked);
+					others?.release();
+				});
+				expect(most).toBe(AHEAD_BUDGET_BYTES - (what.includes("invocation") ? carriedBytes(5) : 0));
+			});
+		}
+
+		// Two leave each second invocation its room, to the last sibling, and three leave it none.
+		for (const [pages, late] of [
+			[2, 4],
+			[3, 0],
+		] as const) {
+			test(`${pages} split pages at once, each with two late calls, beside all the keys there is room for`, async () => {
+				const queries = Array.from({ length: pages }, (_, i) => `split ${i} of ${pages}`);
+				for (const query of queries) await region().get(query, LIMIT);
+				resetSiblingMemoryForTests();
+				const { promise: landing, resolve: land } = Promise.withResolvers<void>();
+				const most = await mostAhead(async () => {
+					const regions = queries.map(() => region({ cold: true, stuck: [10, 11], landing }));
+					await Promise.all(regions.map(({ get }, i) => get(queries[i] as string, 2 * LIMIT)));
+					expect(regions.map(({ seen }) => seen.groups)).toEqual(queries.map(() => 1));
+					// Every page is out, and its two late calls are not back.
+					expect(ISOLATE_KEYS.ahead).toBe(carriedBytes(late));
+					expect(ISOLATE_KEYS.keys).toBe(pages * 2 * keyBytes(3 * LIMIT));
+					// Keys have all the room there is but for theirs, and rows only what is their own.
+					const left = KEY_BUDGET_BYTES - ISOLATE_KEYS.keys;
+					expect(ISOLATE_KEYS.take(left + 1, 1)).toBeNull();
+					const keys = ISOLATE_KEYS.take(left, 1);
+					expect(keys).not.toBeNull();
+					expect(ISOLATE_KEYS.spare(1)).toBeNull();
+					expect(ISOLATE_KEYS.held).toBe(KEY_BUDGET_BYTES + carriedBytes(late));
+					keys?.release();
+					land();
+				});
+				expect(most).toBe(carriedBytes(pages === 2 ? 34 : 33));
+			});
 		}
 	});
 

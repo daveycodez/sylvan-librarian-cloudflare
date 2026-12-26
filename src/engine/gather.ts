@@ -1227,6 +1227,10 @@ async function askKeys(
 	// Stragglers are re-asked together, as phase 1 asked them: several partitions mid-commit is
 	// the common case of a publish fan-out, and asking them in turn cost a full RPC per straggler.
 	const reissue = ask;
+	// The rows a straggler sent ahead are of a build that is not the page's, and it may send more.
+	const letGo = (partitions: number[]) => {
+		for (const p of partitions) delete replies[p]?.carried;
+	};
 
 	// Pinned generation: every partition must have answered from ONE build.
 	// Swaps are monotonic, so on a mismatch the newest build wins and the
@@ -1234,6 +1238,7 @@ async function askKeys(
 	let pin = pinGeneration(replies.map((r, partition) => ({ partition, storeKey: r.storeKey })));
 	if (pin.stragglers.length > 0) {
 		await calls.wait(sleep(GATHER_REISSUE_BACKOFF_MS));
+		letGo(pin.stragglers);
 		await reissue(pin.stragglers);
 		pin = pinGeneration(replies.map((r, partition) => ({ partition, storeKey: r.storeKey })));
 	}
@@ -1248,6 +1253,7 @@ async function askKeys(
 	// throw below has always been for.
 	if (pin.stragglers.length > 0) {
 		await calls.wait(Promise.all(pin.stragglers.map((p) => (clients[p] as PartitionClient).refresh?.())));
+		letGo(pin.stragglers);
 		await reissue(pin.stragglers);
 		pin = pinGeneration(replies.map((r, partition) => ({ partition, storeKey: r.storeKey })));
 		if (pin.stragglers.length > 0) {

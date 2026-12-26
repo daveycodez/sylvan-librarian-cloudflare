@@ -20,7 +20,8 @@
 // out of turn, or of another object, or after its isolate restarted finds no cut and is gathered in
 // two rounds.
 
-import { builtAtOfStoreKey, decodeRowPacket, type MergedRef } from "./gather";
+import type { KeyBudget, KeyLease } from "./deep-page";
+import { builtAtOfStoreKey, decodeRowPacket, type MergedRef, type RowShaping } from "./gather";
 import { packRows, type ReplyEncoding, unpackRows } from "./reply-lz4";
 import type { EngineSearchOptions } from "./types";
 
@@ -106,6 +107,50 @@ export function carryRows(
 	if (vpids.length === 0) return undefined;
 	const sent = packRows(fetchRows(vpids), ask.accept, encode);
 	return sent.packed.byteLength > CARRY_MAX_BYTES ? undefined : { from, vpids, ...sent };
+}
+
+// ── The room for them ──────────────────────────────────────────────────────────
+
+/** `shaping`, asking for no rows ahead. */
+export function keysAlone({ carry: _, ...rest }: RowShaping): RowShaping {
+	return rest;
+}
+
+/**
+ * The calls one sibling (or one group of `siblings`, asked by one call) is sent for rows ahead. The
+ * gather's own room is for one answer of each. A hedge, or a retry of a call that was given up on, goes
+ * out while the first may still answer, and both answers can then be here at once: such a call is given
+ * room of its own before it is sent, or asks for keys alone.
+ */
+export class CarryCalls {
+	private out = 0;
+	private extra: KeyLease[] = [];
+
+	constructor(
+		private readonly budget: KeyBudget,
+		private readonly siblings = 1,
+	) {}
+
+	send<T>(shaping: RowShaping, call: (shaping: RowShaping) => Promise<T>): Promise<T> {
+		if (shaping.carry === undefined) return call(shaping);
+		if (this.out > 0) {
+			const lease = this.budget.spare(carriedBytes(this.siblings));
+			if (lease === null) return call(keysAlone(shaping));
+			this.extra.push(lease);
+		}
+		this.out += 1;
+		const sent = call(shaping);
+		sent.then(this.landed, this.landed);
+		return sent;
+	}
+
+	/** Once none is out, one answer at most is kept. */
+	private readonly landed = () => {
+		this.out -= 1;
+		if (this.out > 0) return;
+		for (const lease of this.extra) lease.release();
+		this.extra = [];
+	};
 }
 
 // ── The gather's half ──────────────────────────────────────────────────────────

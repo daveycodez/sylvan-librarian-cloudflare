@@ -245,9 +245,18 @@ export class KeyBudget {
 		readonly deadlineMs = PHASE_ONE_DEADLINE_MS,
 	) {}
 
-	/** Everything held: keys, and rows sent ahead. */
+	/** Everything held. */
 	get held(): number {
-		return this.bytesOf(false) + this.bytesOf(true);
+		return this.keys + this.ahead;
+	}
+
+	get keys(): number {
+		return this.bytesOf(false);
+	}
+
+	/** Rows sent ahead: never over AHEAD_BUDGET_BYTES, as only `spare` adds to them. */
+	get ahead(): number {
+		return this.bytesOf(true);
 	}
 
 	private bytesOf(ahead: boolean): number {
@@ -267,7 +276,7 @@ export class KeyBudget {
 	 */
 	take(bytes: number, sampled: number): KeyLease | null {
 		const few = bytes <= FEW_KEY_BYTES && bytes <= 2 * sampled;
-		return !few && this.bytesOf(false) + bytes > this.limit ? null : this.hold(bytes);
+		return !few && this.keys + bytes > this.limit ? null : this.hold(bytes);
 	}
 
 	/**
@@ -276,18 +285,19 @@ export class KeyBudget {
 	 * still out is not another page.
 	 */
 	admit(bytes: number, gather: object = {}): KeyLease | null {
-		if (this.bytesOf(false) + bytes <= this.limit) return this.hold(bytes);
+		if (this.keys + bytes <= this.limit) return this.hold(bytes);
 		for (const { over } of this.leases) if (over !== null && over !== gather) return null;
 		return this.hold(bytes, gather);
 	}
 
 	/** Room for rows nobody needs sent ahead: null rather than over either limit, and the page fetches them. */
 	spare(bytes: number): KeyLease | null {
-		if (this.held + bytes > this.limit || this.bytesOf(true) + bytes > AHEAD_BUDGET_BYTES) return null;
+		if (this.held + bytes > this.limit || this.ahead + bytes > AHEAD_BUDGET_BYTES) return null;
 		return this.hold(bytes, null, true);
 	}
 
-	/** Counts bytes that will be held whatever the answer: a small page's, or a sample's. */
+	/** Counts bytes that will be held whatever the answer: a small page's, or a sample's. `ahead` is for
+	 * `spare`, and for what is left of a lease it gave. */
 	hold(bytes: number, over: object | null = null, ahead = false): KeyLease {
 		const lease = { bytes, at: this.now(), over, ahead };
 		this.leases.add(lease);

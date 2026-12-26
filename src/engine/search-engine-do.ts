@@ -85,7 +85,7 @@ import {
 import { gatherHealthOf, type SiblingCallTiming, SLOW_GATHER_LOG_MS, slowGatherLine, stallOf } from "./gather-health";
 import { CallTally, GATHER_REPORT_HEADER, GatherMeter } from "./gather-telemetry";
 import { nameReplySettles } from "./name-settle";
-import { carriedBytes, carryRows, ISOLATE_CUTS } from "./next-page";
+import { CarryCalls, carriedBytes, carryRows, ISOLATE_CUTS, keysAlone } from "./next-page";
 import { probePlacement } from "./placement";
 import {
 	ENGINE_SHED_ERROR,
@@ -1379,12 +1379,17 @@ export class SearchEngine extends DurableObject<Env> {
 				return s;
 			};
 			const stub = connect();
+			const ahead = new CarryCalls(ISOLATE_KEYS);
 			return {
 				who: { partition: p, local: false },
 				abandon,
 				searchKeys: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping, onSent?: SentObserver) => {
 					// Each call as it is sent, whichever region it goes to and whether or not it is waited for.
-					const keys = (s: SiblingStub) => tellSent(s.searchKeys(opts, inlineRows, shaping), onSent);
+					const keys = (s: SiblingStub) =>
+						tellSent(
+							ahead.send(shaping, (asked) => s.searchKeys(opts, inlineRows, asked)),
+							onSent,
+						);
 					return timed(
 						p,
 						"searchKeys",
@@ -1479,6 +1484,7 @@ export class SearchEngine extends DurableObject<Env> {
 			): Promise<SearchKeysGroupReply>;
 		};
 		const connect = () => ownStub(this.env, this.ctx.id) as unknown as SelfStub;
+		const ahead = new CarryCalls(ISOLATE_KEYS, plan.grouped.length);
 		return splitClients(
 			clients,
 			plan.grouped,
@@ -1495,7 +1501,10 @@ export class SearchEngine extends DurableObject<Env> {
 					...(shaping.carry === undefined ? {} : { carry: shaping.carry }),
 				};
 				const group = (self: SelfStub) =>
-					tellSent(self.searchKeysGroup(opts, inlineRows, asked, plan.grouped, width), onSent);
+					tellSent(
+						ahead.send(asked, (ask) => self.searchKeysGroup(opts, inlineRows, ask, plan.grouped, width)),
+						onSent,
+					);
 				const relay = tally?.relayCall(group);
 				const reply = limiter.run(
 					() =>
@@ -1546,9 +1555,13 @@ export class SearchEngine extends DurableObject<Env> {
 		const clients = this.partitionClients(width, trace, manifest, undefined, tally);
 		const asked = new PhaseOneCalls();
 		const replies = asked.collector();
+		// The gather has room for the rows this hands back. They come here first, and are here still as
+		// they are copied to it: room of this invocation's own, or it asks for keys alone.
+		const ahead = shaping.carry ? ISOLATE_KEYS.spare(carriedBytes(partitions.length)) : null;
+		const ask = ahead === null ? keysAlone(shaping) : shaping;
 		const settled = await Promise.allSettled(
 			partitions.map((p, i) =>
-				asked.issue((sent) => (clients[p] as PartitionClient).searchKeys(opts, inlineRows, shaping, sent), replies, i),
+				asked.issue((sent) => (clients[p] as PartitionClient).searchKeys(opts, inlineRows, ask, sent), replies, i),
 			),
 		);
 		const answered = [...replies];
@@ -1557,8 +1570,11 @@ export class SearchEngine extends DurableObject<Env> {
 		// come to this isolate. The gather's own room goes back with this answer; this is for those, at
 		// what was asked of each: the replies that came say nothing of the ones that did not.
 		asked.charge(ISOLATE_KEYS.hold(asked.out * keyBytes(keysAsked(opts, shaping))));
-		// The rows beside them on a lease of their own, so that they still count against AHEAD_BUDGET_BYTES.
-		if (shaping.carry) asked.charge(ISOLATE_KEYS.hold(carriedBytes(asked.out), null, true));
+		// The rows beside them keep what they need of the room taken above, so this cannot add to it.
+		if (ahead !== null) {
+			ahead.release();
+			asked.charge(ISOLATE_KEYS.hold(carriedBytes(Math.min(asked.out, partitions.length)), null, true));
+		}
 		asked.end();
 		return {
 			calls: settled.map((outcome, i): GroupedKeys => {

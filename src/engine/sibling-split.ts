@@ -40,6 +40,7 @@
 import type { PartitionClient, RowShaping, SearchKeysReply, SentObserver } from "./gather";
 import type { SiblingCallTiming } from "./gather-health";
 import type { GroupMeasure } from "./gather-telemetry";
+import { keysAlone } from "./next-page";
 import { SIBLING_CALLS_AT_ONCE } from "./sibling-limit";
 import type { EngineSearchOptions } from "./types";
 
@@ -137,7 +138,8 @@ export function splitClients(
 					return entry.reply;
 				}
 				if (entry) heard(entry);
-				return client.searchKeys(opts, inlineRows, shaping, sent);
+				// A group that was given up on may still answer, with this partition's rows (CarryCalls).
+				return client.searchKeys(opts, inlineRows, answered === null ? keysAlone(shaping) : shaping, sent);
 			},
 		};
 	});

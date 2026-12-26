@@ -26,12 +26,14 @@ import {
 	type CarriedPage,
 	type CarriedRows,
 	type CarryAsk,
+	CarryCalls,
 	CUT_QUERIES,
 	CUT_TREE_MAX,
 	CUTS_PER_QUERY,
 	carriedBytes,
 	carryBudget,
 	carryRows,
+	keysAlone,
 	type PageCut,
 	PageCuts,
 	vpidsAt,
@@ -686,6 +688,44 @@ describe("what it may keep and hold", () => {
 		expect(most).toBeGreaterThan(AHEAD_BUDGET_BYTES - carriedBytes(N - 1));
 		// Each of these happened, the last being where counting the rows would have answered otherwise.
 		for (const times of Object.values(answers)) expect(times).toBeGreaterThan(20);
+	});
+
+	test("a second call to a sibling that has not answered has room of its own, or asks for keys alone", async () => {
+		const budget = new KeyBudget();
+		const calls = new CarryCalls(budget);
+		const shaping: RowShaping = { shape: "cards", baseUrl: "", carry: { build: "1", from: [0], rows: 9 } };
+		const asked: boolean[] = [];
+		const send = (as = shaping) => {
+			const { promise, resolve, reject } = Promise.withResolvers<void>();
+			const sent = calls.send(as, (ask) => {
+				asked.push(ask.carry !== undefined);
+				return promise;
+			});
+			sent.catch(() => {});
+			const settle = (how: () => void) => {
+				how();
+				return new Promise((done) => setTimeout(done, 0));
+			};
+			return { land: () => settle(resolve), fail: () => settle(() => reject(new Error("lost"))) };
+		};
+		// The first is the gather's own to make room for, and so is a retry of one that failed.
+		await send().fail();
+		const first = send();
+		expect(budget.ahead).toBe(0);
+		const hedge = send();
+		expect(budget.ahead).toBe(carriedBytes(1));
+		await hedge.land();
+		expect(budget.ahead).toBe(carriedBytes(1)); // the first is still to come
+		const rest = budget.spare(AHEAD_BUDGET_BYTES - carriedBytes(1));
+		const another = send();
+		expect(budget.ahead).toBe(AHEAD_BUDGET_BYTES);
+		await another.land();
+		await first.land();
+		expect(budget.ahead).toBe(AHEAD_BUDGET_BYTES - carriedBytes(1));
+		rest?.release();
+		await send(keysAlone(shaping)).land();
+		expect(budget.held).toBe(0);
+		expect(asked).toEqual([true, true, true, false, false]);
 	});
 
 	describe("a page that comes while another's rows are on their way is gathered as if they were not", () => {
