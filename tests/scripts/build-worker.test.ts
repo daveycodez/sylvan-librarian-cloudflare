@@ -13,6 +13,7 @@ import {
 	bundleWorker,
 	compileEagerly,
 	DEFINE_METHODS,
+	esbuild,
 	type FunctionList,
 	functionNamed,
 	ROOT,
@@ -78,7 +79,7 @@ describe("the deployed bundle", () => {
 			.filter((f) => f.includes("."));
 		expect(built.code.match(EAGER_METHOD_RE)?.length).toBe(methods.length);
 		expect(new Set(methods.map((m) => m.split(".")[0]))).toContain("Parser");
-		expect(methods.length).toBeGreaterThan(25);
+		expect(methods.length).toBe(33);
 	});
 
 	test("keeps the parentheses and the names, loses the indentation, and is one module", () => {
@@ -352,5 +353,108 @@ export {
 		expect(() => compileEagerly(`${SOURCE}var ${DEFINE_METHODS} = 1;\n`, { "src/c.ts": ["Base.greet"] })).toThrow(
 			DEFINE_METHODS,
 		);
+	});
+});
+
+// Each of these gave another answer once its method was moved, or could have, so each is bundled as
+// the Worker is, moved as the Worker is, and asked. `beside` is an ordinary method of the same class.
+describe("a method whose name something else also decides", () => {
+	const PLAIN = "beside() { return 'beside'; }";
+	const bundleOf = async (contents: string): Promise<string> => {
+		const { outputFiles } = await esbuild().build({
+			stdin: { contents, sourcefile: "src/e.js", loader: "js" },
+			absWorkingDir: ROOT,
+			bundle: true,
+			write: false,
+			format: "esm",
+			target: "es2024",
+			logLevel: "error", // it warns of the duplicates these are about
+		});
+		return (outputFiles[0] as { text: string }).text;
+	};
+	// biome-ignore lint/suspicious/noExplicitAny: an instance of a class made of text
+	const instance = (code: string): any => {
+		const g = globalThis as { __made?: unknown };
+		new Function(`"use strict";${code.replace(/export\s*\{[^}]*\};?/, "").replace(/^export (default )?/gm, "")}`)();
+		const made = g.__made;
+		delete g.__made;
+		return made;
+	};
+	const moved = async (body: string, list: string[], head = "") => {
+		const plain = await bundleOf(`${head}class C { ${body} }\nglobalThis.__made = new C();`);
+		const { code, missing, count } = compileEagerly(plain, { "src/e.js": list });
+		return { plain, code, missing, count, before: instance(plain), after: instance(await stripWhitespace(code)) };
+	};
+
+	for (const [what, again] of [
+		["a quoted name", `"m"() { return 2; }`],
+		["a computed string", `["m"]() { return 2; }`],
+		["a computed template", "[`m`]() { return 2; }"],
+	] as const) {
+		test(`defined again by ${what}: refused, and the others of its class still move`, async () => {
+			const r = await moved(`m() { return 1; } ${again} ${PLAIN}`, ["C.m", "C.beside"]);
+			expect(r.before.m()).toBe(2);
+			expect(r.after.m()).toBe(2);
+			expect(r.after.beside()).toBe("beside");
+			expect(r.missing).toEqual(["src/e.js: C.m"]);
+			expect(r.count).toBe(1);
+		});
+	}
+
+	test("defined again by an accessor under a quoted name: refused", async () => {
+		const r = await moved(`m() { return 1; } get "m"() { return 2; } ${PLAIN}`, ["C.m", "C.beside"]);
+		expect([r.before.m, r.after.m]).toEqual([2, 2]);
+		expect(r.missing).toEqual(["src/e.js: C.m"]);
+	});
+
+	test("maybe defined again by a name only running it tells: the class is left as it was", async () => {
+		const g = globalThis as { __key?: string };
+		g.__key = "m";
+		try {
+			for (const again of ["[globalThis.__key]() { return 2; }", "get [globalThis.__key]() { return () => 2; }"]) {
+				const r = await moved(`m() { return 1; } ${again} ${PLAIN}`, ["C.m", "C.beside"]);
+				expect([r.before.m(), r.after.m(), r.after.beside()]).toEqual([2, 2, "beside"]);
+				expect(r.missing).toEqual(["src/e.js: C.m", "src/e.js: C.beside"]);
+				expect(r.code).toBe(r.plain);
+			}
+		} finally {
+			delete g.__key;
+		}
+	});
+
+	test("a literal name that is another's, a private one and a number do not stand in the way", async () => {
+		const r = await moved(`m() { return this.#m(); } #m() { return 1; } "n"() {} ["o"]() {} 7() {} ${PLAIN}`, ["C.m"]);
+		expect([r.before.m(), r.after.m()]).toEqual([1, 1]);
+		expect(r.missing).toEqual([]);
+	});
+
+	test("__proto__ is refused, and an object keeps its methods and its prototype", async () => {
+		const proto = "__proto__";
+		const r = await moved(`__proto__() { return 1; } ${PLAIN}`, ["C.__proto__", "C.beside"]);
+		for (const c of [r.before, r.after]) {
+			expect(c[proto]()).toBe(1);
+			expect(c.beside()).toBe("beside");
+			expect(Object.hasOwn(Object.getPrototypeOf(c), proto)).toBe(true);
+		}
+		expect(r.missing).toEqual(["src/e.js: C.__proto__"]);
+	});
+
+	test("every spelling of an exported class is refused, and its export is left whole", () => {
+		const made = "\nglobalThis.__made = new C();\n";
+		for (const text of [
+			`export class C { m() { return 1; } }${made}`,
+			`export default class C { m() { return 1; } }${made}`,
+			`export const C = class { m() { return 1; } };${made}`,
+			`class C { m() { return 1; } }${made}export default C;\n`,
+			`class C { m() { return 1; } }${made}export { C };\n`,
+			`var C = class { m() { return 1; } };${made}export { C as Other };\n`,
+		]) {
+			const source = `// src/e.js\n${text}`;
+			const { code, missing, count } = compileEagerly(source, { "src/e.js": ["C.m"] });
+			expect({ code, missing, count }).toEqual({ code: source, missing: ["src/e.js: C.m"], count: 0 });
+		}
+		// The same class unexported is one it moves, so it was the export that stopped it.
+		const { missing } = compileEagerly(`// src/e.js\nclass C { m() { return 1; } }${made}`, { "src/e.js": ["C.m"] });
+		expect(missing).toEqual([]);
 	});
 });

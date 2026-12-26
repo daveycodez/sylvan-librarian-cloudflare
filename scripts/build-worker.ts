@@ -129,26 +129,31 @@ export function bundledFunctions(bundle: string): BundledFunction[] {
 		const module = modules[m]?.path ?? "";
 		const declared = topLevelClass(statement);
 		// The runtime calls an exported class's methods, so how it finds them is not ours to test.
-		if (declared && !exported.has(declared.name))
+		if (declared && !exported.has(declared.name) && !hasExport(statement))
 			found.push(...methodsOf(bundle, file, declared.node, module, declared.name));
 		// An exported declaration would lose its `export`; esbuild exports by name at the end instead.
-		if (!ts.isFunctionDeclaration(statement) || !statement.name || statement.modifiers?.some(isExport)) continue;
+		if (!ts.isFunctionDeclaration(statement) || !statement.name || hasExport(statement)) continue;
 		found.push({ module, name: statement.name.text, start, end: statement.end });
 	}
 	return found;
 }
 
-function isExport(modifier: ts.ModifierLike): boolean {
-	return modifier.kind === ts.SyntaxKind.ExportKeyword;
+/** `export class C`, `export default class C`, `export const C = class`, `export function f`. */
+function hasExport(statement: ts.Statement): boolean {
+	const modifiers = ts.canHaveModifiers(statement) ? ts.getModifiers(statement) : undefined;
+	return modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) ?? false;
 }
 
-/** What `export { a, b as c }` takes from the module, by its name in it. */
+/** What `export { a, b as c }` and `export default d` take from the module, by its name in it. */
 function exportedNames(file: ts.SourceFile): Set<string> {
+	const defaults = file.statements.flatMap((s) =>
+		ts.isExportAssignment(s) && ts.isIdentifier(s.expression) ? [s.expression.text] : [],
+	);
 	const clauses = file.statements.flatMap((s) => (ts.isExportDeclaration(s) && s.exportClause ? [s.exportClause] : []));
 	const names = clauses.flatMap((c) =>
 		ts.isNamedExports(c) ? c.elements.map((e) => (e.propertyName ?? e.name).text) : [],
 	);
-	return new Set(names);
+	return new Set([...defaults, ...names]);
 }
 
 /** `var C = class … {…}`, which is how esbuild prints a module's class, or `class C {…}`. */
@@ -162,9 +167,13 @@ function topLevelClass(statement: ts.Statement): { name: string; node: ts.ClassL
 
 /**
  * The methods of a class that mean the same as a function expression put on its prototype. Not among
- * them: a static method, an accessor, one with a computed or private name, one the class defines
- * twice (the later wins, and moving either would change which), and one that says `super` or
- * `new.target`, which only a method may say or which reads differently in one.
+ * them: a static method, an accessor, one whose name is quoted, computed or private, and one that
+ * says `super` or `new.target`, which only a method may say or which reads differently in one. Nor
+ * `__proto__`, which an object literal takes for its prototype.
+ *
+ * Nor one the class names again: its last definition wins, and the static block would move this one
+ * past them all. `m`, `"m"`, `["m"]` and an accessor are one name; a computed name that is not
+ * a literal could be any, so a class with one keeps all its methods.
  */
 function methodsOf(
 	bundle: string,
@@ -175,14 +184,18 @@ function methodsOf(
 ): BundledFunction[] {
 	const defined = new Map<string, number>();
 	for (const { name } of node.members) {
-		if (name && ts.isIdentifier(name)) defined.set(name.text, (defined.get(name.text) ?? 0) + 1);
+		if (!name || ts.isPrivateIdentifier(name)) continue;
+		const key = propertyKey(name);
+		if (key === undefined) return [];
+		defined.set(key, (defined.get(key) ?? 0) + 1);
 	}
 	const found: BundledFunction[] = [];
 	for (const method of node.members) {
 		if (!ts.isMethodDeclaration(method) || !ts.isIdentifier(method.name) || !method.body) continue;
 		const modifiers = method.modifiers ?? [];
 		if (modifiers.some((modifier) => modifier.kind !== ts.SyntaxKind.AsyncKeyword)) continue;
-		if (defined.get(method.name.text) !== 1 || needsMethodSyntax(method)) continue;
+		if (method.name.text === "__proto__" || needsMethodSyntax(method)) continue;
+		if (defined.get(method.name.text) !== 1) continue;
 		const keyword = `${modifiers.length > 0 ? "async " : ""}function${method.asteriskToken ? "*" : ""}`;
 		found.push({
 			module,
@@ -195,6 +208,14 @@ function methodsOf(
 		});
 	}
 	return found;
+}
+
+/** The property a member's name defines; undefined when only running the code would tell. */
+function propertyKey(name: ts.PropertyName): string | undefined {
+	const key = ts.isComputedPropertyName(name) ? name.expression : name;
+	if (ts.isStringLiteralLike(key)) return key.text;
+	if (ts.isNumericLiteral(key)) return String(Number(key.text));
+	return ts.isIdentifier(key) && key === name ? key.text : undefined;
 }
 
 function needsMethodSyntax(node: ts.Node): boolean {
