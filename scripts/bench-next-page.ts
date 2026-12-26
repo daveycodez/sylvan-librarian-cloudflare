@@ -9,7 +9,8 @@
 //   node "$LAB/bench.mjs" "$LAB/stores" [walk,walk,…] [pages]
 //
 // A walk is its place in WALKS: `0,1` is the first two, and without one all are walked. `pages` is how
-// many of each, with the first, which is not compared. A run that compared none fails.
+// many of each, the first included. Every page is compared, but only the later ones count in the figures,
+// and a run has to reach at least one.
 //
 // Sibling calls leave out the Worker's own call to the coordinator; requests, which are what is billed,
 // count it. CPU is this thread's, over synchronous work: `siblings` is summed over the eleven, which work
