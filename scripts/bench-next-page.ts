@@ -6,7 +6,10 @@
 // Run it under Node (V8, as workerd is), not bun. The store is a directory of card-store-…-p<k>.store:
 //
 //   bun build scripts/bench-next-page.ts --target=node --outfile "$LAB/bench.mjs"
-//   node "$LAB/bench.mjs" "$LAB/stores" [query,query,…] [pages]
+//   node "$LAB/bench.mjs" "$LAB/stores" [walk,walk,…] [pages]
+//
+// A walk is its place in WALKS: `0,1` is the first two, and without one all are walked. `pages` is how
+// many of each, with the first, which is not compared. A run that compared none fails.
 //
 // Sibling calls leave out the Worker's own call to the coordinator; requests, which are what is billed,
 // count it. CPU is this thread's, over synchronous work: `siblings` is summed over the eleven, which work
@@ -46,7 +49,12 @@ const BUILD = "1";
 
 const lab = resolve(process.argv[2] ?? ".");
 const only = process.argv[3] ? process.argv[3].split(",").map(Number) : WALKS.map((_, i) => i);
+if (only.some((i) => WALKS[i] === undefined)) {
+	throw new Error(`walks are numbers from 0 to ${WALKS.length - 1}, not ${process.argv[3]}`);
+}
 const maxPages = Number(process.argv[4] ?? 57);
+if (!Number.isInteger(maxPages) || maxPages < 2)
+	throw new Error(`pages is a whole number from 2, not ${process.argv[4]}`);
 const pkg = resolve("engine/wasm/pkg/sylvan_engine_wasm_bg");
 
 interface Glue {
@@ -268,4 +276,4 @@ for (const w of only) {
 console.log(`all ${totals["two rounds"].pages} later pages; ${different} differ from the two rounds`);
 for (const arm of arms) show(arm, totals[arm]);
 console.log(`JSON ${JSON.stringify(totals)}`);
-if (different > 0) process.exit(1);
+if (different > 0 || totals["two rounds"].pages === 0) process.exit(1);
