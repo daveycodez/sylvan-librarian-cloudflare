@@ -644,11 +644,19 @@ export function mergeAutocomplete(lists: string[][], prefix: string, limit: numb
  *
  * NEITHER CACHE KEEPS TABLES IT CANNOT VOUCH FOR. Around a publish the objects swap builds one by
  * one while isolates still hold the old manifest, so every share names the build it was read from,
- * and tables are kept under a build's key only if all N shares are of that build. Others answer the
- * request that read them, as they always did, and are read again by the next.
+ * and tables are kept under a build's key only if all N shares are of that build.
  *
- * The in-flight PROMISE is what is memoized, so concurrent first requests share one read, and a
- * rejected one is forgotten rather than remembered as an empty catalog — which would silently
+ * WHO GETS TABLES THAT ARE NOT KEPT. The in-flight PROMISE is what is memoized, so one read answers the
+ * request that began it and every request that asked in this isolate, under the same store key, before
+ * it ended (and waited no more than CATALOG_JOIN_MS, below) — mixed shares or not, as before they were
+ * checked. Each uses that answer until it is done.
+ * The read is forgotten as it ends, so the first request to ask after that looks in the colo and reads
+ * again; so does any other isolate, and a request pinned to another build, which has its own key. A
+ * waiter is NOT sent to read for itself when the shares turn out mixed: it would ask the same objects
+ * in the same moment, get tables no better vouched for, and make N requests (five at once in one
+ * isolate, mid-publish: 60 instead of 12, 2026-12-26).
+ *
+ * A rejected read is forgotten rather than remembered as an empty catalog — which would silently
  * turn the extras auto-enable off for the life of the isolate.
  *
  * A read still in flight is another REQUEST's, and is waited on for CATALOG_JOIN_MS at most
@@ -1284,6 +1292,7 @@ export class PartitionedEngine implements Engine {
 		const cached = CATALOG_TABLES.get(key);
 		if (cached?.settled) return cached.pending;
 		if (cached) {
+			// Taken whether or not it turns out to be kept (CATALOG_TABLES: who gets tables that are not kept).
 			const joined = await settledWithin(cached.pending, CATALOG_JOIN_MS);
 			if (joined !== null) return joined.value;
 			// Another waiter may have taken the read over already: join that one instead.

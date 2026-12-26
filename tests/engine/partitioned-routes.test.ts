@@ -126,7 +126,7 @@ function fakeRemote(partition: number, calls: string[], answers: Record<string, 
 			return {
 				storeKey: val<string | undefined>("storeKey", `card-store-v1-100-g${generation}.store`),
 				types: val("types", { creature: 1 }),
-				keywords: { flying: 2 },
+				keywords: val("keywords", { flying: 2 }),
 				setsWithExtras: val("setsWithExtras", ["lea"]),
 			};
 		},
@@ -1185,10 +1185,12 @@ describe("batches and catalogs", () => {
 		function installFakeCaches() {
 			const entries = new Map<string, string>();
 			const puts: string[] = [];
+			const matches: string[] = [];
 			Object.assign(globalThis, {
 				caches: {
 					default: {
 						match: async (key: string) => {
+							matches.push(key);
 							const body = entries.get(key);
 							return body === undefined ? undefined : new Response(body);
 						},
@@ -1199,7 +1201,7 @@ describe("batches and catalogs", () => {
 					},
 				},
 			});
-			return { entries, puts };
+			return { entries, puts, matches };
 		}
 
 		test("the first isolate in a colo fans out and stores; the next cold one asks no partition", async () => {
@@ -1317,6 +1319,95 @@ describe("batches and catalogs", () => {
 				await b.engine.cardTypeCounts();
 				expect(asked(b.calls)).toEqual({ coordinator: 1, parts: 0 });
 				expect(c.puts).toEqual([catalogCacheUrl(manifest.store_key)]);
+			});
+		}
+
+		// The nightly publish, seen by an isolate already on the new manifest: partition 2 still holds the
+		// build before, so the read under way will come back with shares of two builds.
+		for (const [how, missing, parts] of [
+			["merged by one object", false, 0],
+			["with the late share asked for again", true, 1],
+		] as const) {
+			test(`requests waiting on one read share its mixed-build answer, ${how}; the next request reads again`, async () => {
+				const c = installFakeCaches();
+				const before = manifestOf(N);
+				const manifest = manifestOf(N);
+				const url = catalogCacheUrl(manifest.store_key);
+				/** Partition p's share of a build: every count says which build it came from. */
+				const share = (p: number, build: StoreManifest): CatalogPart => ({
+					storeKey: build.store_key,
+					types: { creature: build === before ? 1_000 : 1, [build === before ? "summon" : "battle"]: 1 },
+					keywords: { flying: build === before ? 500 : 2 },
+					setsWithExtras: [build === before ? "old" : "new", `p${p}`],
+				});
+				const shares = (old: number[]) =>
+					Array.from({ length: N }, (_, p) => share(p, old.includes(p) ? before : manifest));
+				const mixed = mergeCatalogParts(shares([2])).tables;
+				const fresh = mergeCatalogParts(shares([])).tables;
+				expect([mixed.types, fresh.types]).toEqual([
+					{ creature: 1_003, battle: 3, summon: 1 },
+					{ creature: 4, battle: 4 },
+				]);
+				const readAll = async (engine: PartitionedEngine) => ({
+					types: await engine.cardTypeCounts(),
+					keywords: await engine.cardKeywordCounts(),
+					setsWithExtras: await engine.setsWithExtras(),
+				});
+
+				// Three requests of this isolate, the second and third arriving while the first's read is out.
+				const reached = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<CatalogReply>();
+				const reader = isolate(
+					manifest,
+					() => {
+						reached.resolve();
+						return answer.promise;
+					},
+					(p) => ({ ...share(p, p === 2 ? before : manifest) }),
+				);
+				const refuse = async () => {
+					throw new Error("a request that waits must not read");
+				};
+				const waiters = [isolate(manifest, refuse), isolate(manifest, refuse)];
+				const pending = [reader, ...waiters].map((r) => readAll(r.engine));
+				await reached.promise;
+				// One pinned to the build before, at the same moment: another key, so another read, not this one.
+				const elsewhere = isolate(before, async () => catalogReply(shares([0, 1, 2, 3])));
+				expect((await elsewhere.engine.cardTypeCounts()).creature).toBe(4_000);
+				expect(asked(elsewhere.calls)).toEqual({ coordinator: 1, parts: 0 });
+
+				answer.resolve(catalogReply(shares([2]).map((s, p) => (missing && p === 2 ? 0 : s))));
+				expect(await Promise.all(pending)).toEqual([mixed, mixed, mixed]);
+				// One look in the colo and one read of the objects between the three.
+				expect(asked(reader.calls)).toEqual({ coordinator: 1, parts });
+				expect(waiters.map((w) => asked(w.calls))).toEqual([
+					{ coordinator: 0, parts: 0 },
+					{ coordinator: 0, parts: 0 },
+				]);
+				expect(c.matches.filter((key) => key === url)).toHaveLength(1);
+				// Each keeps the answer it got for as long as the request lasts, and the colo keeps none of it.
+				expect(await waiters[0]?.engine.cardTypeCounts()).toEqual(mixed.types);
+				expect([c.puts.includes(url), c.entries.has(url)]).toEqual([false, false]);
+
+				// Partition 2 has the new build. The next request looks in the colo and reads: no memo held the sum.
+				const next = isolate(manifest, async () => catalogReply(shares([])));
+				expect(await readAll(next.engine)).toEqual(fresh);
+				expect(asked(next.calls)).toEqual({ coordinator: 1, parts: 0 });
+				expect(c.matches.filter((key) => key === url)).toHaveLength(2);
+				expect(c.puts.filter((key) => key === url)).toHaveLength(1);
+				expect(JSON.parse(c.entries.get(url) ?? "null")).toEqual(fresh);
+
+				// Kept in both: nothing is asked by a later request here, or by the colo's next isolate.
+				const later = isolate(manifest, refuse);
+				expect(await readAll(later.engine)).toEqual(fresh);
+				expect(c.matches.filter((key) => key === url)).toHaveLength(2);
+				resetCatalogMemoForTests();
+				const other = isolate(manifest, refuse);
+				expect(await readAll(other.engine)).toEqual(fresh);
+				expect([asked(later.calls), asked(other.calls)]).toEqual([
+					{ coordinator: 0, parts: 0 },
+					{ coordinator: 0, parts: 0 },
+				]);
 			});
 		}
 
