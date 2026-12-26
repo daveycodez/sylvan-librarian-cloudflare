@@ -1845,7 +1845,7 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 		})),
 	};
 	type Ranks = { from: number; to: number };
-	type Shaping = { shape: string; sample?: { keys: number; samples: number }; ranks?: Ranks };
+	type Shaping = { shape: string; sample?: { keys: number; samples: number }; ranks?: Ranks & { keys: number } };
 	/** The engine's query_key_ranks: some of the first `limit` keys of partition `p`. */
 	const ranked = (p: number, limit: number, { from, to }: Ranks, samples: number) => {
 		const every = [...decodeKeyPacket(keys(p, { offset: 0, limit })).entries];
@@ -1853,7 +1853,7 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 		return encodeKeyPacket({ total: COUNT, entries: every.slice(from, to).filter((_, i) => i % step === 0) });
 	};
 
-	function region({ cold = false, stuck = -1, failing = -1, slowWindows = 0, dropped = -1 } = {}) {
+	function region({ cold = false, stuck = -1, stuckMs = 40, failing = -1, slowWindows = 0, dropped = -1 } = {}) {
 		type Opts = { offset: number; limit: number };
 		gatherStore = {
 			ownLoad: Promise.resolve(),
@@ -1869,7 +1869,7 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 				fetchRows: (vpids: number[]) => rows(OWN, vpids),
 			},
 		};
-		const seen = { asked: [] as string[], keyBytes: 0, groups: 0 };
+		const seen = { asked: [] as string[], keyBytes: 0, groups: 0, landed: false };
 		const sibling = (p: number) => ({
 			async searchKeys(opts: Opts, _inline: number, shaping: Shaping) {
 				const what = `${shaping.sample ? "sample" : "keys"}:${p}`;
@@ -1879,7 +1879,8 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 					setTimeout(() => {
 						clock += 600;
 					}, 3);
-					await new Promise((resolve) => setTimeout(resolve, 40));
+					await new Promise((resolve) => setTimeout(resolve, stuckMs));
+					seen.landed = true;
 				}
 				if (p === failing && !shaping.sample) throw new Error("partition is out of order");
 				if (slowWindows > 0 && !shaping.sample) await new Promise((resolve) => setTimeout(resolve, slowWindows));
@@ -1888,7 +1889,9 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 				}
 				const answer = shaping.sample
 					? sampleKeys((limit, ranks, few) => ranked(p, limit, ranks, few), shaping.sample)
-					: { packed: shaping.ranks ? ranked(p, opts.limit, shaping.ranks, 0) : keys(p, opts) };
+					: shaping.ranks
+						? { packed: ranked(p, shaping.ranks.keys, shaping.ranks, 0), ranked: true }
+						: { packed: keys(p, opts) };
 				seen.keyBytes += answer.packed.byteLength;
 				return {
 					...answer,
@@ -1969,6 +1972,32 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 			restoreHedge();
 		}
 	});
+
+	for (const cold of [false, true]) {
+		test(`${cold ? "in the second invocation, " : ""}a call hedged around keeps its room until it lands, whatever became of the gather`, async () => {
+			const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+			const quiet = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				for (const failing of [-1, 0]) {
+					resetSiblingMemoryForTests();
+					expect(ISOLATE_KEYS.held).toBe(0);
+					// Cold, partition 8 is one the second invocation asks.
+					const { engine, seen } = region({ cold, stuck: cold ? 8 : 4, failing, stuckMs: 80 });
+					const page = engine.gatherSearchAsJson(OPTS, "rows");
+					if (failing < 0) expect(new TextDecoder().decode((await page).cardsBytes)).toBe(PAGE);
+					else await expect(page).rejects.toThrow("partition is out of order");
+					expect(seen.landed).toBe(false);
+					expect(ISOLATE_KEYS.held).toBeGreaterThan(0);
+					await new Promise((resolve) => setTimeout(resolve, 120));
+					expect(seen.landed).toBe(true);
+					expect(ISOLATE_KEYS.held).toBe(0);
+				}
+			} finally {
+				quiet.mockRestore();
+				restoreHedge();
+			}
+		});
+	}
 
 	test("once a sibling has failed, nothing still queued is sent and nothing out is hedged or retried", async () => {
 		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });

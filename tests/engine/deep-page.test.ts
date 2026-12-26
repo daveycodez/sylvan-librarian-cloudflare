@@ -12,6 +12,7 @@ import {
 	type KeyRanks,
 	keyBytes,
 	PAST_ANY_CORPUS,
+	PHASE_ONE_DEADLINE_MS,
 	planWindows,
 	type SampledKeys,
 	sampleKeys,
@@ -32,6 +33,7 @@ import {
 	type SearchKeysReply,
 	type SharedCandidate,
 } from "../../src/engine/gather";
+import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
 import type { EngineSearchOptions } from "../../src/engine/types";
 
 const OPTS: EngineSearchOptions = {
@@ -60,8 +62,10 @@ interface Part {
 	entries: KeyEntry[];
 	artless?: ArtlessCandidate;
 	shared?: SharedCandidate[];
-	/** A build before sampling: ignores the ask for one. */
+	/** A build before sampling: ignores the ask for one, and for a window. */
 	old?: boolean;
+	/** A build that samples and ignores the ask for a window. */
+	noWindows?: boolean;
 	build?: number;
 	/** The key each of these vpids is answered with in the end, as the engine's stand-ins are: swapped
 	 * in AFTER the page is cut, which is then put back in order (card_engine prefer_plain_sibling_rep). */
@@ -88,13 +92,16 @@ const ranked =
 		ran(entries.length);
 		return packetOf(part, entries);
 	};
-const packetOf = (part: Part, entries: KeyEntry[]) =>
+const packetOf = (part: Part, entries: KeyEntry[], inlineRows: Uint8Array[] = []) =>
 	encodeKeyPacket({
 		total: part.entries.length,
 		entries,
+		inlineRows,
 		...(part.artless ? { artless: part.artless } : {}),
 		...(part.shared ? { shared: part.shared } : {}),
 	});
+
+const rowOf = (p: number, vpid: number) => new TextEncoder().encode(`"p${p}v${vpid}"`);
 
 /** What crossed to the coordinator, call by call. */
 interface Call {
@@ -111,8 +118,9 @@ interface Call {
 function clientsOf(parts: Part[], calls: Call[] = [], before: (call: Call) => Promise<void> | void = () => {}) {
 	return parts.map((part, p): PartitionClient => {
 		return {
-			async searchKeys(opts, _inline, shaping: RowShaping): Promise<SearchKeysReply> {
-				const { sample, ranks } = part.old ? { sample: undefined, ranks: undefined } : shaping;
+			async searchKeys(opts, inline, shaping: RowShaping): Promise<SearchKeysReply> {
+				const sample = part.old ? undefined : shaping.sample;
+				const ranks = part.old || part.noWindows ? undefined : shaping.ranks;
 				const kind = sample ? "sample" : ranks ? "window" : opts.offset + opts.limit === 1 ? "total" : "keys";
 				const call: Call = { p, kind, limit: ranks ? ranks.to - ranks.from : opts.limit, ran: 0, written: 0, bytes: 0 };
 				calls.push(call);
@@ -121,8 +129,16 @@ function clientsOf(parts: Part[], calls: Call[] = [], before: (call: Call) => Pr
 					call.ran++;
 					call.written += written;
 				});
-				const every = { from: 0, to: 0xffff_ffff };
-				const answer = sample ? sampleKeys(query, sample) : { packed: query(opts.limit, ranks ?? every, 0) };
+				const answer = sample
+					? sampleKeys(query, sample)
+					: ranks
+						? { packed: query(ranks.keys, ranks, 0), ranked: true as const }
+						: { packed: query(opts.limit, { from: 0, to: 0xffff_ffff }, 0) };
+				if (inline > 0) {
+					const page = pageOf(part, 0, opts.limit);
+					const rows = page.slice(0, inline).map((e) => rowOf(p, e.vpid));
+					answer.packed = packetOf(part, page, rows);
+				}
 				call.bytes = answer.packed.byteLength;
 				return {
 					...answer,
@@ -136,7 +152,7 @@ function clientsOf(parts: Part[], calls: Call[] = [], before: (call: Call) => Pr
 				calls.push(call);
 				await before(call);
 				if (storeKey !== `card-store-v1-${part.build ?? 7}-p${p}.store`) throw new Error("generation mismatch");
-				const rows = vpids.map((v) => new TextEncoder().encode(`"p${p}v${v}"`));
+				const rows = vpids.map((v) => rowOf(p, v));
 				return { rowsBytes: encodeRowPacket(rows), shape: shaping.shape };
 			},
 		};
@@ -388,6 +404,22 @@ describe("when the partitions do not cooperate", () => {
 		expect(calls.filter((c) => c.kind === "keys")).toHaveLength(N);
 	});
 
+	test("one that sampled and is then answered for by an older build sends one key, not the prefix", async () => {
+		for (const lost of ["old", "noWindows"] as const) {
+			const parts = build();
+			const calls: Call[] = [];
+			const clients = clientsOf(parts, calls, (call) => {
+				if (call.kind === "sample" && call.p === 2) (parts[2] as Part)[lost] = true;
+			});
+			expect(text(await runTwoPhase(clients, opts, ROWS_GATHER, noSleep))).toEqual(want);
+			// Before every key was asked for on purpose, and charged for, partition 2 was asked for a window.
+			const answer = calls.filter((c) => c.p === 2).find((c) => c.kind === "total");
+			expect(answer?.written).toBe(1);
+			expect(calls.filter((c) => c.kind === "keys")).toHaveLength(N);
+		}
+		expect(warn).not.toHaveBeenCalled();
+	});
+
 	test("a publish between the two rounds: sampled again, on the new build", async () => {
 		const parts = build();
 		const calls: Call[] = [];
@@ -418,7 +450,9 @@ describe("when the partitions do not cooperate", () => {
 				honest.searchKeys(
 					o,
 					inline,
-					shaping.ranks ? { ...shaping, ranks: { from: shaping.ranks.from + 1, to: shaping.ranks.to + 1 } } : shaping,
+					shaping.ranks
+						? { ...shaping, ranks: { ...shaping.ranks, from: shaping.ranks.from + 1, to: shaping.ranks.to + 1 } }
+						: shaping,
 				),
 		};
 		expect(text(await runTwoPhase(clients, opts, ROWS_GATHER, noSleep))).toEqual(want);
@@ -467,8 +501,17 @@ describe("the isolate's room for keys", () => {
 		expect(budget.admit(50_000_000)).not.toBeNull();
 	});
 
-	test("no gather outlives its lease", () => {
-		expect(new KeyBudget().deadlineMs).toBeLessThan(KEY_LEASE_MS);
+	test("is a gather's again when it starts over beside a late call of its first try", () => {
+		const budget = new KeyBudget(1_000_000);
+		const [gather, other] = [{}, {}];
+		budget.admit(5_000_000, gather);
+		expect(budget.admit(5_000_000, other)).toBeNull();
+		expect(budget.admit(5_000_000, gather)).not.toBeNull();
+	});
+
+	test("no gather outlives its lease, nor does the last call it can send", () => {
+		expect(new KeyBudget().deadlineMs).toBe(PHASE_ONE_DEADLINE_MS);
+		expect(PHASE_ONE_DEADLINE_MS + SIBLING_CALL_DEADLINE_MS).toBeLessThan(KEY_LEASE_MS);
 	});
 
 	test("early pages are counted, and never sampled for want of it", async () => {
@@ -583,6 +626,100 @@ describe("the isolate's room for keys", () => {
 			await gather(clients, { ...OPTS, offset }, budget);
 			expect(heldAtRows).toBe(0);
 		}
+	});
+
+	describe("a try that is declined gives its room back before the next one asks", () => {
+		// 100,000 rows: 10MB of windows, which fit beside 6.5MB only as the one page over the limit.
+		const big = Array.from({ length: N }, (_, p) => dealt(p, N, 10_000));
+		const long = { ...OPTS, offset: 12_000, limit: 100_000 };
+		const beside = () => {
+			const budget = new KeyBudget();
+			budget.hold(6_500_000);
+			return budget;
+		};
+
+		test("on a publish between its rounds", async () => {
+			const moving = big.map((part) => ({ ...part }));
+			const budget = beside();
+			const held: number[] = [];
+			const calls: Call[] = [];
+			const clients = clientsOf(moving, calls, (call) => {
+				if (call.kind === "window") for (const part of moving) part.build = 8;
+				if (call.p === 0) held.push(budget.held - 6_500_000);
+			});
+			const page = await gather(clients, long, budget);
+			expect([page.slots.length, page.builtAt]).toEqual([100_000, "8"]);
+			expect(calls.filter((c) => c.kind === "sample")).toHaveLength(2 * N);
+			// Sample, window, sample, window: the second sample is charged alone.
+			expect(held[1]).toBeGreaterThan(10_000_000);
+			expect(held[2]).toBe(held[0] as number);
+			expect(budget.held).toBe(6_500_000);
+		});
+
+		test("on a window out of order, and with a call of the first try still out", async () => {
+			const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
+			for (const late of [false, true]) {
+				const budget = beside();
+				const base = clientsOf(big);
+				const clients = [...base];
+				clients[1] = {
+					...(base[1] as PartitionClient),
+					searchKeys: (o, inline, shaping, sent) => {
+						const { ranks } = shaping;
+						if (ranks && late) sent?.(stuck);
+						const moved = ranks ? { ...shaping, ranks: { ...ranks, from: ranks.from + 1, to: ranks.to + 1 } } : shaping;
+						return (base[1] as PartitionClient).searchKeys(o, inline, moved);
+					},
+				};
+				expect((await gather(clients, long, budget)).slots).toHaveLength(100_000);
+				expect(budget.held > 6_500_000).toBe(late);
+				if (late) {
+					release();
+					await turns();
+				}
+				expect(budget.held).toBe(6_500_000);
+			}
+		});
+	});
+
+	test("a long first page keeps its own rows and none of the packets they came in", async () => {
+		const budget = new KeyBudget();
+		// Partition 0 has the first 2,000 rows, more than it carries inline: the rest are fetched.
+		const lead = Array.from({ length: 2_000 }, (_, i) => ({ key: keyOf(i), vpid: i }));
+		const rest = Array.from({ length: N - 1 }, (_, i) => ({
+			entries: dealt(i, N, 3_000).entries.map((e) => ({ ...e, key: keyOf(2_000 + e.vpid * N + i) })),
+		}));
+		const packets: WeakRef<ArrayBufferLike>[] = [];
+		const { promise: stuck, resolve: release } = Promise.withResolvers<void>();
+		const { promise: asked, resolve: fetching } = Promise.withResolvers<void>();
+		const clients = clientsOf([{ entries: lead }, ...rest], [], (call) => {
+			if (call.kind !== "rows") return;
+			fetching();
+			return stuck;
+		}).map((c) => ({
+			...c,
+			searchKeys: async (...args: Parameters<PartitionClient["searchKeys"]>) => {
+				const reply = await c.searchKeys(...args);
+				packets.push(new WeakRef(reply.packed.buffer));
+				return reply;
+			},
+		}));
+		const page = gather(clients, { ...OPTS, limit: 13_000 }, budget);
+		await asked;
+		expect(budget.held).toBe(0);
+		for (let i = 0; i < 4; i++) {
+			await turns();
+			Bun.gc(true);
+		}
+		expect(packets).toHaveLength(N);
+		expect(packets.filter((p) => p.deref() !== undefined).length).toBeLessThan(N / 3);
+		release();
+		const { slots } = await page;
+		expect(slots).toHaveLength(13_000);
+		expect(new TextDecoder().decode(slots[1_999])).toBe('"p0v1999"');
+		const buffers = new Set(slots.map((s) => s.buffer));
+		const bytes = slots.reduce((sum, s) => sum + s.byteLength, 0);
+		expect([...buffers].reduce((sum, b) => sum + b.byteLength, 0)).toBeLessThan(2 * bytes);
 	});
 
 	describe("a gather that fails while a sibling is stuck", () => {

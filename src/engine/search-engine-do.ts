@@ -61,7 +61,7 @@ import { mayBeNameOnly } from "./card-names";
 import { collectionPacketRanks } from "./collection-batch";
 import { assembleColumnar, columnKeys, columnsGather } from "./columnar";
 import { CSV_ROW_FIELDS, csvCardBytes, csvGather } from "./csv-page";
-import { sampleKeys } from "./deep-page";
+import { ISOLATE_KEYS, sampleKeys } from "./deep-page";
 import { type EngineReport, healthReport, noteHealth } from "./engine-health";
 import { ownStub, parseEngineName, placeEngineStub, seedSiblingStub, siblingStub } from "./engine-namespace";
 import {
@@ -71,12 +71,15 @@ import {
 	type GatherShaping,
 	joinJsonArray,
 	type PartitionClient,
+	PhaseOneCalls,
 	parseSlots,
 	ROWS_GATHER,
 	ROWS_SHAPING,
 	type RowShaping,
 	runTwoPhase,
 	type SearchKeysReply,
+	type SentObserver,
+	tellSent,
 } from "./gather";
 import { gatherHealthOf, type SiblingCallTiming, SLOW_GATHER_LOG_MS, slowGatherLine, stallOf } from "./gather-health";
 import { CallTally, GATHER_REPORT_HEADER, GatherMeter } from "./gather-telemetry";
@@ -1089,7 +1092,7 @@ export class SearchEngine extends DurableObject<Env> {
 	 * (`encoding`, reply-lz4.ts). Nobody who does not send it is ever answered that way.
 	 *
 	 * `shaping.sample` asks for a sample of the keys instead of a page of them, and `shaping.ranks`
-	 * for the keys at some ranks of the page (deep-page.ts).
+	 * for the keys at some ranks of it (deep-page.ts); the reply says which of the two it is.
 	 */
 	async searchKeys(
 		opts: EngineSearchOptions,
@@ -1106,12 +1109,14 @@ export class SearchEngine extends DurableObject<Env> {
 		const acquireMs = Date.now() - acquireStart;
 		const ops = gatherOps(this.label);
 		if (!ops) rethrowForRpc(new EngineUnavailableError(`${this.label} acquired an engine but holds no store`));
-		const keys = (): Pick<SearchKeysReply, "packed" | "encoding" | "sampled"> => {
+		const keys = (): Pick<SearchKeysReply, "packed" | "encoding" | "sampled" | "ranked"> => {
 			const { sample, ranks } = shaping;
 			if (sample) {
 				return sampleKeys((limit, at, few) => ops.queryKeyRanks({ ...opts, offset: 0, limit }, at, few), sample);
 			}
-			if (ranks) return { packed: ops.queryKeyRanks(opts, ranks, 0) };
+			if (ranks) {
+				return { packed: ops.queryKeyRanks({ ...opts, offset: 0, limit: ranks.keys }, ranks, 0), ranked: true };
+			}
 			return encodeReply(ops.queryKeys(opts, inlineRows, shaping), inlineRows, shaping, (packet) =>
 				replyLz4(this.label).encode(packet),
 			);
@@ -1358,12 +1363,14 @@ export class SearchEngine extends DurableObject<Env> {
 			return {
 				who: { partition: p, local: false },
 				abandon,
-				searchKeys: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping) => {
-					const keys = (s: SiblingStub) => s.searchKeys(opts, inlineRows, shaping);
+				searchKeys: (opts: EngineSearchOptions, inlineRows: number, shaping: RowShaping, onSent?: SentObserver) => {
+					// Each call as it is sent, whichever region it goes to and whether or not it is waited for.
+					const keys = (s: SiblingStub) => tellSent(s.searchKeys(opts, inlineRows, shaping), onSent);
 					return timed(
 						p,
 						"searchKeys",
-						() => siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where, wanted),
+						// The whole of it too: between a call that was reset and its retry nothing is out.
+						() => tellSent(siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where, wanted), onSent),
 						(reply) => reply.acquireMs ?? 0,
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
@@ -1456,7 +1463,7 @@ export class SearchEngine extends DurableObject<Env> {
 		return splitClients(
 			clients,
 			plan.grouped,
-			(opts, inlineRows, shaping) => {
+			(opts, inlineRows, shaping, onSent) => {
 				// The shape and base URL alone: a gather's shaping also carries its `reshape` function,
 				// which a partition never reads (store.ts queryKeys) and an RPC would turn into a stub.
 				// `accept` goes along, and the group's compressed replies come back as they were sent.
@@ -1467,16 +1474,20 @@ export class SearchEngine extends DurableObject<Env> {
 					...(shaping.sample === undefined ? {} : { sample: shaping.sample }),
 					...(shaping.ranks === undefined ? {} : { ranks: shaping.ranks }),
 				};
-				const group = (self: SelfStub) => self.searchKeysGroup(opts, inlineRows, asked, plan.grouped, width);
+				const group = (self: SelfStub) =>
+					tellSent(self.searchKeysGroup(opts, inlineRows, asked, plan.grouped, width), onSent);
 				const relay = tally?.relayCall(group);
 				const reply = limiter.run(
 					() =>
-						siblingCall(
-							`grouped searchKeys (${plan.grouped.join(",")})`,
-							connect,
-							relay?.rpc ?? group,
-							undefined,
-							() => !limiter.closed,
+						tellSent(
+							siblingCall(
+								`grouped searchKeys (${plan.grouped.join(",")})`,
+								connect,
+								relay?.rpc ?? group,
+								undefined,
+								() => !limiter.closed,
+							),
+							onSent,
 						),
 					false,
 					relay?.started,
@@ -1516,15 +1527,25 @@ export class SearchEngine extends DurableObject<Env> {
 		const trace: SiblingCallTiming[] = [];
 		const tally = opts.measureGather === true ? new CallTally() : null;
 		const clients = this.partitionClients(width, trace, manifest, undefined, tally);
+		const asked = new PhaseOneCalls();
+		const replies = asked.collector();
 		const settled = await Promise.allSettled(
-			partitions.map((p) => (clients[p] as PartitionClient).searchKeys(opts, inlineRows, shaping)),
+			partitions.map((p, i) =>
+				asked.issue((sent) => (clients[p] as PartitionClient).searchKeys(opts, inlineRows, shaping, sent), replies, i),
+			),
 		);
+		const answered = [...replies];
+		// A call that was hedged around, or given up on, is still out when this has answered, and its keys
+		// come to this isolate. The gather's own room goes back with this answer; this is for those.
+		const largest = answered.reduce((most, reply) => Math.max(most, reply?.packed.byteLength ?? 0), 0);
+		asked.charge(ISOLATE_KEYS.hold(asked.out * largest));
+		asked.end();
 		return {
 			calls: settled.map((outcome, i): GroupedKeys => {
 				const partition = partitions[i] as number;
 				const timing = trace.find((t) => t.partition === partition && t.method === "searchKeys") ?? null;
 				return outcome.status === "fulfilled"
-					? { partition, ok: true, reply: outcome.value, timing }
+					? { partition, ok: true, reply: answered[i] as SearchKeysReply, timing }
 					: { partition, ok: false, error: String(outcome.reason), timing };
 			}),
 			...(tally ? { measure: tally.groupMeasure() } : {}),

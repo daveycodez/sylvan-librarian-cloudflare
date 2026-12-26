@@ -1977,11 +1977,16 @@ impl BufferStore {
         // is asked for as many more rows as it holds for them (`shared_rows`), from zero, since
         // which of its rows they are is only known once it has run.
         let from_top = !apart.shared.is_empty() || (from_zero && apart.artless.is_some());
+        // No run is asked for more rows than there are: the drivers make room for `limit` rows before
+        // they look for one, and a gather's `limit` is the caller's `offset + limit`, which no store
+        // bounds. In wasm that room is never given back, and past 2^28 rows it is a trap.
+        let rows = data.printings.len() + if widened { data.foreign.len() } else { 0 };
         let window = |mut run: QueryParams| {
             if from_top {
                 run.limit = opts.offset.saturating_add(opts.limit).saturating_add(shared_rows);
                 run.page_offset = 0;
             }
+            run.limit = run.limit.min(rows);
             run
         };
         let (mut total, mut page) = if apart.artless.is_some() {
@@ -8939,6 +8944,48 @@ mod tests {
                 let step = n.div_ceil(samples).max(1);
                 assert!(part.keys.len() <= samples);
                 assert_eq!(part.keys, all.keys.iter().step_by(step).cloned().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// A page may be asked for further than any store goes, by `query_keys` and by rank: it is the
+    /// page of every row, and room is made for no more than those. Room for `usize::MAX` is a panic
+    /// here and for a few hundred million a trap in wasm.
+    #[test]
+    fn a_limit_past_every_row_makes_room_for_the_rows_alone() {
+        // Enough rows that the plans which walk an order in place beat scanning everything.
+        let rows: Vec<Value> = (0..6_000)
+            .map(|i| {
+                let card = i / 2;
+                let mut r = annex_row(&format!("Card {card:05}"), &format!("oracle-{card}"), &format!("row-{i}"), "en", 100.0);
+                r["price_usd"] = json!(f64::from(i % 997) + 0.5);
+                r["cmc"] = json!(f64::from(card % 9));
+                r["edhrec_rank"] = json!(card);
+                r
+            })
+            .collect();
+        let (_b, store) = build_store(&rows);
+        let at_least = |attribute: &str, value: f64| {
+            json!({
+                "node_type": "CardBinaryOperatorNode",
+                "kwargs": {
+                    "lhs": { "node_type": "CardAttributeNode", "kwargs": { "attribute_name": attribute, "original_attribute": attribute } },
+                    "op": ">=",
+                    "rhs": { "node_type": "NumericValueNode", "kwargs": { "value": value } },
+                },
+            })
+        };
+        for tree in [json!({ "node_type": "TrueNode" }), at_least("cmc", 1.0), at_least("price_usd", 1.0)] {
+            for (orderby, direction, unique, ml) in key_grid() {
+                let opts = keys_opts(orderby, direction, unique, ml);
+                let all = store.query_keys(&tree, &opts, 0).expect("keys");
+                assert!(all.keys.len() > 1_000 && all.keys.len() < opts.limit);
+                for limit in [1_000_125, u32::MAX as usize, usize::MAX] {
+                    let opts = QueryOptions { limit, ..keys_opts(orderby, direction, unique, ml) };
+                    let part = store.query_key_ranks(&tree, &opts, 0, usize::MAX, 0).expect("ranks");
+                    assert_eq!(part.total, all.total);
+                    assert!(part.keys == all.keys, "limit={limit} orderby={orderby} unique={unique} ml={ml}");
+                }
             }
         }
     }

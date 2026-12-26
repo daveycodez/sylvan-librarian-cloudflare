@@ -36,6 +36,13 @@ export interface KeyRanks {
 	to: number;
 }
 
+/** What a gather asks of a partition for a window: ranks of the order its first `keys` keys are in. */
+export interface KeyWindowAsk extends KeyRanks {
+	/** The sample's own (KeySample.keys). It is here and not in the options, so that a build which
+	 * ignores all this answers one key and not the `keys` in front of the page. */
+	keys: number;
+}
+
 /**
  * Samples per partition. A gather's sample is `N x SAMPLES` keys and its windows up to about
  * `2 (N + 1) step` more than the page, `step` being a partition's keys over this: at twelve
@@ -184,16 +191,17 @@ export const KEY_BUDGET_BYTES = 16_000_000;
 
 /**
  * How long phase 1 may take before the gather is given up. Past what the Worker waits for
- * (REQUEST_DEADLINE_MS, 40 s), and short of KEY_LEASE_MS, so no gather holds keys its lease no
- * longer counts.
+ * (REQUEST_DEADLINE_MS, 40 s), and short enough of KEY_LEASE_MS that no gather holds keys its lease
+ * no longer counts.
  */
 export const PHASE_ONE_DEADLINE_MS = 45_000;
 
 /**
  * How long a lease counts. A gather gives its own back; this is for the one that never can, because
- * its object was reset while another in the isolate lived on.
+ * its object was reset while another in the isolate lived on. Longer than PHASE_ONE_DEADLINE_MS and
+ * SIBLING_CALL_DEADLINE_MS together: the last call a gather can send has been given up by then.
  */
-export const KEY_LEASE_MS = 60_000;
+export const KEY_LEASE_MS = 75_000;
 
 /** A gather's share of the isolate's room. */
 export interface KeyLease {
@@ -207,7 +215,7 @@ export interface KeyLease {
  * limit already. So what is held stays under the limit, one page, and the small pages' few keys.
  */
 export class KeyBudget {
-	private readonly leases = new Set<{ bytes: number; at: number; over: boolean }>();
+	private readonly leases = new Set<{ bytes: number; at: number; over: object | null }>();
 
 	constructor(
 		private readonly limit = KEY_BUDGET_BYTES,
@@ -235,15 +243,19 @@ export class KeyBudget {
 		return !few && this.held + bytes > this.limit ? null : this.hold(bytes);
 	}
 
-	/** Room for a page that has none: it may be the one page over the limit, and null when there is one. */
-	admit(bytes: number): KeyLease | null {
-		const over = this.held + bytes > this.limit;
-		if (over) for (const lease of this.leases) if (lease.over) return null;
-		return this.hold(bytes, over);
+	/**
+	 * Room for a page that has none: it may be the one page over the limit, and null when there is
+	 * another. `gather` says whose it is: one that starts again while a late call of its first try is
+	 * still out is not another page.
+	 */
+	admit(bytes: number, gather: object = {}): KeyLease | null {
+		if (this.held + bytes <= this.limit) return this.hold(bytes);
+		for (const { over } of this.leases) if (over !== null && over !== gather) return null;
+		return this.hold(bytes, gather);
 	}
 
 	/** Counts bytes that will be held whatever the answer: a small page's, or a sample's. */
-	hold(bytes: number, over = false): KeyLease {
+	hold(bytes: number, over: object | null = null): KeyLease {
 		const lease = { bytes, at: this.now(), over };
 		this.leases.add(lease);
 		return { release: () => void this.leases.delete(lease) };
