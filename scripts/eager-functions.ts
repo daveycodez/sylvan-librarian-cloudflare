@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { parseArgs } from "node:util";
 import { encodeOracleTagPartitions, oracleTagsKey } from "../src/engine/oracle-tag-partitions";
 import { buildRoutingFilter, nameKey, scryfallIdKey } from "../src/engine/routing-filter";
 import {
@@ -28,6 +29,20 @@ import { tagAliasesKey } from "../src/engine/tag-aliases";
 import { bundleWorker, EAGER_FUNCTIONS_FILE, type FunctionList, ROOT, topLevelFunctions } from "./build-worker";
 
 const SHARE = 0.5;
+
+/**
+ * `--share`, or SHARE without one. Throws on anything but a fraction above 0 and up to 1: NaN and 0
+ * both leave no function out, and the list is what a deploy compiles.
+ */
+export function shareOf(args: string[]): number {
+	const { share } = parseArgs({ args, options: { share: { type: "string" } } }).values;
+	if (share === undefined) return SHARE;
+	const fraction = /^\d*\.?\d+$/.test(share) ? Number(share) : Number.NaN;
+	if (!(fraction > 0 && fraction <= 1)) {
+		throw new Error(`--share ${JSON.stringify(share)}: expected a fraction above 0 and up to 1, like 0.5`);
+	}
+	return fraction;
+}
 
 /** One first search of each kind, over both routes that answer them. */
 const FIRST_SEARCHES = [
@@ -100,53 +115,56 @@ async function syntheticStore(): Promise<Record<string, string>> {
 	return Object.fromEntries(Object.entries(values).map(([k, v]) => [k, Buffer.from(v).toString("base64")]));
 }
 
-const at = process.argv.indexOf("--share");
-const share = at === -1 ? SHARE : Number(process.argv[at + 1]);
-const dir = mkdtempSync(join(tmpdir(), "eager-functions-"));
-try {
-	const bundleFile = join(dir, "worker.mjs");
-	const bundle = await bundleWorker(bundleFile);
-	writeFileSync(bundleFile, bundle);
-	writeFileSync(join(dir, "kv.json"), JSON.stringify(await syntheticStore()));
-	const probe = spawnSync(
-		"node",
-		[
-			join(import.meta.dir, "eager-functions-probe.mjs"),
-			bundleFile,
-			join(dir, "kv.json"),
-			join(dir, "called.json"),
-			...FIRST_SEARCHES,
-		],
-		{ stdio: "inherit" },
-	);
-	if (probe.status !== 0) throw new Error("the probe failed: every first search must answer 200");
-	const called = JSON.parse(readFileSync(join(dir, "called.json"), "utf8")) as Record<string, number[]>;
-	const searches = new Map<number, number>();
-	for (const ends of Object.values(called)) for (const end of ends) searches.set(end, (searches.get(end) ?? 0) + 1);
+/** Probe the first searches and write the list of what `share` of them ran. */
+async function remake(share: number): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "eager-functions-"));
+	try {
+		const bundleFile = join(dir, "worker.mjs");
+		const bundle = await bundleWorker(bundleFile);
+		writeFileSync(bundleFile, bundle);
+		writeFileSync(join(dir, "kv.json"), JSON.stringify(await syntheticStore()));
+		const probe = spawnSync(
+			"node",
+			[
+				join(import.meta.dir, "eager-functions-probe.mjs"),
+				bundleFile,
+				join(dir, "kv.json"),
+				join(dir, "called.json"),
+				...FIRST_SEARCHES,
+			],
+			{ stdio: "inherit" },
+		);
+		if (probe.status !== 0) throw new Error("the probe failed: every first search must answer 200");
+		const called = JSON.parse(readFileSync(join(dir, "called.json"), "utf8")) as Record<string, number[]>;
+		const searches = new Map<number, number>();
+		for (const ends of Object.values(called)) for (const end of ends) searches.set(end, (searches.get(end) ?? 0) + 1);
 
-	const list: FunctionList = {};
-	let count = 0;
-	let bytes = 0;
-	for (const f of topLevelFunctions(bundle)) {
-		if (!f.module.startsWith("src/") || (searches.get(f.end) ?? 0) < share * FIRST_SEARCHES.length) continue;
-		// esbuild numbers a name two modules share; the list keeps the name the source spells.
-		const name = f.name.replace(/\d+$/, (n) => (sourceDeclares(f.module, f.name) ? n : ""));
-		list[f.module] = [...(list[f.module] ?? []), name];
-		count++;
-		bytes += f.end - f.start;
+		const list: FunctionList = {};
+		let count = 0;
+		let bytes = 0;
+		for (const f of topLevelFunctions(bundle)) {
+			if (!f.module.startsWith("src/") || (searches.get(f.end) ?? 0) < share * FIRST_SEARCHES.length) continue;
+			// esbuild numbers a name two modules share; the list keeps the name the source spells.
+			const name = f.name.replace(/\d+$/, (n) => (sourceDeclares(f.module, f.name) ? n : ""));
+			list[f.module] = [...(list[f.module] ?? []), name];
+			count++;
+			bytes += f.end - f.start;
+		}
+		const sorted = Object.fromEntries(
+			Object.keys(list)
+				.sort()
+				.map((module) => [module, (list[module] as string[]).sort()]),
+		);
+		writeFileSync(EAGER_FUNCTIONS_FILE, JSON.stringify(sorted));
+		spawnSync(join(ROOT, "node_modules/.bin/biome"), ["format", "--write", EAGER_FUNCTIONS_FILE], { stdio: "inherit" });
+		console.log(`${relative(ROOT, EAGER_FUNCTIONS_FILE)}: ${count} functions, ${bytes} bytes of the bundle`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
-	const sorted = Object.fromEntries(
-		Object.keys(list)
-			.sort()
-			.map((module) => [module, (list[module] as string[]).sort()]),
-	);
-	writeFileSync(EAGER_FUNCTIONS_FILE, JSON.stringify(sorted));
-	spawnSync(join(ROOT, "node_modules/.bin/biome"), ["format", "--write", EAGER_FUNCTIONS_FILE], { stdio: "inherit" });
-	console.log(`${relative(ROOT, EAGER_FUNCTIONS_FILE)}: ${count} functions, ${bytes} bytes of the bundle`);
-} finally {
-	rmSync(dir, { recursive: true, force: true });
 }
 
 function sourceDeclares(module: string, name: string): boolean {
 	return new RegExp(`function\\*?\\s+${name}\\b`).test(readFileSync(join(ROOT, module), "utf8"));
 }
+
+if (import.meta.main) await remake(shareOf(process.argv.slice(2)));

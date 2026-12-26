@@ -38,13 +38,11 @@ test("a mana symbol of two or three parts is valid exactly when it is one of the
 	}
 });
 
-test("every has: value that is only an is: value reads as that is: value, and as nothing else does", () => {
-	let fellBack = 0;
+test("every has: value that is only an is: value reads as that is: value", () => {
 	for (const value of SUPPORTED_IS_VALUES) {
 		expect(SUPPORTED_HAS_VALUES.has(value)).toBe(true);
-		if (read(`has:${value}`) === read(`is:${value}`)) fellBack++;
+		expect([value, read(`has:${value}`)]).toEqual([value, read(`is:${value}`)]);
 	}
-	expect(fellBack).toBeGreaterThan(SUPPORTED_IS_VALUES.size / 2);
 	// Presence keeps precedence over the fallback: has:watermark asks whether there is one.
 	expect(read("has:watermark")).toBe(read("watermark:/./"));
 	expect(read("has:indicator")).toBe(read("is:indicator"));
