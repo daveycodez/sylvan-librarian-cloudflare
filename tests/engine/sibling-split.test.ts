@@ -259,7 +259,7 @@ describe("splitClients: the page is the page", () => {
 	});
 });
 
-test("a group that was given up on is asked again for keys alone, and one that lost a call for its rows too", async () => {
+test("only the group is asked for rows ahead: what it did not bring, and what is asked again, is keys alone", async () => {
 	const asked: unknown[] = [];
 	const reply = { packed: new Uint8Array(), storeKey: "", sortKeyVersion: 1 };
 	const client: PartitionClient = {
@@ -275,6 +275,7 @@ test("a group that was given up on is asked again for keys alone, and one that l
 	for (const group of [() => Promise.reject(new Error("no answer")), async () => structuredClone(lost)]) {
 		const [split] = splitClients([client], [0], group, () => {});
 		await split?.searchKeys({} as never, 0, shaping);
+		await split?.searchKeys({} as never, 0, shaping);
 	}
-	expect(asked).toEqual([undefined, carry]);
+	expect(asked).toEqual([undefined, undefined, undefined, undefined]);
 });

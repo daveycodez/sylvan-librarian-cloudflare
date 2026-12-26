@@ -39,6 +39,7 @@ import {
 	vpidsAt,
 } from "../../src/engine/next-page";
 import { REPLY_LZ4 } from "../../src/engine/reply-lz4";
+import { splitClients } from "../../src/engine/sibling-split";
 import type { EngineSearchOptions } from "../../src/engine/types";
 import { newEngine } from "./wasm-engine";
 
@@ -726,6 +727,61 @@ describe("what it may keep and hold", () => {
 		await send(keysAlone(shaping)).land();
 		expect(budget.held).toBe(0);
 		expect(asked).toEqual([true, true, true, false, false]);
+	});
+
+	test("a call that throws before it is sent leaves nothing behind", async () => {
+		const budget = new KeyBudget();
+		const calls = new CarryCalls(budget);
+		const shaping: RowShaping = { shape: "cards", baseUrl: "", carry: { build: "1", from: [0], rows: 9 } };
+		const broken = () => {
+			throw new Error("no stub");
+		};
+		// Alone it is not counted as out, so the next call is still the first.
+		expect(() => calls.send(shaping, broken)).toThrow("no stub");
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const first = calls.send(shaping, () => promise);
+		expect(budget.ahead).toBe(0);
+		// As a hedge it gives its own room back at once, and no other's.
+		const hedge = calls.send(shaping, () => promise);
+		expect(() => calls.send(shaping, broken)).toThrow("no stub");
+		expect(budget.ahead).toBe(carriedBytes(1));
+		resolve();
+		await Promise.all([first, hedge]);
+		expect(budget.held).toBe(0);
+	});
+
+	test("a group given up on but still out, and a sibling of it a build behind: no second ask for its rows", async () => {
+		const held = corpus(1_400, 19);
+		const cuts = new PageCuts();
+		await page(held, cuts, 0);
+		const budget = new KeyBudget();
+		// All the room there is but the gather's own.
+		const others = budget.spare(AHEAD_BUDGET_BYTES - carriedBytes(N - 1));
+		const { clients, seen } = region(held, (p) => (p === 7 ? { builds: [99, 100] } : {}));
+		const { promise: pending, resolve: land } = Promise.withResolvers<void>();
+		const split = splitClients(
+			clients,
+			[5, 6, 7, 8, 10, 11],
+			(_opts, _inline, _shaping, sent) => {
+				sent?.(pending);
+				return Promise.reject(new Error("no answer in time"));
+			},
+			() => {},
+		);
+		const run = runTwoPhase(split, { ...OPTS, offset: LIMIT }, shapingWith(cuts), noSleep, null, budget);
+		expect(budget.spare(1)).toBeNull();
+		const ranks = (await run).slots.map((s) => JSON.parse(new TextDecoder().decode(s)).rank as number);
+		expect(ranks).toEqual(held.page(LIMIT));
+		// Eleven siblings and partition 7 again; rows of the five the group was not asked for.
+		expect(seen.keys).toBe(N);
+		expect(seen.asks.filter(Boolean)).toHaveLength(5);
+		expect(seen.carried).toBe(5);
+		// The group's rows may still come, to the room the gather has for them.
+		expect(budget.ahead).toBe(AHEAD_BUDGET_BYTES);
+		land();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		others?.release();
+		expect(budget.held).toBe(0);
 	});
 
 	describe("a page that comes while another's rows are on their way is gathered as if they were not", () => {

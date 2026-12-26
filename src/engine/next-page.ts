@@ -133,13 +133,17 @@ export class CarryCalls {
 
 	send<T>(shaping: RowShaping, call: (shaping: RowShaping) => Promise<T>): Promise<T> {
 		if (shaping.carry === undefined) return call(shaping);
-		if (this.out > 0) {
-			const lease = this.budget.spare(carriedBytes(this.siblings));
-			if (lease === null) return call(keysAlone(shaping));
-			this.extra.push(lease);
+		const lease = this.out > 0 ? this.budget.spare(carriedBytes(this.siblings)) : undefined;
+		if (lease === null) return call(keysAlone(shaping));
+		let sent: Promise<T>;
+		try {
+			sent = call(shaping);
+		} catch (err) {
+			lease?.release();
+			throw err;
 		}
+		if (lease) this.extra.push(lease);
 		this.out += 1;
-		const sent = call(shaping);
 		sent.then(this.landed, this.landed);
 		return sent;
 	}
