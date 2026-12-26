@@ -173,7 +173,8 @@ export function readCatalogReply(
 	let next = 0;
 	for (const run of reply.runs) {
 		const tables = parseCatalogTables(run.bytes);
-		if (tables === null || !(run.first >= next && run.first + run.count <= count)) {
+		const whole = Number.isInteger(run.first) && Number.isInteger(run.count) && run.count > 0;
+		if (tables === null || !whole || run.first < next || run.first + run.count > count) {
 			throw new Error("answered something that is not the tables");
 		}
 		while (next < run.first) missing.push(next++);

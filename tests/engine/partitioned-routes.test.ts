@@ -1349,13 +1349,28 @@ describe("batches and catalogs", () => {
 				(key: string) => ({ partitions: N, runs: [run(0, 2, key), run(1, N - 1, key)] }),
 				(key: string) => ({ partitions: N, runs: [run(2, 1, key), run(0, 1, key)] }),
 				(key: string) => ({ partitions: N, runs: [run(1, N, key)] }),
+				// An empty run past the end would be summed on top of a reply that is whole without it.
+				(key: string) => ({ partitions: N, runs: [run(0, N, key), run(N, 0, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(0, 0, key), run(0, N, key)] }),
+				// Not a number of partitions, or not a place to start.
+				(key: string) => ({ partitions: N, runs: [run(0, N, key), run(N, -1, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(0, 1.5, key), run(1.5, N - 1.5, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(0, N - 0.5, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(0.5, 1, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(Number.NaN, N, key)] }),
+				(key: string) => ({ partitions: N, runs: [run(0, Number.NaN, key)] }),
 			]) {
-				installFakeCaches();
+				const c = installFakeCaches();
 				resetCatalogMemoForTests();
 				const manifest = manifestOf(N);
 				const a = isolate(manifest, async () => reply(manifest.store_key));
 				expect(await a.engine.cardTypeCounts()).toEqual({ creature: 4 });
 				expect(asked(a.calls)).toEqual({ coordinator: 1, parts: N });
+				// What the caches keep is every partition's own answer, nothing of the reply.
+				expect(JSON.parse(c.entries.get(catalogCacheUrl(manifest.store_key)) ?? "{}")).toEqual(TABLES);
+				const b = isolate(manifest, async () => reply(manifest.store_key));
+				expect(await b.engine.cardTypeCounts()).toEqual({ creature: 4 });
+				expect(asked(b.calls)).toEqual({ coordinator: 0, parts: 0 });
 			}
 		});
 
