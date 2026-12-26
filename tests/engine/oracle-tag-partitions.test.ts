@@ -39,7 +39,8 @@ describe("the encoder", () => {
 		const raw = encodeOracleTagPartitions([enc.encode(""), enc.encode("1\tx\n")], 2, HASH);
 		expect(OracleTagPartitions.parse(raw, expectN(2)).partitionsOf("x")).toEqual([1]);
 		const none = encodeOracleTagPartitions([enc.encode("")], 2, HASH);
-		expect(OracleTagPartitions.parse(none, expectN(2)).size).toBe(0);
+		expect(OracleTagPartitions.parse(none, expectN(2)).slugs()).toEqual([]);
+		expect(OracleTagPartitions.parse(none, expectN(2)).partitionsOf("x")).toEqual([]);
 	});
 
 	test("refuses what would misplace a tag: a partition past the modulus, a malformed line, an unterminated part", () => {
@@ -72,18 +73,67 @@ describe("the reader", () => {
 		expect(tags.slugs()).toEqual(["ramp", "synergy-sliver"]);
 	});
 
-	test("refuses another modulus, another hash, another header, a truncation or a bad mask", () => {
+	test("refuses another modulus, another hash, another header or a truncation", () => {
 		expect(() => OracleTagPartitions.parse(raw, expectN(11))).toThrow();
 		expect(() => OracleTagPartitions.parse(raw, { partitionCount: 12, partitionHash: "other" })).toThrow();
 		const text = dec.decode(raw);
 		const bad = (s: string) => () => OracleTagPartitions.parse(enc.encode(s), expectN(12));
 		expect(bad(text.replace("sylvan-oracle-tags/1", "sylvan-oracle-tags/2"))).toThrow();
 		expect(bad(text.slice(0, -1))).toThrow();
-		expect(bad(text.replace("ramp\t28", "ramp\t1000"))).toThrow(); // bit 12 of a 12-partition build
-		expect(bad(text.replace("ramp\t28", "ramp\t0"))).toThrow();
-		expect(bad(text.replace("ramp\t28", "ramp\tzz"))).toThrow();
-		expect(bad(`${text}aaa\t1\n`)).toThrow(); // out of order
-		expect(bad(`${text}synergy-sliver\t1\n`)).toThrow(); // repeated
+		expect(bad(ORACLE_TAGS_HEADER)).toThrow(); // no modulus line
+	});
+
+	test("the publisher's walk refuses a line no encoder writes: a bad mask, out of order, repeated, no slug", () => {
+		const text = dec.decode(raw);
+		const walk = (s: string) => () => OracleTagPartitions.parse(enc.encode(s), expectN(12)).slugs();
+		expect(walk(text)()).toEqual(["ramp", "synergy-sliver"]);
+		expect(walk(text.replace("ramp\t28", "ramp\t1000"))).toThrow(); // bit 12 of a 12-partition build
+		expect(walk(text.replace("ramp\t28", "ramp\t0"))).toThrow();
+		expect(walk(text.replace("ramp\t28", "ramp\tzz"))).toThrow();
+		expect(walk(text.replace("ramp\t28", "ramp"))).toThrow();
+		expect(walk(text.replace("ramp\t28", "\t28"))).toThrow();
+		expect(walk(`${text}aaa\t1\n`)).toThrow();
+		expect(walk(`${text}synergy-sliver\t1\n`)).toThrow();
+		expect(walk(`${text}\n`)).toThrow();
+	});
+
+	test("a mask a request cannot read asks every partition, never too few", () => {
+		const text = dec.decode(raw);
+		const every = Array.from({ length: 12 }, (_, p) => p);
+		for (const mask of ["1000", "0", "zz", "", "28 "]) {
+			const tags = OracleTagPartitions.parse(enc.encode(text.replace("ramp\t28", `ramp\t${mask}`)), expectN(12));
+			expect(tags.partitionsOf("ramp")).toEqual(every);
+			expect(tags.partitionsOf("synergy-sliver")).toEqual([7]);
+		}
+	});
+
+	test("only a whole slug on a slug line matches: not a part of one, the modulus line, or text across lines", () => {
+		const lines = "1\tramp\n2\tmana-ramp\n3\tramp-2\n4\t12x\n5\tézé\n";
+		const tags = OracleTagPartitions.parse(encodeOracleTagPartitions([enc.encode(lines)], 12, HASH), expectN(12));
+		for (const absent of ["", "mana", "ram", "amp", "-2", "12", HASH, "sylvan-oracle-tags/1", "RAMP", "ramp\t2"]) {
+			expect({ absent, at: tags.partitionsOf(absent) }).toEqual({ absent, at: [] });
+		}
+		expect(tags.partitionsOf("ramp\t2\nramp-2")).toEqual([]);
+		expect(tags.partitionsOf("ramp")).toEqual([1]);
+		expect(tags.partitionsOf("mana-ramp")).toEqual([2]);
+		expect(tags.partitionsOf("ramp-2")).toEqual([3]);
+		expect(tags.partitionsOf("12x")).toEqual([4]);
+		expect(tags.partitionsOf("ézé")).toEqual([5]);
+	});
+
+	test("at the size of a real build, every slug reads what was written for it", () => {
+		const written = new Map<string, number[]>();
+		for (let i = 0; i < 4_600; i++) {
+			const mask = ((i * 2_654_435_761) >>> 7) & 0xfff || 1;
+			written.set(
+				`tag-${(i * 7_919) % 4_600}${i % 3 === 0 ? "-more" : ""}`,
+				Array.from({ length: 12 }, (_, p) => p).filter((p) => (mask >> p) & 1),
+			);
+		}
+		const lines = [...written].flatMap(([slug, at]) => at.map((p) => `${p}\t${slug}\n`)).join("");
+		const tags = OracleTagPartitions.parse(encodeOracleTagPartitions([enc.encode(lines)], 12, HASH), expectN(12));
+		expect(tags.slugs()).toEqual([...written.keys()].sort());
+		for (const [slug, at] of written) expect(tags.partitionsOf(slug)).toEqual(at);
 	});
 });
 

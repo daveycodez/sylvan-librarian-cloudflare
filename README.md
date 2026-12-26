@@ -238,7 +238,7 @@ remaining wakes skip the network and pay only the in-wasm inflate. Reverting to 
 [src/engine/store-kv.ts](src/engine/store-kv.ts) for both halves measured.
 
 **Publishing** is one chunk per partition (each cut under KV's 25 MiB value cap
-and gzipped before the put), plus the ~758KB routing filter, then the manifest
+and gzipped before the put), plus the 2MB routing filter, then the manifest
 as the commit point — written last, because a manifest naming chunks that are
 not in KV yet is exactly the state a reader must never see. Generations are
 retained by role (`src/engine/kv-retention.ts`): the live one, the one it
@@ -359,6 +359,20 @@ Request work itself is that 1–2ms, and the engine encodes results inside the
 Durable Object so the isolate never parses, clones and re-encodes the same
 rows (~28% of it). The query is 1–2ms of DO CPU, metered separately against a
 30s limit rather than 10ms.
+
+**What an isolate's first search costs is the first run of its code, and that is
+request CPU, not startup.** Cloudflare's analytics now report the two apart: on
+2026-12-25 a 404 that started an isolate showed 1.2ms of request CPU beside ~52ms
+of startup. That day a `/cards/search` that started its isolate took 15–32ms
+(medians by query, all over the 10ms) and most later ones 3–5ms, whether the page
+was 11KB or 832KB. So the traffic decides the median: 14.4ms on a deployment where
+about four fifths of the requests start an isolate, 2.5ms on one where about 2%
+do. Two rules follow. A first request reads only what it
+uses: the routing filter waits for a request that routes by it or for the
+isolate's second one, and a tag is looked up in the oracle-tags blob's text
+rather than in a Map of all of it. And do not warm the parser at module scope: in
+local workerd that took ~1.2ms off the first search and added ~12ms to every
+isolate start, the Durable Objects' included.
 
 **A long query costs the isolate more than a long page does.** The benchmark's
 list of thirty names becomes about 16KB of filter tree, and other lists more.

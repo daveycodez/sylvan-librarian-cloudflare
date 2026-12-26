@@ -192,9 +192,9 @@ async function resolveEngine(
 		manifest,
 		// The stale-modulus retry (Decision 3b): re-read the one manifest key.
 		() => readManifest(env),
-		// The bare-id routing hints, if this isolate already holds them. Returns null
-		// on a cold isolate and loads them in the background — the fan-out is correct
-		// without it, so nothing here waits on a 740KB KV read.
+		// The bare-id routing hints, if this isolate already holds them. Null on a cold isolate, whose
+		// second request loads them in the background — the fan-out is correct without them, so
+		// nothing here waits on a 2MB KV read.
 		liveRoutingFilter(env, manifest, (p) => ctx.waitUntil(p)),
 		// On a cold isolate, a ROUTED lookup may still get them from the colo's cache — at most
 		// ROUTING_WAIT_MS, never a KV read (backlog n1).

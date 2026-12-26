@@ -125,28 +125,40 @@ export function encodeOracleTagPartitions(
 	return encoder.encode(out);
 }
 
-/** A parsed blob: each slug's partition mask, for one modulus. */
+/** The partition mask `hex` spells below `limit`, or NaN: a line this answers NaN for is malformed. */
+function maskOf(hex: string, limit: number): number {
+	const mask = /^[0-9a-f]{1,14}$/.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
+	return mask > 0 && mask < limit ? mask : Number.NaN;
+}
+
+/**
+ * A blob, for one modulus. A slug is looked up in the TEXT, which is already sorted into one line per
+ * slug: a search asks about one tag, usually in a fresh isolate, and splitting 4,614 lines into a Map
+ * for it was a third of that first search's instructions, on a request with 10ms of CPU.
+ */
 export class OracleTagPartitions {
 	private constructor(
-		private readonly masks: ReadonlyMap<string, number>,
+		private readonly text: string,
+		/** Where the modulus line's \n is: the slug lines follow it. */
+		private readonly linesAt: number,
 		readonly partitionCount: number,
 		readonly partitionHash: string,
 	) {}
 
-	/** How many slugs the build carries. */
-	get size(): number {
-		return this.masks.size;
-	}
-
 	/**
 	 * The partitions holding a card that carries `slug`, ascending — EMPTY for a slug no card of the
-	 * build carries, which is a query term no row of any partition matches.
+	 * build carries, which is a query term no row of any partition matches. A line whose mask cannot be
+	 * read names every partition, which is what a search without the blob asks.
 	 */
 	partitionsOf(slug: string): number[] {
-		const mask = this.masks.get(slug);
-		if (mask === undefined) return [];
+		// The slug is a client's: with a tab or a line break in it, it could match across lines.
+		if (!spellable(slug)) return [];
+		const at = this.text.indexOf(`\n${slug}\t`, this.linesAt);
+		if (at === -1) return [];
+		const hexAt = at + slug.length + 2;
+		const mask = maskOf(this.text.slice(hexAt, this.text.indexOf("\n", hexAt)), 2 ** this.partitionCount);
 		const out: number[] = [];
-		let rest = mask;
+		let rest = Number.isNaN(mask) ? 2 ** this.partitionCount - 1 : mask;
 		for (let p = 0; p < this.partitionCount && rest > 0; p++) {
 			if (rest % 2 === 1) out.push(p);
 			rest = Math.floor(rest / 2);
@@ -154,22 +166,43 @@ export class OracleTagPartitions {
 		return out;
 	}
 
-	/** Every slug, sorted — for tests and the harness. */
+	/**
+	 * Every slug, sorted, each line checked: throws on one that is not a spellable slug after the last
+	 * and a mask below the modulus. For the publisher, the tests and the harness; a request never
+	 * walks the lines.
+	 */
 	slugs(): string[] {
-		return [...this.masks.keys()];
+		const lines = this.text.slice(this.linesAt + 1).split("\n");
+		lines.pop(); // what follows the last line's \n
+		const out: string[] = [];
+		for (const line of lines) {
+			const tab = line.lastIndexOf("\t");
+			const slug = tab === -1 ? "" : line.slice(0, tab);
+			const previous = out.at(-1);
+			if (
+				!spellable(slug) ||
+				Number.isNaN(maskOf(line.slice(tab + 1), 2 ** this.partitionCount)) ||
+				(previous !== undefined && !(slug > previous))
+			) {
+				throw new Error(`oracle tags: malformed line ${out.length + 2}`);
+			}
+			out.push(slug);
+		}
+		return out;
 	}
 
 	/**
-	 * Parse a raw blob, checked against the manifest the request is pinned to. Throws on anything
-	 * else: a blob this cannot read whole must be refused, never half-used, because a half-read
-	 * blob is a tag placed in too few partitions — a page missing rows.
+	 * Read a raw blob, checked against the manifest the request is pinned to. Throws on another header,
+	 * a truncation or another modulus. It does not walk the lines: `encodeOracleTagPartitions` is what
+	 * wrote them for both publishers, gzip's checksum and the manifest's byte count say they arrived
+	 * whole, and `slugs` is the walk, which the deploy makes before it publishes.
 	 */
 	static parse(raw: Uint8Array, expect: { partitionCount: number; partitionHash: string }): OracleTagPartitions {
 		const text = utf8.decode(raw);
 		if (!text.startsWith(ORACLE_TAGS_HEADER)) throw new Error("oracle tags: unknown header");
 		if (!text.endsWith("\n")) throw new Error("oracle tags: truncated");
-		const lines = text.slice(ORACLE_TAGS_HEADER.length, -1).split("\n");
-		const [count, hash, ...extra] = (lines[0] ?? "").split("\t");
+		const linesAt = text.indexOf("\n", ORACLE_TAGS_HEADER.length);
+		const [count, hash, ...extra] = text.slice(ORACLE_TAGS_HEADER.length, Math.max(linesAt, 0)).split("\t");
 		const n = Number(count);
 		if (extra.length > 0 || !/^\d+$/.test(count ?? "") || hash === undefined) {
 			throw new Error("oracle tags: malformed modulus line");
@@ -180,22 +213,7 @@ export class OracleTagPartitions {
 			);
 		}
 		if (n < 1 || n > ORACLE_TAGS_MAX_PARTITIONS) throw new Error(`oracle tags: partition count ${n}`);
-		const limit = 2 ** n;
-		const masks = new Map<string, number>();
-		let previous = "";
-		for (let i = 1; i < lines.length; i++) {
-			const line = lines[i] as string;
-			const tab = line.lastIndexOf("\t");
-			const slug = tab === -1 ? "" : line.slice(0, tab);
-			const hex = tab === -1 ? "" : line.slice(tab + 1);
-			const mask = /^[0-9a-f]{1,14}$/.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
-			if (!spellable(slug) || !(mask > 0 && mask < limit) || (i > 1 && !(slug > previous))) {
-				throw new Error(`oracle tags: malformed line ${i + 1}`);
-			}
-			masks.set(slug, mask);
-			previous = slug;
-		}
-		return new OracleTagPartitions(masks, n, hash);
+		return new OracleTagPartitions(text, linesAt, n, hash);
 	}
 }
 
@@ -266,11 +284,12 @@ async function loadOracleTags(
 		return null;
 	}
 	try {
-		const tags = OracleTagPartitions.parse(await gunzip(stored), {
+		const raw = await gunzip(stored);
+		const tags = OracleTagPartitions.parse(raw, {
 			partitionCount: manifest.partition_count as number,
 			partitionHash: manifest.partition_hash as string,
 		});
-		console.log(`oracle tags loaded: ${ref.key}, ${tags.size} tags, in ${Date.now() - started}ms`);
+		console.log(`oracle tags loaded: ${ref.key}, ${raw.byteLength} bytes, in ${Date.now() - started}ms`);
 		return tags;
 	} catch (err) {
 		console.warn(`oracle tags ${ref.key} refused (${err}); otag: searches ask every partition on this build`);
