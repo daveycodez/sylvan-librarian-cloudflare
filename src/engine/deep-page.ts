@@ -213,11 +213,15 @@ export const PHASE_ONE_DEADLINE_MS = 45_000;
 export const KEY_LEASE_MS = 75_000;
 
 /**
- * How much of the isolate's room may go to rows sent ahead of a page (next-page.ts). They are counted
- * with the keys, so they never add to KEY_BUDGET_BYTES, and a page that finds this taken is gathered
- * without them.
+ * What the rows sent ahead of the isolate's pages (next-page.ts) may come to: three gathers' at twelve
+ * partitions. A page that finds this taken is gathered without them.
+ *
+ * They are asked for only where they fit beside the keys, under KEY_BUDGET_BYTES. But they save calls
+ * and nothing more, so no page is refused its keys for them: one that comes while they are out is given
+ * the room it would have had without them. That is how the two together can pass KEY_BUDGET_BYTES, and
+ * by no more than this.
  */
-export const AHEAD_BUDGET_BYTES = 3_000_000;
+export const AHEAD_BUDGET_BYTES = 1_700_000;
 
 /** A gather's share of the isolate's room. */
 export interface KeyLease {
@@ -228,10 +232,11 @@ export interface KeyLease {
  * The bytes of keys the isolate's gathers hold between them. No page is made to wait for room: one
  * that finds none is gathered by sample, which holds next to nothing. Only a page that is large
  * whichever way it is gathered can be refused, and then only while another such page is over the
- * limit already. So what is held stays under the limit, one page, and the small pages' few keys.
+ * limit already. So what is held stays under the limit, one page, the small pages' few keys, and
+ * AHEAD_BUDGET_BYTES.
  */
 export class KeyBudget {
-	private readonly leases = new Set<{ bytes: number; at: number; over: object | null; ahead?: true }>();
+	private readonly leases = new Set<{ bytes: number; at: number; over: object | null; ahead: boolean }>();
 
 	constructor(
 		private readonly limit = KEY_BUDGET_BYTES,
@@ -240,23 +245,29 @@ export class KeyBudget {
 		readonly deadlineMs = PHASE_ONE_DEADLINE_MS,
 	) {}
 
+	/** Everything held: keys, and rows sent ahead. */
 	get held(): number {
+		return this.bytesOf(false) + this.bytesOf(true);
+	}
+
+	private bytesOf(ahead: boolean): number {
 		const now = this.now();
 		let sum = 0;
 		for (const lease of this.leases) {
 			if (now - lease.at >= KEY_LEASE_MS) this.leases.delete(lease);
-			else sum += lease.bytes;
+			else if (lease.ahead === ahead) sum += lease.bytes;
 		}
 		return sum;
 	}
 
 	/**
 	 * Room to gather a page whole that could be gathered by sample for `sampled` bytes: null when it
-	 * should be. Few keys, and no more than twice the sample's, are not worth its extra round.
+	 * should be. Few keys, and no more than twice the sample's, are not worth its extra round. Rows sent
+	 * ahead of other pages do not count against it, here or in `admit`.
 	 */
 	take(bytes: number, sampled: number): KeyLease | null {
 		const few = bytes <= FEW_KEY_BYTES && bytes <= 2 * sampled;
-		return !few && this.held + bytes > this.limit ? null : this.hold(bytes);
+		return !few && this.bytesOf(false) + bytes > this.limit ? null : this.hold(bytes);
 	}
 
 	/**
@@ -265,22 +276,20 @@ export class KeyBudget {
 	 * still out is not another page.
 	 */
 	admit(bytes: number, gather: object = {}): KeyLease | null {
-		if (this.held + bytes <= this.limit) return this.hold(bytes);
+		if (this.bytesOf(false) + bytes <= this.limit) return this.hold(bytes);
 		for (const { over } of this.leases) if (over !== null && over !== gather) return null;
 		return this.hold(bytes, gather);
 	}
 
 	/** Room for rows nobody needs sent ahead: null rather than over either limit, and the page fetches them. */
 	spare(bytes: number): KeyLease | null {
-		let ahead = 0;
-		if (this.held + bytes > this.limit) return null;
-		for (const lease of this.leases) if (lease.ahead) ahead += lease.bytes;
-		return ahead + bytes > AHEAD_BUDGET_BYTES ? null : this.hold(bytes, null, true);
+		if (this.held + bytes > this.limit || this.bytesOf(true) + bytes > AHEAD_BUDGET_BYTES) return null;
+		return this.hold(bytes, null, true);
 	}
 
 	/** Counts bytes that will be held whatever the answer: a small page's, or a sample's. */
 	hold(bytes: number, over: object | null = null, ahead = false): KeyLease {
-		const lease = { bytes, at: this.now(), over, ...(ahead ? { ahead } : {}) };
+		const lease = { bytes, at: this.now(), over, ahead };
 		this.leases.add(lease);
 		return { release: () => void this.leases.delete(lease) };
 	}

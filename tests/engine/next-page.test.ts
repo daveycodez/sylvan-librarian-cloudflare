@@ -5,7 +5,7 @@
 // The object's own wiring (its own partition, hedges, retries, the relay) is in rendezvous.test.ts.
 
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { AHEAD_BUDGET_BYTES, KeyBudget } from "../../src/engine/deep-page";
+import { AHEAD_BUDGET_BYTES, KEY_BUDGET_BYTES, KeyBudget, type KeyLease, keyBytes } from "../../src/engine/deep-page";
 import {
 	type ArtlessCandidate,
 	decodeKeyPacket,
@@ -80,10 +80,11 @@ const keyOf = (rank: number) => {
 
 /** A query of `total` rows, each in a partition drawn at random. Row `r`'s printing is `r` scrambled,
  * so that a rank taken for a printing, or one partition's for another's, shows. */
-function corpus(total: number, seed: number, rowBytes = 40) {
+function corpus(total: number, seed: number, rowBytes = 40, partitionOf?: (rank: number) => number) {
 	const draw = random(seed);
+	const deal = partitionOf ?? (() => Math.floor(draw() * N));
 	const parts = Array.from({ length: N }, (): number[] => []);
-	for (let r = 0; r < total; r++) (parts[Math.floor(draw() * N)] as number[]).push(r);
+	for (let r = 0; r < total; r++) (parts[deal(r)] as number[]).push(r);
 	const vpid = (r: number) => (r * 7_919 + 13) % 1_000_003;
 	const rankOf = new Map(Array.from({ length: total }, (_, r) => [vpid(r), r]));
 	const row = (r: number) => new TextEncoder().encode(`{"rank":${r},"text":"${"lorem ipsum ".repeat(rowBytes / 12)}"}`);
@@ -642,7 +643,7 @@ describe("what it may keep and hold", () => {
 		expect(cuts.size).toBe(1);
 	});
 
-	test("room for the rows is counted with the keys, under a bound of its own, and never pushes past theirs", () => {
+	test("room for the rows is asked for beside the keys, under a bound of its own", () => {
 		const one = carriedBytes(N - 1);
 		const budget = new KeyBudget();
 		const leases = Array.from({ length: 40 }, () => budget.spare(one));
@@ -654,6 +655,103 @@ describe("what it may keep and hold", () => {
 		const full = new KeyBudget(1_000_000);
 		full.hold(1_000_000 - one + 1);
 		expect(full.spare(one)).toBeNull();
+	});
+
+	test("no page's keys are refused for rows sent ahead: with or without them, every answer is the same", () => {
+		const draw = random(44);
+		const [plain, beside] = [new KeyBudget(), new KeyBudget()];
+		const leases: [KeyLease | null, KeyLease | null][] = [];
+		const ahead: (KeyLease | null)[] = [];
+		const answers = { taken: 0, refused: 0, displaced: 0 };
+		let most = 0;
+		for (let i = 0; i < 4_000; i++) {
+			const [what, bytes] = [draw(), Math.floor(draw() * 9_000_000)];
+			if (what < 0.3) ahead.push(beside.spare(carriedBytes(N - 1)));
+			else if (what < 0.45) ahead.splice(Math.floor(draw() * ahead.length), 1)[0]?.release();
+			else if (what < 0.7)
+				for (const lease of leases.splice(Math.floor(draw() * leases.length), 1)[0] ?? []) lease?.release();
+			else {
+				const ask = (budget: KeyBudget) => (what < 0.95 ? budget.take(bytes, 1) : budget.admit(bytes));
+				const full = plain.held + bytes <= 16_000_000 && beside.held + bytes > 16_000_000;
+				const both: [KeyLease | null, KeyLease | null] = [ask(plain), ask(beside)];
+				expect(both[1] === null).toBe(both[0] === null);
+				answers[both[0] === null ? "refused" : "taken"]++;
+				if (full) answers.displaced++;
+				leases.push(both);
+			}
+			// Beyond what the keys come to alone, the rows and no more.
+			expect(beside.held - plain.held).toBeLessThanOrEqual(AHEAD_BUDGET_BYTES);
+			most = Math.max(most, beside.held - plain.held);
+		}
+		expect(most).toBeGreaterThan(AHEAD_BUDGET_BYTES - carriedBytes(N - 1));
+		// Each of these happened, the last being where counting the rows would have answered otherwise.
+		for (const times of Object.values(answers)) expect(times).toBeGreaterThan(20);
+	});
+
+	describe("a page that comes while another's rows are on their way is gathered as if they were not", () => {
+		// Pages 25 and 50 are 5.25 MB and 10.5 MB of keys: together 0.25 MB short of the isolate's room,
+		// which is less than the rows page 25 has sent ahead.
+		const [P25, P50] = [24 * LIMIT, 49 * LIMIT];
+		const EVEN = corpus(16_800, 0, 40, (r) => r % N);
+		// Each half of the order in half of the partitions, so that a share is twice what is asked for.
+		const SKEWED = corpus(16_800, 0, 40, (r) => (r % 6) + (r < 8_400 ? 0 : 6));
+
+		/** Page 25 with sibling 5's keys kept back until page 50 is done, page 50 beside it, and what they
+		 * took between them. `fail`: another sibling of page 25 is broken. */
+		async function overlap(held: Corpus, { hinted = true, old = 0, fail = false } = {}) {
+			const cuts = hinted ? new PageCuts() : undefined;
+			await page(held, cuts, P25 - LIMIT);
+			const budget = new KeyBudget();
+			const { promise: landing, resolve: land } = Promise.withResolvers<void>();
+			const part = (p: number) => ({ old: p < old });
+			const [slow, beside] = [region(held, part), region(held, part)];
+			const late = slow.clients.map((client, p) => ({
+				...client,
+				searchKeys: async (...args: Parameters<PartitionClient["searchKeys"]>) => {
+					if (fail && p === 2) throw new Error("partition is out of order");
+					const reply = await client.searchKeys(...args);
+					if (p === 5) await landing;
+					return reply;
+				},
+			}));
+			const ranks = async (clients: PartitionClient[], offset: number) => {
+				const got = await runTwoPhase(clients, { ...OPTS, offset }, shapingWith(cuts), noSleep, null, budget);
+				return got.slots.map((s) => (JSON.parse(new TextDecoder().decode(s)) as { rank: number }).rank);
+			};
+			const first = ranks(late, P25);
+			const failed = fail ? expect(first).rejects.toThrow("partition is out of order") : undefined;
+			await failed;
+			const out = budget.held;
+			expect(await ranks(beside.clients, P50)).toEqual(held.page(P50));
+			// Page 50 has given back what it held, and page 25 has a call out.
+			expect(budget.held).toBe(out);
+			expect(out).toBe(keyBytes(N * (P25 + LIMIT)) + (hinted ? carriedBytes(N - 1) : 0));
+			land();
+			if (!fail) expect(await first).toEqual(held.page(P25));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(budget.held).toBe(0);
+			const calls = ({ seen }: typeof slow) => [seen.keys, seen.rows];
+			return { p25: calls(slow), p50: calls(beside) };
+		}
+
+		for (const [what, held, rows, ahead] of [
+			["spread evenly", EVEN, [11, 11], 0],
+			["in half of the partitions", SKEWED, [6, 5], 6],
+		] as const) {
+			test(`its rows ${what}`, async () => {
+				expect(await overlap(held, { hinted: false })).toEqual({ p25: [11, rows[0]], p50: [11, rows[1]] });
+				expect(await overlap(held)).toEqual({ p25: [11, ahead], p50: [11, rows[1]] });
+			});
+		}
+
+		test("beside siblings on the build before, some or all", async () => {
+			expect(await overlap(EVEN, { old: 6 })).toEqual({ p25: [11, 6], p50: [11, 11] });
+			expect(await overlap(EVEN, { old: N })).toEqual({ p25: [11, 11], p50: [11, 11] });
+		});
+
+		test("after the other has failed with a call still out", async () => {
+			expect((await overlap(EVEN, { fail: true })).p50).toEqual([11, 11]);
+		});
 	});
 
 	test("sixteen walks at once: the pages past the room are gathered in two rounds, and all are right", async () => {
@@ -681,7 +779,7 @@ describe("what it may keep and hold", () => {
 			}),
 		);
 		expect(got.filter(Boolean)).toHaveLength(Math.floor(AHEAD_BUDGET_BYTES / carriedBytes(N - 1)));
-		expect(most).toBeLessThanOrEqual(16_000_000);
+		expect(most).toBeLessThanOrEqual(KEY_BUDGET_BYTES);
 		expect(budget.held).toBe(0);
 	});
 
