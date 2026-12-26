@@ -48,6 +48,8 @@ export interface CatalogReply {
 	/** The partition count it gathered at. */
 	partitions: number;
 	runs: CatalogRun[];
+	/** Per partition in no run, how long its object had been silent (ms); 0 for one that failed. */
+	silentMs: Record<number, number>;
 }
 
 /**
@@ -74,10 +76,11 @@ export function setCatalogWaitsForTests(coordinator = 2_000, shares = 1_500, lat
 }
 
 /**
- * Every partition's share, null for one that failed or that is not worth waiting for: past `deadline`
- * (epoch ms) none is, and before it one is late by the rule a gather hedges by (sibling-hedge.ts) — half
- * of the shares are in, and it has been out CATALOG_LATE_MS and four times their median. A region
- * waking all its stores at once is therefore waited for, and a call on a stuck path (3.1–3.4s) is not.
+ * Every partition's share; 0 for one that failed; and for one not worth waiting for, the ms it has been
+ * out. Past `deadline` (epoch ms) none is, and before it one is late by the rule a gather hedges by
+ * (sibling-hedge.ts): half of the shares are in, and it has been out CATALOG_LATE_MS and four times
+ * their median. A region waking all its stores at once is therefore waited for, and a call on a stuck
+ * path (3.1–3.4s) is not.
  *
  * `ask` calls `sent` when partition `p`'s call goes out, which may be after a wait for a slot.
  */
@@ -85,9 +88,9 @@ export function collectShares(
 	count: number,
 	ask: (p: number, sent: () => void) => Promise<CatalogPart>,
 	deadline: number,
-): Promise<(CatalogPart | null)[]> {
+): Promise<(CatalogPart | number)[]> {
 	return new Promise((resolve) => {
-		const shares = new Array<CatalogPart | null>(count).fill(null);
+		const shares = new Array<CatalogPart | number>(count).fill(0);
 		const waiting = new Map<number, number>();
 		const took: number[] = [];
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -100,8 +103,13 @@ export function collectShares(
 				const late = Math.max(CATALOG_LATE_MS, SIBLING_HEDGE_PEER_FACTOR * median);
 				until = Math.min(deadline, Math.max(...waiting.values()) + late);
 			}
-			if (waiting.size === 0 || now >= until) resolve([...shares]);
-			else timer = setTimeout(look, until - now);
+			if (waiting.size > 0 && now < until) {
+				timer = setTimeout(look, until - now);
+				return;
+			}
+			// One still waiting for a slot was never asked: `sent` is then Infinity.
+			for (const [p, sent] of waiting) shares[p] = Math.max(0, now - sent);
+			resolve([...shares]);
 		};
 		for (let p = 0; p < count; p++) waiting.set(p, Number.POSITIVE_INFINITY);
 		for (let p = 0; p < count; p++) {
@@ -146,30 +154,37 @@ export function mergeCatalogParts(parts: CatalogPart[]): MergedCatalog {
 }
 
 /** `shares` as a coordinating object sends them. */
-export function catalogReply(shares: (CatalogPart | null)[]): CatalogReply {
+export function catalogReply(shares: (CatalogPart | number)[]): CatalogReply {
 	const runs: CatalogRun[] = [];
+	const silentMs = Object.fromEntries(shares.flatMap((s, p) => (typeof s === "number" ? [[p, s]] : [])));
 	for (let first = 0; first < shares.length; first++) {
 		const parts: CatalogPart[] = [];
-		for (let share = shares[first]; share; share = shares[first + parts.length]) parts.push(share);
+		for (let share = shares[first]; typeof share === "object"; share = shares[first + parts.length]) parts.push(share);
 		if (parts.length === 0) continue;
 		const { tables, storeKey } = mergeCatalogParts(parts);
 		runs.push({ first, count: parts.length, bytes: encodeCatalogTables(tables), storeKey });
 		first += parts.length;
 	}
-	return { partitions: shares.length, runs };
+	return { partitions: shares.length, runs, silentMs };
 }
 
 /**
- * A reply's runs as shares at the first partition of each, and the partitions no run covers. Throws for
- * a reply that is not `count` partitions' worth of whole, ordered runs: none of it is then used.
+ * A reply's runs as shares at the first partition of each, and the partitions no run covers with how
+ * long each has been silent. Throws for a reply that is not `count` partitions' worth of whole, ordered
+ * runs: none of it is then used.
  */
 export function readCatalogReply(
 	reply: CatalogReply,
 	count: number,
-): { held: Map<number, CatalogPart>; missing: number[] } {
+): { held: Map<number, CatalogPart>; missing: Map<number, number> } {
 	if (reply.partitions !== count) throw new Error(`summed ${reply.partitions} partitions, not ${count}`);
 	const held = new Map<number, CatalogPart>();
-	const missing: number[] = [];
+	const missing = new Map<number, number>();
+	const miss = (p: number) => {
+		const ms = reply.silentMs?.[p] ?? 0;
+		// The Worker waits no longer than this on the object, so nothing the object asked is out longer.
+		missing.set(p, ms > 0 && ms <= CATALOG_COORDINATOR_MS ? ms : 0);
+	};
 	let next = 0;
 	for (const run of reply.runs) {
 		const tables = parseCatalogTables(run.bytes);
@@ -177,11 +192,11 @@ export function readCatalogReply(
 		if (tables === null || !whole || run.first < next || run.first + run.count > count) {
 			throw new Error("answered something that is not the tables");
 		}
-		while (next < run.first) missing.push(next++);
+		while (next < run.first) miss(next++);
 		held.set(run.first, run.storeKey ? { ...tables, storeKey: run.storeKey } : tables);
 		next += run.count;
 	}
-	while (next < count) missing.push(next++);
+	while (next < count) miss(next++);
 	return { held, missing };
 }
 

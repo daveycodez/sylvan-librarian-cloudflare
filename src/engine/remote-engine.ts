@@ -419,6 +419,14 @@ function failsOverToNeighbour(err: unknown): boolean {
 	return !(err instanceof EngineQueryError) && !(err instanceof StaleModulusError);
 }
 
+/** What the wait for an object has already been, before the call `hedgedCall` makes to it. */
+export interface AlreadyWaited {
+	/** This caller has just waited on it in vain: treat it as cooling. */
+	neighbourFirst?: boolean;
+	/** It has not answered another call for this long: that much of ENGINE_HEDGE_MS is over. */
+	silentMs?: number;
+}
+
 /**
  * Run `primary` (today's call, retry included); if it has not settled within ENGINE_HEDGE_MS, also
  * run `hedge` once, and take the first SUCCESSFUL answer. A primary that FAILS before then runs the
@@ -443,8 +451,7 @@ function failsOverToNeighbour(err: unknown): boolean {
 function hedgedCall<T>(
 	primary: (abandoned: () => boolean) => Promise<T>,
 	hedge: (() => Promise<T>) | null,
-	/** `neighbourFirst`: this caller has just waited on the object in vain; treat it as cooling. */
-	describe: { region: string; hedgeRegion: string; partition: number; method: string; neighbourFirst?: boolean },
+	describe: { region: string; hedgeRegion: string; partition: number; method: string } & AlreadyWaited,
 	dispose?: (loser: T) => void,
 ): Promise<{ value: T; from: HedgeWinner }> {
 	if (hedge === null || !Number.isFinite(ENGINE_HEDGE_MS)) {
@@ -458,7 +465,7 @@ function hedgedCall<T>(
 		return raceNeighbour(
 			() => withDeadline(hedge(), ENGINE_CALL_DEADLINE_MS, `${describe.method} (asked first)`),
 			() => primary(() => false),
-			{ ...describe, region: describe.hedgeRegion, hedgeRegion: describe.region },
+			{ ...describe, region: describe.hedgeRegion, hedgeRegion: describe.region, silentMs: 0 },
 			dispose,
 		).then(({ value, from }) => ({ value, from: from === "primary" ? ("hedge" as const) : ("primary" as const) }));
 	}
@@ -540,7 +547,7 @@ function noteHedgeOutcome(
 function raceNeighbour<T>(
 	primary: (abandoned: () => boolean) => Promise<T>,
 	hedge: () => Promise<T>,
-	describe: { region: string; hedgeRegion: string; partition: number; method: string },
+	describe: { region: string; hedgeRegion: string; partition: number; method: string; silentMs?: number },
 	dispose?: (loser: T) => void,
 	onAsked?: (kind: "hedge" | "failover") => void,
 ): Promise<{ value: T; from: HedgeWinner }> {
@@ -631,11 +638,14 @@ function raceNeighbour<T>(
 				fail(err);
 			},
 		);
-		timer = setTimeout(() => {
-			timer = undefined;
-			if (done || hedgeState !== "idle") return;
-			askNeighbour("hedge");
-		}, ENGINE_HEDGE_MS);
+		timer = setTimeout(
+			() => {
+				timer = undefined;
+				if (done || hedgeState !== "idle") return;
+				askNeighbour("hedge");
+			},
+			ENGINE_HEDGE_MS - (describe.silentMs ?? 0),
+		);
 	});
 }
 
@@ -968,7 +978,7 @@ export class RemoteEngine implements Engine {
 	private read<T>(
 		method: string,
 		call: (stub: SearchEngineStub, reportedShards: number | undefined) => Promise<T>,
-		neighbourFirst = false,
+		waited?: AlreadyWaited,
 	): Promise<{ value: T; from: HedgeWinner }> {
 		const hedge = this.hedge;
 		return hedgedCall(
@@ -981,7 +991,7 @@ export class RemoteEngine implements Engine {
 				hedgeRegion: hedge?.region ?? "",
 				partition: hedge?.partition ?? -1,
 				method,
-				neighbourFirst,
+				...waited,
 			},
 		);
 	}
@@ -1247,9 +1257,9 @@ export class RemoteEngine implements Engine {
 		);
 	}
 
-	/** This partition's own share of the tables. `neighbourFirst`: as in `hedgedCall`. */
-	catalogPart(neighbourFirst = false): Promise<CatalogPart> {
-		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts(), neighbourFirst).then(
+	/** This partition's own share of the tables. */
+	catalogPart(waited?: AlreadyWaited): Promise<CatalogPart> {
+		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts(), waited).then(
 			(r) => r.value,
 		);
 		return this.catalogOnce;

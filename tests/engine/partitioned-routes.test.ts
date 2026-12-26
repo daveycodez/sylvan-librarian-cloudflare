@@ -8,7 +8,13 @@
 // counts every call.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { type CatalogPart, catalogReply, mergeCatalogParts, sumCounts } from "../../src/engine/catalog-tables";
+import {
+	type CatalogPart,
+	type CatalogReply,
+	catalogReply,
+	mergeCatalogParts,
+	sumCounts,
+} from "../../src/engine/catalog-tables";
 import { encodeOracleTagPartitions, OracleTagPartitions } from "../../src/engine/oracle-tag-partitions";
 import { gatherPartitionOf, partitionOfOracleId } from "../../src/engine/partition";
 import {
@@ -22,7 +28,7 @@ import {
 	resetCatalogMemoForTests,
 	setCatalogJoinForTests,
 } from "../../src/engine/partitioned-engine";
-import { EngineCallTimeoutError, type RemoteEngine } from "../../src/engine/remote-engine";
+import { type AlreadyWaited, EngineCallTimeoutError, type RemoteEngine } from "../../src/engine/remote-engine";
 import {
 	buildRoutingFilter,
 	externalIdKey,
@@ -1387,17 +1393,22 @@ describe("batches and catalogs", () => {
 			const all = Array.from({ length: N }, (_, p) => share(p));
 			const whole = JSON.stringify(mergeCatalogParts(all).tables);
 			/** An isolate whose coordinator lacks `lost`; partition p answers for itself with `later(p)`. */
-			const lacking = (lost: number[], later: (p: number) => unknown = share, held = all) => {
+			const lacking = (lost: number[], later: (p: number) => unknown = share, held = all, sent: object = {}) => {
 				resetCatalogMemoForTests();
 				const c = installFakeCaches();
-				const reply = catalogReply(held.map((s, p) => (lost.includes(p) ? null : s)));
+				const reply = {
+					...catalogReply(held.map((s, p) => (lost.includes(p) ? 900 + p : s))),
+					...sent,
+				} as CatalogReply;
 				const calls: string[] = [];
+				const silences: (number | undefined)[] = [];
 				const engine = new PartitionedEngine(
 					(p) => {
 						const remote = fakeRemote(p, calls, { catalogTables: async () => reply });
 						return Object.assign(remote as object, {
-							catalogPart: async (neighbourFirst: boolean) => {
-								calls.push(`catalogPart:${p}${neighbourFirst ? " neighbour first" : ""}`);
+							catalogPart: async (waited: AlreadyWaited) => {
+								calls.push(`catalogPart:${p}${waited.neighbourFirst ? " neighbour first" : ""}`);
+								silences.push(waited.silentMs);
 								return later(p);
 							},
 						}) as never;
@@ -1407,7 +1418,7 @@ describe("batches and catalogs", () => {
 					null,
 				);
 				const stored = () => c.entries.get(catalogCacheUrl(KEY));
-				return { engine, calls, stored };
+				return { engine, calls, stored, silences };
 			};
 
 			test("only those are asked, and the tables are byte for byte the ones every share gives", async () => {
@@ -1433,6 +1444,23 @@ describe("batches and catalogs", () => {
 					expect((await engine.cardTypeCounts()).creature).toBe(N);
 					expect(calls.filter((c) => c.startsWith("catalogPart"))).toEqual(["catalogPart:1"]);
 					expect(stored()).toBeUndefined();
+				}
+			});
+
+			test("each is asked with the time the object saw it silent, and none where that cannot be so", async () => {
+				const lost = [0, 2];
+				for (const [silentMs, given] of [
+					[{}, [900, 902]],
+					[{ silentMs: { 0: 0, 2: 350 } }, [0, 350]],
+					// The Worker waits 2s for the object, so nothing the object asked has been out longer.
+					[{ silentMs: { 0: 2_001, 2: -1 } }, [0, 0]],
+					[{ silentMs: { 0: Number.NaN, 2: "x" } }, [0, 0]],
+					[{ silentMs: {} }, [0, 0]],
+					[{ silentMs: undefined }, [0, 0]],
+				] as const) {
+					const { engine, silences } = lacking(lost, share, all, silentMs);
+					expect((await engine.cardTypeCounts()).creature).toBe(N);
+					expect(silences).toEqual([...given]);
 				}
 			});
 

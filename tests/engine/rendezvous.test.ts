@@ -1474,6 +1474,8 @@ describe("one object merges the catalog tables of every partition (catalog-table
 		expect([asked.length, new Set(asked).size]).toEqual([11, 11]);
 		const run = mergeCatalogParts([2, 3, 4, 5, 6].map(part) as never);
 		expect(tablesOf(reply, 1)).toBe(JSON.stringify(run.tables));
+		// They failed: nothing was silent.
+		expect(reply.silentMs).toEqual({ 1: 0, 7: 0 });
 	});
 
 	test("this object's own share is left out the same way when its store does not load", async () => {
@@ -1489,11 +1491,17 @@ describe("one object merges the catalog tables of every partition (catalog-table
 		setCatalogWaitsForTests(20_000, 10_000, 30);
 		const stuck = region((p) => (p === 9 ? new Promise<Part>(() => {}) : Promise.resolve(part(p))));
 		const started = Date.now();
-		expect(held(await stuck.engine.catalogTables()).map(([first, count]) => [first, count])).toEqual([
+		const reply = await stuck.engine.catalogTables();
+		const took = Date.now() - started;
+		expect(held(reply).map(([first, count]) => [first, count])).toEqual([
 			[0, 9],
 			[10, 2],
 		]);
-		expect(Date.now() - started).toBeLessThan(2_000);
+		expect(took).toBeLessThan(2_000);
+		// How long partition 9 has been out, for the Worker to count towards its hedge.
+		expect(Object.keys(reply.silentMs)).toEqual(["9"]);
+		expect(reply.silentMs[9]).toBeGreaterThanOrEqual(30);
+		expect(reply.silentMs[9]).toBeLessThanOrEqual(took);
 		expect(stuck.asked.length).toBe(11);
 		// Every sibling well past the floor, none of them four times the others: a region waking.
 		setCatalogWaitsForTests(20_000, 10_000, 5);
@@ -1510,7 +1518,7 @@ describe("one object merges the catalog tables of every partition (catalog-table
 			if (p > 0) await new Promise((resolve) => setTimeout(resolve, 40));
 			return part(p) as CatalogPart;
 		};
-		expect((await collectShares(5, ask, Date.now() + 10_000)).map((share) => share !== null)).toEqual(
+		expect((await collectShares(5, ask, Date.now() + 10_000)).map((share) => typeof share === "object")).toEqual(
 			new Array(5).fill(true),
 		);
 	});
@@ -1523,8 +1531,12 @@ describe("one object merges the catalog tables of every partition (catalog-table
 			p <= 6 ? new Promise<Part>((_, reject) => hung.push(() => reject(new Error("gone")))) : Promise.resolve(part(p)),
 		);
 		// All six slots are held, so partitions 7-11 are never asked: calls the Worker makes, not this object.
-		expect(held(await engine.catalogTables())).toEqual([[0, 1, MANIFEST.store_key]]);
+		const reply = await engine.catalogTables();
+		expect(held(reply)).toEqual([[0, 1, MANIFEST.store_key]]);
 		expect(asked.length).toBe(6);
+		// ...and which have therefore not been silent at all.
+		const silent = Object.entries(reply.silentMs).filter(([, ms]) => ms > 0);
+		expect([Object.keys(reply.silentMs).length, silent.map(([p]) => p)]).toEqual([11, ["1", "2", "3", "4", "5", "6"]]);
 		for (const release of hung) release();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(asked.length).toBe(6);

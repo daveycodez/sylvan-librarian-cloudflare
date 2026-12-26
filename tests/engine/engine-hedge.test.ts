@@ -14,6 +14,7 @@ import { setCatalogWaitsForTests } from "../../src/engine/catalog-tables";
 import { effectiveRegion, type Hint, hedgeRegionFor, type PlacementBlock } from "../../src/engine/placement-policy";
 import { REGION_HINTS } from "../../src/engine/region";
 import {
+	type AlreadyWaited,
 	ENGINE_SHED_ERROR,
 	EngineCallTimeoutError,
 	type EngineHedge,
@@ -435,7 +436,8 @@ describe("the RPC transport", () => {
 			},
 		});
 		const { hedge, seen } = neighbour({ typeAndKeywordCounts: part("neighbour") });
-		const share = (h?: typeof hedge) => new RemoteEngine(own, "wnam", "SJC", undefined, false, h).catalogPart(true);
+		const share = (h?: typeof hedge) =>
+			new RemoteEngine(own, "wnam", "SJC", undefined, false, h).catalogPart({ neighbourFirst: true });
 		expect((await share(hedge)).types).toEqual({ neighbour: 1 });
 		expect([asked, seen.connects]).toEqual([0, 1]);
 		const down = neighbour({
@@ -446,6 +448,63 @@ describe("the RPC transport", () => {
 		expect((await share(down.hedge)).types).toEqual({ own: 1 });
 		// A region with no neighbour asks the object itself.
 		expect((await share()).types).toEqual({ own: 1 });
+	});
+
+	test("time an object has already been silent counts towards the hedge: the neighbour is asked that much sooner", async () => {
+		setEngineHedgeForTests(300);
+		const tables = (from: string) => ({ types: { [from]: 1 }, keywords: {}, setsWithExtras: [] });
+		const ask = async (own: () => Promise<unknown>, waited?: AlreadyWaited, alone = false) => {
+			resetEngineCoolingForTests();
+			let asked = 0;
+			const { hedge, seen } = neighbour({ typeAndKeywordCounts: async () => tables("neighbour") });
+			const stub = byId({
+				typeAndKeywordCounts: () => {
+					asked++;
+					return own();
+				},
+			});
+			const started = Date.now();
+			const got = await new RemoteEngine(stub, "wnam", "SJC", undefined, false, alone ? undefined : hedge)
+				.catalogPart(waited)
+				.then(
+					(part) => Object.keys(part.types)[0],
+					(err) => err.name,
+				);
+			return { got, took: Date.now() - started, calls: [asked, seen.connects] };
+		};
+		// Silent for 220ms of the 300: hedged 80ms on, to the one neighbour, once.
+		const credited = await ask(() => never(), { silentMs: 220 });
+		expect(credited).toMatchObject({ got: "neighbour", calls: [1, 1] });
+		expect(credited.took).toBeGreaterThanOrEqual(78);
+		expect(credited.took).toBeLessThan(200);
+		for (const none of [undefined, { silentMs: 0 }]) {
+			const full = await ask(() => never(), none);
+			expect(full).toMatchObject({ got: "neighbour", calls: [1, 1] });
+			expect(full.took).toBeGreaterThanOrEqual(298);
+		}
+		// One that answers inside what is left is not hedged, whatever it was silent for before.
+		expect(await ask(() => after(20, () => tables("own")), { silentMs: 220 })).toMatchObject({
+			got: "own",
+			calls: [1, 0],
+		});
+		// Nobody else to ask: the credit shortens nothing, the deadline (400ms here) least of all.
+		expect(await ask(() => after(150, () => tables("own")), { silentMs: 220 }, true)).toMatchObject({
+			got: "own",
+			calls: [1, 0],
+		});
+		const alone = await ask(() => never(), { silentMs: 220 }, true);
+		expect(alone).toMatchObject({ got: "EngineCallTimeoutError", calls: [1, 0] });
+		expect(alone.took).toBeGreaterThanOrEqual(398);
+	});
+
+	test("an object asked second, its neighbour having gone first, is not asked sooner for a silence of its own", async () => {
+		setEngineHedgeForTests(120);
+		const { hedge } = neighbour({ typeAndKeywordCounts: () => never() });
+		const own = byId({ typeAndKeywordCounts: async () => ({ types: { own: 1 }, keywords: {}, setsWithExtras: [] }) });
+		const started = Date.now();
+		const engine = new RemoteEngine(own, "wnam", "SJC", undefined, false, hedge);
+		expect((await engine.catalogPart({ neighbourFirst: true, silentMs: 110 })).types).toEqual({ own: 1 });
+		expect(Date.now() - started).toBeGreaterThanOrEqual(118);
 	});
 
 	test("no hedge configured: a hang is today's deadline error, and nothing else is asked", async () => {

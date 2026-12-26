@@ -1336,21 +1336,24 @@ export class PartitionedEngine implements Engine {
 			const reply = await this.at(coordinator).catalogTables();
 			// Refused when gathered at another partition count than this manifest's: not known to be the corpus.
 			got = readCatalogReply(reply, this.n);
-			const whole = got.missing.length === 0 && got.held.size === 1 ? got.held.get(0) : undefined;
+			const whole = got.missing.size === 0 && got.held.size === 1 ? got.held.get(0) : undefined;
 			if (whole) {
 				const { storeKey = null, ...tables } = whole;
 				return { tables, storeKey, bytes: reply.runs[0]?.bytes };
 			}
-			console.warn(`catalog tables for ${key}: partition ${coordinator} lacks ${got.missing.join(",")}; asking those`);
+			console.warn(
+				`catalog tables for ${key}: partition ${coordinator} lacks ${[...got.missing.keys()].join(",")}; asking those`,
+			);
 		} catch (err) {
 			silent = err instanceof EngineCallTimeoutError;
-			got = { held: new Map(), missing: Array.from({ length: this.n }, (_, p) => p) };
+			got = { held: new Map(), missing: new Map(Array.from({ length: this.n }, (_, p) => [p, 0])) };
 			console.warn(`catalog tables for ${key}: partition ${coordinator} did not answer them; asking all: ${err}`);
 		}
 		const { held, missing } = got;
 		// An object that has just been silent is not waited on a second time before its neighbour is asked.
-		const asked = missing.map(async (p) => {
-			held.set(p, await this.at(p).catalogPart(silent && p === coordinator));
+		// One it was still waiting on has been silent for part of the hedge delay already.
+		const asked = [...missing].map(async ([p, silentMs]) => {
+			held.set(p, await this.at(p).catalogPart({ neighbourFirst: silent && p === coordinator, silentMs }));
 		});
 		await Promise.all(asked);
 		return mergeCatalogParts([...held].sort(([a], [b]) => a - b).map(([, part]) => part));
