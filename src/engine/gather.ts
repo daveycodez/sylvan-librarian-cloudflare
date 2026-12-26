@@ -859,8 +859,8 @@ export interface PartitionClient {
 	 * from what it serves. The gather's remedy for a straggler that no publish told; optional
 	 * only so an older sibling build without it still answers a gather. */
 	refresh?(): Promise<void>;
-	/** The gather has failed: start nothing more for it, neither calls still waiting for a slot nor
-	 * hedges and retries of those already out. */
+	/** The gather is over, with its page or without: start nothing more for it, neither calls still
+	 * waiting for a slot nor hedges and retries of those already out. */
 	abandon?(): void;
 	/** Which partition this is, and whether it is served in this object. Read by the measurements alone. */
 	readonly who?: { partition: number; local: boolean };
@@ -1594,9 +1594,9 @@ async function phaseOne(gather: Trying["gather"]): Promise<PageCut> {
 export async function runTwoPhase(...args: Parameters<typeof bothPhases>): Promise<GatheredPage> {
 	try {
 		return await bothPhases(...args);
-	} catch (err) {
+	} finally {
+		// Over with a page too: a call that lost to its hedge may still be out, and is not to be retried.
 		for (const client of args[0]) client.abandon?.();
-		throw err;
 	}
 }
 

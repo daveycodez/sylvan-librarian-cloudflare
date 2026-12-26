@@ -15,7 +15,8 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
-import { ISOLATE_KEYS, sampleKeys } from "../../src/engine/deep-page";
+import { ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
+import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
 import { resetSiblingMemoryForTests, setSiblingHedgeForTests } from "../../src/engine/sibling-hedge";
 import { ARCHIVE_FORMAT_VERSION } from "../../src/engine/store-kv";
@@ -1853,7 +1854,16 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 		return encodeKeyPacket({ total: COUNT, entries: every.slice(from, to).filter((_, i) => i % step === 0) });
 	};
 
-	function region({ cold = false, stuck = -1, stuckMs = 40, failing = -1, slowWindows = 0, dropped = -1 } = {}) {
+	function region({
+		cold = false,
+		stuck = -1,
+		stuckMs = 40,
+		stuckFails = false,
+		hung = [] as number[],
+		failing = -1,
+		slowWindows = 0,
+		dropped = -1,
+	} = {}) {
 		type Opts = { offset: number; limit: number };
 		gatherStore = {
 			ownLoad: Promise.resolve(),
@@ -1869,18 +1879,24 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 				fetchRows: (vpids: number[]) => rows(OWN, vpids),
 			},
 		};
-		const seen = { asked: [] as string[], keyBytes: 0, groups: 0, landed: false };
+		const seen = { asked: [] as string[], keyBytes: 0, groups: 0, landed: false, hanging: 0 };
 		const sibling = (p: number) => ({
 			async searchKeys(opts: Opts, _inline: number, shaping: Shaping) {
 				const what = `${shaping.sample ? "sample" : "keys"}:${p}`;
 				seen.asked.push(what);
 				await new Promise((resolve) => setTimeout(resolve, 1));
+				if (hung.includes(p) && seen.asked.filter((a) => a.endsWith(`:${p}`)).length === 1) {
+					seen.hanging++;
+					await new Promise((resolve) => setTimeout(resolve, 100));
+					seen.hanging--;
+				}
 				if (what === `sample:${stuck}` && seen.asked.filter((a) => a === what).length === 1) {
 					setTimeout(() => {
 						clock += 600;
 					}, 3);
 					await new Promise((resolve) => setTimeout(resolve, stuckMs));
 					seen.landed = true;
+					if (stuckFails) throw Object.assign(new Error("Network connection lost."), { retryable: true });
 				}
 				if (p === failing && !shaping.sample) throw new Error("partition is out of order");
 				if (slowWindows > 0 && !shaping.sample) await new Promise((resolve) => setTimeout(resolve, slowWindows));
@@ -1998,6 +2014,63 @@ describe("a deep page through the real coordinator (deep-page.ts)", () => {
 			}
 		});
 	}
+
+	for (const cold of [false, true]) {
+		test(`${cold ? "in the second invocation, " : ""}a call that is reset after its hedge has answered for it is not sent again`, async () => {
+			const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });
+			const quiet = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				// Reset while the gather waits for its windows, and once it has its page.
+				for (const slowWindows of [80, 0]) {
+					resetSiblingMemoryForTests();
+					const p = cold ? 8 : 4;
+					const { engine, seen } = region({ cold, stuck: p, stuckFails: true, slowWindows });
+					const page = engine.gatherSearchAsJson(OPTS, "rows").finally(() => {
+						expect(seen.landed).toBe(slowWindows > 0);
+					});
+					expect(new TextDecoder().decode((await page).cardsBytes)).toBe(PAGE);
+					await new Promise((resolve) => setTimeout(resolve, 60));
+					expect(seen.landed).toBe(true);
+					expect(seen.asked.filter((a) => a === `sample:${p}`)).toHaveLength(2);
+					expect(ISOLATE_KEYS.held).toBe(0);
+				}
+			} finally {
+				quiet.mockRestore();
+				restoreHedge();
+			}
+		});
+	}
+
+	test("grouped calls that all outlast their deadline keep room for what was asked of each", async () => {
+		const restoreHedge = setSiblingHedgeForTests({ enabled: false, crossRegion: false });
+		const quiet = spyOn(console, "warn").mockImplementation(() => {});
+		const { setTimeout: real } = globalThis;
+		const hurried = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) =>
+			real(run, ms === SIBLING_CALL_DEADLINE_MS ? 15 : ms)) as typeof setTimeout);
+		try {
+			const grouped = [5, 6, 7, 8, 10, 11];
+			for (const [offset, asked] of [
+				[9_625, 9_800], // every key up to the page
+				[OFFSET, KEY_SAMPLES],
+			] as const) {
+				resetSiblingMemoryForTests();
+				const { engine, seen } = region({ cold: true, hung: grouped });
+				const page = await engine.gatherSearchAsJson({ ...OPTS, offset }, "rows");
+				expect(new TextDecoder().decode(page.cardsBytes)).toBe(
+					`[${Array.from({ length: 175 }, (_, i) => offset + i).join(",")}]`,
+				);
+				expect([seen.groups, seen.hanging]).toEqual([1, grouped.length]);
+				expect(ISOLATE_KEYS.held).toBe(grouped.length * keyBytes(asked));
+				await new Promise((resolve) => real(resolve, 120));
+				expect(seen.hanging).toBe(0);
+				expect(ISOLATE_KEYS.held).toBe(0);
+			}
+		} finally {
+			hurried.mockRestore();
+			quiet.mockRestore();
+			restoreHedge();
+		}
+	});
 
 	test("once a sibling has failed, nothing still queued is sent and nothing out is hedged or retried", async () => {
 		const restoreHedge = setSiblingHedgeForTests({ floorMs: 5, wakingFloorMs: 5, crossRegion: false });

@@ -173,6 +173,15 @@ export const FEW_KEY_BYTES = 1_000_000;
 /** What `keys` keys take. */
 export const keyBytes = (keys: number): number => keys * KEY_BYTES;
 
+/** The most keys one partition can answer an ask with. */
+export function keysAsked(
+	{ offset, limit }: { offset: number; limit: number },
+	{ sample, ranks }: { sample?: KeySample; ranks?: KeyWindowAsk },
+): number {
+	if (sample) return Math.min(sample.keys, sample.samples);
+	return ranks ? ranks.to - ranks.from : offset + limit;
+}
+
 /** What asking every partition for its first `reach` keys can bring. */
 export const wholeBytes = (reach: number, partitions: number): number => keyBytes(reach * partitions);
 

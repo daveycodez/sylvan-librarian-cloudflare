@@ -61,7 +61,7 @@ import { mayBeNameOnly } from "./card-names";
 import { collectionPacketRanks } from "./collection-batch";
 import { assembleColumnar, columnKeys, columnsGather } from "./columnar";
 import { CSV_ROW_FIELDS, csvCardBytes, csvGather } from "./csv-page";
-import { ISOLATE_KEYS, sampleKeys } from "./deep-page";
+import { ISOLATE_KEYS, keyBytes, keysAsked, sampleKeys } from "./deep-page";
 import { type EngineReport, healthReport, noteHealth } from "./engine-health";
 import { ownStub, parseEngineName, placeEngineStub, seedSiblingStub, siblingStub } from "./engine-namespace";
 import {
@@ -1272,17 +1272,22 @@ export class SearchEngine extends DurableObject<Env> {
 		 * `hedging` is what x55 adds for a call to this region's own sibling: the neighbour's copy,
 		 * and what its answer teaches (`heard`). Null for a call that is not one — then it is hedged
 		 * as x53 hedged it, by a second `send`.
+		 *
+		 * `send` is told how to ask whether its answer is still wanted, which it is not once the gather
+		 * is over OR has this call's answer: a call that lost to its hedge and then fails is not sent
+		 * again, for keys nobody reads and past the time its room is counted for (KEY_LEASE_MS).
 		 */
 		const timed = async <R>(
 			partition: number,
 			method: SiblingCallTiming["method"],
-			send: () => Promise<R>,
+			send: (wanted: () => boolean) => Promise<R>,
 			acquireMsOf: (reply: R) => number,
 			hedging: { cross: () => CrossTarget<R> | null; heard?: (reply: R) => void } | null,
 		): Promise<R> => {
 			const measured = tally?.call(partition, method);
+			let answered = false;
 			const call = await phases[method].run(
-				send,
+				() => send(() => !answered && !limiter.closed),
 				(task) => limiter.run(task, false, measured?.started),
 				hedging === null
 					? { scheduleHedge: (task) => limiter.run(task, true) }
@@ -1304,6 +1309,7 @@ export class SearchEngine extends DurableObject<Env> {
 							},
 						},
 			);
+			answered = true;
 			// Never sent: there is nothing to time, and no sibling to hold it against.
 			if (!call.ok && call.error instanceof GatherAbandonedError) throw call.error;
 			const acquireMs = call.ok ? acquireMsOf(call.value) : 0;
@@ -1329,8 +1335,7 @@ export class SearchEngine extends DurableObject<Env> {
 		const where = () =>
 			`coordinator=${this.label} gather_ms=${Date.now() - builtAt} gather_open=${limiter.open} ` +
 			`gather_queued=${limiter.queued} object_open=${this.siblingLoad.open} object_queued=${this.siblingLoad.queued}`;
-		// The gather has failed: nothing queued, hedged or retried for it goes out any more.
-		const wanted = () => !limiter.closed;
+		// The gather is over: nothing queued, hedged or retried for it goes out any more.
 		const abandon = () => limiter.close();
 		return Array.from({ length: count }, (_, p) => {
 			if (p === own) {
@@ -1369,8 +1374,7 @@ export class SearchEngine extends DurableObject<Env> {
 					return timed(
 						p,
 						"searchKeys",
-						// The whole of it too: between a call that was reset and its retry nothing is out.
-						() => tellSent(siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where, wanted), onSent),
+						(wanted) => siblingCall(`partition-${p} searchKeys`, connect, counted(keys), where, wanted),
 						(reply) => reply.acquireMs ?? 0,
 						{
 							// The neighbour's keys stand in for this sibling's only from the build this
@@ -1386,7 +1390,8 @@ export class SearchEngine extends DurableObject<Env> {
 				},
 				fetchRows: (vpids: number[], fields: string[], storeKey: string, shaping: RowShaping) => {
 					const rows = (s: SiblingStub) => s.fetchRows(vpids, fields, storeKey, shaping, ...measure);
-					const here = () => siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where, wanted);
+					const here = (wanted: () => boolean) =>
+						siblingCall(`partition-${p} fetchRows`, connect, counted(rows), where, wanted);
 					// `storeKey` is the archive phase 1 pinned, and an object holding any other refuses
 					// the call itself — so the neighbour's rows are that archive's rows or an error.
 					const cross = neighbourCall(p, `partition-${p} fetchRows`, sent(rows), (reply) =>
@@ -1399,7 +1404,7 @@ export class SearchEngine extends DurableObject<Env> {
 					// falls back to this region's sibling, as if the neighbour had never been asked.
 					const there = keysFromNeighbour.has(p) ? cross() : null;
 					if (there) {
-						const elsewhere = () =>
+						const elsewhere = (wanted: () => boolean) =>
 							there
 								.send()
 								.then((reply) => {
@@ -1407,7 +1412,7 @@ export class SearchEngine extends DurableObject<Env> {
 									if (refused !== null) throw new Error(refused);
 									return reply;
 								})
-								.catch((err) => (wanted() ? here() : Promise.reject(err)));
+								.catch((err) => (wanted() ? here(wanted) : Promise.reject(err)));
 						return timed(p, "fetchRows", elsewhere, () => 0, null);
 					}
 					return timed(p, "fetchRows", here, () => 0, { cross });
@@ -1479,15 +1484,12 @@ export class SearchEngine extends DurableObject<Env> {
 				const relay = tally?.relayCall(group);
 				const reply = limiter.run(
 					() =>
-						tellSent(
-							siblingCall(
-								`grouped searchKeys (${plan.grouped.join(",")})`,
-								connect,
-								relay?.rpc ?? group,
-								undefined,
-								() => !limiter.closed,
-							),
-							onSent,
+						siblingCall(
+							`grouped searchKeys (${plan.grouped.join(",")})`,
+							connect,
+							relay?.rpc ?? group,
+							undefined,
+							() => !limiter.closed,
 						),
 					false,
 					relay?.started,
@@ -1535,10 +1537,11 @@ export class SearchEngine extends DurableObject<Env> {
 			),
 		);
 		const answered = [...replies];
+		for (const client of clients) client.abandon?.();
 		// A call that was hedged around, or given up on, is still out when this has answered, and its keys
-		// come to this isolate. The gather's own room goes back with this answer; this is for those.
-		const largest = answered.reduce((most, reply) => Math.max(most, reply?.packed.byteLength ?? 0), 0);
-		asked.charge(ISOLATE_KEYS.hold(asked.out * largest));
+		// come to this isolate. The gather's own room goes back with this answer; this is for those, at
+		// what was asked of each: the replies that came say nothing of the ones that did not.
+		asked.charge(ISOLATE_KEYS.hold(asked.out * keyBytes(keysAsked(opts, shaping))));
 		asked.end();
 		return {
 			calls: settled.map((outcome, i): GroupedKeys => {
