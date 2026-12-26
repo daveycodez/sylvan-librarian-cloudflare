@@ -133,13 +133,18 @@ describe("a deep page's memory in the coordinator", () => {
 			),
 		);
 		const subarray = spyOn(Uint8Array.prototype, "subarray");
+		const splice = spyOn(Array.prototype, "splice");
 		try {
 			const page = await runTwoPhase(clients, OPTS, CARDS);
 			const views = subarray.mock.calls.length;
+			const splices = splice.mock.calls.length;
 			expect(page.slots.length).toBe(LIMIT);
 			// One a row, out of phase 2's packets. One a key was 24,000.
 			expect(views).toBe(LIMIT);
+			// Nor is a key's place among the streams made with a splice, which returns an array each time.
+			expect(splices).toBe(0);
 		} finally {
+			splice.mockRestore();
 			subarray.mockRestore();
 		}
 	});

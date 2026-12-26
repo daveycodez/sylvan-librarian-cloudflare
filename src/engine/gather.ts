@@ -496,7 +496,9 @@ export function mergeKeyStreams(streams: readonly KeyStream[], { from, to }: Mer
 			if (before(p, order[mid] as number)) low = mid + 1;
 			else high = mid;
 		}
-		order.splice(low, 0, p);
+		// Shifted by hand: a splice returns an array of what it removed, an empty one for every key.
+		for (let i = order.length; i > low; i--) order[i] = order[i - 1] as number;
+		order[low] = p;
 	};
 	for (let p = 0; p < streams.length; p++) {
 		const { length, start } = streams[p] as KeyStream;
