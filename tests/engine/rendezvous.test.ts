@@ -15,6 +15,7 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { BUILD_COMMIT } from "../../src/build-info.gen";
+import { mergeCatalogParts, setCatalogCoordinatorForTests } from "../../src/engine/catalog-tables";
 import { ISOLATE_KEYS, KEY_SAMPLES, keyBytes, sampleKeys } from "../../src/engine/deep-page";
 import { SIBLING_CALL_DEADLINE_MS } from "../../src/engine/remote-engine";
 import { encodeReply, REPLY_LZ4 } from "../../src/engine/reply-lz4";
@@ -43,6 +44,9 @@ const bundlesAsked: unknown[][] = [];
 const fakeEngine = {
 	searchCardsAsObjects: async () => ({ totalCards: 1, cards: [] }),
 	searchCardsAsJson: async () => ({ totalCards: 1, cards: "[]" }),
+	cardTypeCounts: async () => ({ creature: 5, elf: 1 }),
+	cardKeywordCounts: async () => ({ flying: 1 }),
+	setsWithExtras: async () => ["lea"],
 	scryfallNamedFuzzyBundle: async (...args: unknown[]) => {
 		bundlesAsked.push(args);
 		return {
@@ -1314,6 +1318,147 @@ describe("a name-only gather asks only the partitions its names index names (n15
 				.catch(() => {});
 			expect(asked.includes(0)).toBe(true);
 		});
+	});
+});
+
+describe("one object merges the catalog tables of every partition (catalog-tables.ts)", () => {
+	const MANIFEST = {
+		store_key: "card-store-v1-7.store",
+		built_at: "7",
+		partition_count: 12,
+		format_version: ARCHIVE_FORMAT_VERSION,
+		partitions: Array.from({ length: 12 }, (_, p) => ({
+			store_key: `card-store-v1-7-p${p}.store`,
+			store_bytes: 100 + p,
+			chunk_count: 1,
+			card_count: 1,
+		})),
+	};
+	type Part = { storeKey?: string; types: object; keywords: object; setsWithExtras: string[] };
+	type CatalogDo = {
+		typeAndKeywordCounts(): Promise<Part>;
+		catalogTables(): Promise<{ bytes: Uint8Array; storeKey: string | null; partitions: number }>;
+	};
+	const part = (p: number): Part => ({
+		storeKey: MANIFEST.store_key,
+		types: { creature: 1, [`t${p}`]: p },
+		keywords: p % 2 ? { flying: 2 } : { trample: 1 },
+		setsWithExtras: p === 3 ? ["zzz", "lea"] : [],
+	});
+
+	/** Partition 0's object among eleven siblings; `answer` is what sibling `p` does. */
+	function region(answer: (p: number) => Promise<Part> = async (p) => part(p), loaded = true) {
+		const asked: string[] = [];
+		let open = 0;
+		const seen = { most: 0 };
+		objectIsWarm = loaded;
+		gatherStore = {
+			ownLoad: Promise.resolve(),
+			loaded,
+			ownLoadMs: 0,
+			events: [],
+			manifest: MANIFEST,
+			ops: null,
+		};
+		const env = {
+			SEARCH_ENGINE: {
+				idFromName: (name: string) => name,
+				get: (name: string) => ({
+					async typeAndKeywordCounts() {
+						asked.push(name);
+						seen.most = Math.max(seen.most, ++open);
+						try {
+							await Promise.resolve();
+							return await answer(Number(name.split("-p")[1]));
+						} finally {
+							open--;
+						}
+					},
+				}),
+			},
+		};
+		const live = loaded ? null : JSON.stringify(MANIFEST);
+		const storage = {
+			sql: {
+				exec: (q: string) => ({
+					toArray: () => (live && q.trim().startsWith("SELECT json FROM live_manifest") ? [{ json: live }] : []),
+				}),
+			},
+		};
+		const engine = new SearchEngine(
+			{ waitUntil: () => {}, storage, id: { name: "engine-wnam-p0" } } as never,
+			env as never,
+		) as unknown as CatalogDo;
+		return { engine, asked, seen, events: gatherStore.events };
+	}
+	afterEach(() => {
+		gatherStore = null;
+		objectIsWarm = true;
+		setCatalogCoordinatorForTests(2_000);
+	});
+	const text = (b: Uint8Array) => new TextDecoder().decode(b);
+
+	test("eleven sibling calls, six at a time, and its own share in-process: the bytes the Worker's merge gives", async () => {
+		const { engine, asked, seen } = region();
+		const reply = await engine.catalogTables();
+		expect(asked).toEqual(Array.from({ length: 11 }, (_, i) => `engine-wnam-p${i + 1}`));
+		expect(seen.most).toBe(6);
+		expect([reply.storeKey, reply.partitions]).toEqual([MANIFEST.store_key, 12]);
+		const own = await engine.typeAndKeywordCounts();
+		expect(own.storeKey).toBe(MANIFEST.store_key);
+		const direct = mergeCatalogParts([own, ...Array.from({ length: 11 }, (_, i) => part(i + 1))] as never);
+		// Byte for byte, key order included: /get_catalog answers in it.
+		expect(text(reply.bytes)).toBe(JSON.stringify(direct.tables));
+		expect(direct.tables.types.creature).toBe(16);
+		expect(direct.tables.setsWithExtras).toEqual(["lea", "zzz"]);
+	});
+
+	test("a cold object reserves its own store before any sibling is asked, and still vouches", async () => {
+		const { engine, asked, events } = region(async (p) => {
+			events.push(`p${p}`);
+			return part(p);
+		}, false);
+		// The engine the load hands back is the one tryGetLoadedEngine then reports.
+		(gatherStore as { ownLoad: Promise<void> }).ownLoad = Promise.resolve().then(() => {
+			objectIsWarm = true;
+		});
+		expect((await engine.catalogTables()).storeKey).toBe(MANIFEST.store_key);
+		expect(events[0]).toBe("own:reserve engine-wnam-p0 100");
+		expect(asked.length).toBe(11);
+	});
+
+	test("a sibling on another build, or on the code before, leaves the reply vouching for none", async () => {
+		for (const storeKey of ["card-store-v1-8.store", undefined]) {
+			const { engine } = region(async (p) => ({ ...part(p), ...(p === 5 ? { storeKey } : {}) }));
+			const reply = await engine.catalogTables();
+			expect(reply.storeKey).toBeNull();
+			// Summed all the same: it answers one request, as mixed shares always have.
+			expect(JSON.parse(text(reply.bytes)).types.creature).toBe(16);
+		}
+	});
+
+	test("a share read from an engine that is no longer the loaded one names no build", async () => {
+		const { engine } = region();
+		objectIsWarm = false;
+		expect((await engine.typeAndKeywordCounts()).storeKey).toBeUndefined();
+	});
+
+	test("the first failed sibling ends it: nothing is retried, and no further sibling is asked", async () => {
+		const { engine, asked } = region(async (p) => {
+			if (p === 1) throw Object.assign(new Error("Network connection lost."), { retryable: true });
+			return new Promise<Part>((resolve) => setTimeout(() => resolve(part(p)), 20));
+		});
+		await expect(engine.catalogTables()).rejects.toThrow(/Network connection lost/);
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		// The six first sent, and the one that took the failed call's slot before the merge had failed.
+		expect(asked.length).toBeLessThanOrEqual(7);
+		expect(new Set(asked).size).toBe(asked.length);
+	});
+
+	test("a silent sibling is given up on after CATALOG_COORDINATOR_MS", async () => {
+		setCatalogCoordinatorForTests(20);
+		const { engine } = region((p) => (p === 9 ? new Promise<Part>(() => {}) : Promise.resolve(part(p))));
+		await expect(engine.catalogTables()).rejects.toThrow(/did not answer within 20ms/);
 	});
 });
 

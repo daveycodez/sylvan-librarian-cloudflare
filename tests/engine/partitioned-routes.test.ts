@@ -8,11 +8,12 @@
 // counts every call.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { edgeCacheUrl } from "../../src/engine/edge-cache";
+import { sumCounts } from "../../src/engine/catalog-tables";
 import { encodeOracleTagPartitions, OracleTagPartitions } from "../../src/engine/oracle-tag-partitions";
 import { gatherPartitionOf, partitionOfOracleId } from "../../src/engine/partition";
 import {
 	beatsExactRank,
+	catalogCacheUrl,
 	firstDecided,
 	mergeAutocomplete,
 	nameReplySettles,
@@ -20,7 +21,6 @@ import {
 	raceFuzzyCandidates,
 	resetCatalogMemoForTests,
 	setCatalogJoinForTests,
-	sumCounts,
 } from "../../src/engine/partitioned-engine";
 import { EngineCallTimeoutError, type RemoteEngine } from "../../src/engine/remote-engine";
 import {
@@ -108,17 +108,21 @@ function fakeRemote(partition: number, calls: string[], answers: Record<string, 
 			count("scryfallSearchPage");
 			return new Response("{}");
 		},
-		cardTypeCounts: async () => {
-			count("cardTypeCounts");
-			return val("types", { creature: 1 });
+		// An object on the code before `catalogTables`, unless the test says what it answers.
+		catalogTables: async () => {
+			count("catalogTables");
+			const reply = answers.catalogTables as (() => Promise<unknown>) | undefined;
+			if (!reply) throw new TypeError('The RPC receiver does not implement the method "catalogTables".');
+			return reply();
 		},
-		cardKeywordCounts: async () => {
-			count("cardKeywordCounts");
-			return { flying: 2 };
-		},
-		setsWithExtras: async () => {
-			count("setsWithExtras");
-			return val("setsWithExtras", ["lea"]);
+		catalogPart: async () => {
+			count("catalogPart");
+			return {
+				storeKey: val<string | undefined>("storeKey", `card-store-v1-100-g${generation}.store`),
+				types: val("types", { creature: 1 }),
+				keywords: { flying: 2 },
+				setsWithExtras: val("setsWithExtras", ["lea"]),
+			};
 		},
 		cardCount: async () => {
 			count("cardCount");
@@ -1071,12 +1075,11 @@ describe("batches and catalogs", () => {
 		const { engine, of } = build({ 0: { types: { creature: 5 } } });
 		const types = await engine.cardTypeCounts();
 		expect(types).toEqual({ creature: 8 }); // 5 + 1 + 1 + 1
-		expect(of("cardTypeCounts").length).toBe(N);
+		expect(of("catalogPart").length).toBe(N);
 		// The keywords ride the same fan-out, and a second ask of either costs nothing.
 		expect(await engine.cardKeywordCounts()).toEqual({ flying: 8 });
 		expect(await engine.cardTypeCounts()).toEqual({ creature: 8 });
-		expect(of("cardTypeCounts").length).toBe(N);
-		expect(of("cardKeywordCounts").length).toBe(N);
+		expect(of("catalogPart").length).toBe(N);
 	});
 
 	test("catalog: the cache is per store generation, shared across the per-request engines", async () => {
@@ -1097,11 +1100,11 @@ describe("batches and catalogs", () => {
 		);
 		await first.cardTypeCounts();
 		await second.cardKeywordCounts();
-		expect(calls.filter((c) => c.startsWith("cardTypeCounts:")).length).toBe(N);
+		expect(calls.filter((c) => c.startsWith("catalogPart:")).length).toBe(N);
 		// A new generation (a nightly publish) is a new key, so it fans out again.
 		const { engine, of } = build();
 		await engine.cardTypeCounts();
-		expect(of("cardTypeCounts").length).toBe(N);
+		expect(of("catalogPart").length).toBe(N);
 	});
 
 	test("catalog: a failed fan-out is not remembered", async () => {
@@ -1112,9 +1115,9 @@ describe("batches and catalogs", () => {
 			const inner = fakeRemote(p, calls);
 			return {
 				...inner,
-				cardTypeCounts: async () => {
+				catalogPart: async () => {
 					if (fail) throw new Error("partition down");
-					return inner.cardTypeCounts();
+					return inner.catalogPart();
 				},
 			} as unknown as RemoteEngine;
 		};
@@ -1135,7 +1138,7 @@ describe("batches and catalogs", () => {
 			// The cancelled request's engine: its partitions never answer.
 			const lost = new PartitionedEngine(
 				(p) =>
-					({ ...fakeRemote(p, calls), cardTypeCounts: () => new Promise<never>(() => {}) }) as unknown as RemoteEngine,
+					({ ...fakeRemote(p, calls), catalogPart: () => new Promise<never>(() => {}) }) as unknown as RemoteEngine,
 				manifest,
 				async () => manifest,
 				null,
@@ -1150,7 +1153,7 @@ describe("batches and catalogs", () => {
 			const started = Date.now();
 			expect(await next.setsWithExtras()).toEqual(["lea"]);
 			expect(Date.now() - started).toBeLessThan(1_000);
-			expect(calls.filter((c) => c.startsWith("cardTypeCounts:")).length).toBe(N);
+			expect(calls.filter((c) => c.startsWith("catalogPart:")).length).toBe(N);
 			// The isolate is whole again: the read that answered is the memo, and nothing fans out twice.
 			expect(await next.cardTypeCounts()).toEqual({ creature: 4 });
 			const third = new PartitionedEngine(
@@ -1160,7 +1163,7 @@ describe("batches and catalogs", () => {
 				null,
 			);
 			expect(await third.cardKeywordCounts()).toEqual({ flying: 8 });
-			expect(calls.filter((c) => c.startsWith("cardTypeCounts:")).length).toBe(N);
+			expect(calls.filter((c) => c.startsWith("catalogPart:")).length).toBe(N);
 		} finally {
 			setCatalogJoinForTests(3_000);
 		}
@@ -1205,8 +1208,8 @@ describe("batches and catalogs", () => {
 			);
 			expect(await a.cardTypeCounts()).toEqual({ creature: 8 });
 			expect(await a.setsWithExtras()).toEqual(["lea"]);
-			expect(first.filter((x) => x.startsWith("cardTypeCounts:")).length).toBe(N);
-			expect(c.puts).toEqual([edgeCacheUrl(`catalog:${manifest.store_key}`)]);
+			expect(first.filter((x) => x.startsWith("catalogPart:")).length).toBe(N);
+			expect(c.puts).toEqual([catalogCacheUrl(manifest.store_key)]);
 			// A second cold isolate: the memo is empty, the colo entry is not.
 			resetCatalogMemoForTests();
 			const second: string[] = [];
@@ -1222,10 +1225,135 @@ describe("batches and catalogs", () => {
 			expect(second).toEqual([]);
 		});
 
+		/** An isolate's engine over `n` partitions, one of which can coordinate: what it sends is `reply`. */
+		function isolate(
+			manifest: StoreManifest,
+			reply: () => Promise<unknown>,
+			part: (p: number) => Record<string, unknown> = () => ({}),
+			defer?: (p: Promise<unknown>) => void,
+		) {
+			const calls: string[] = [];
+			const engine = new PartitionedEngine(
+				(p) => fakeRemote(p, calls, { storeKey: manifest.store_key, ...part(p), catalogTables: reply }),
+				manifest,
+				async () => manifest,
+				null,
+				null,
+				null,
+				() => false,
+				defer,
+			);
+			return { engine, calls };
+		}
+		const TABLES = { types: { creature: 4 }, keywords: { flying: 8 }, setsWithExtras: ["lea"] };
+		const merged = (storeKey: string | null, partitions = N, tables: unknown = TABLES) => ({
+			bytes: new TextEncoder().encode(JSON.stringify(tables)),
+			storeKey,
+			partitions,
+		});
+		const asked = (calls: string[]) => ({
+			coordinator: calls.filter((c) => c.startsWith("catalogTables:")).length,
+			parts: calls.filter((c) => c.startsWith("catalogPart:")).length,
+		});
+
+		test("one object merges the tables: one call, and the colo keeps the bytes it sent", async () => {
+			const c = installFakeCaches();
+			const manifest = manifestOf(N);
+			const deferred: Promise<unknown>[] = [];
+			const a = isolate(
+				manifest,
+				async () => merged(manifest.store_key),
+				undefined,
+				(p) => deferred.push(p),
+			);
+			// `keyword:` beside `set:` in one search asks for two tables; both come from the one call.
+			expect(await Promise.all([a.engine.cardKeywordCounts(), a.engine.setsWithExtras()])).toEqual([
+				{ flying: 8 },
+				["lea"],
+			]);
+			expect(asked(a.calls)).toEqual({ coordinator: 1, parts: 0 });
+			expect(deferred.length).toBe(1);
+			await Promise.all(deferred);
+			expect(c.entries.get(catalogCacheUrl(manifest.store_key))).toBe(JSON.stringify(TABLES));
+			// The next request in the isolate, then the next isolate in the colo: nothing is asked.
+			const b = isolate(manifest, async () => merged(manifest.store_key));
+			expect(await b.engine.cardTypeCounts()).toEqual({ creature: 4 });
+			resetCatalogMemoForTests();
+			expect(await b.engine.cardTypeCounts()).toEqual({ creature: 4 });
+			const d = isolate(manifest, async () => merged(manifest.store_key));
+			expect(await d.engine.cardTypeCounts()).toEqual({ creature: 4 });
+			expect([asked(b.calls), asked(d.calls)]).toEqual([
+				{ coordinator: 0, parts: 0 },
+				{ coordinator: 0, parts: 0 },
+			]);
+		});
+
+		// Around a publish: the isolate still holds the old manifest, or some of the objects do.
+		for (const [what, storeKey] of [
+			["another build's", "card-store-v1-101.store"],
+			["mixed or unnamed", null],
+		] as const) {
+			test(`${what} tables answer the request that read them, and neither cache keeps them`, async () => {
+				const c = installFakeCaches();
+				const manifest = manifestOf(N);
+				const a = isolate(manifest, async () => merged(storeKey));
+				expect(await a.engine.cardTypeCounts()).toEqual({ creature: 4 });
+				expect(await a.engine.cardKeywordCounts()).toEqual({ flying: 8 });
+				// One read for the request, whatever it asked; no second fan-out on top of it.
+				expect(asked(a.calls)).toEqual({ coordinator: 1, parts: 0 });
+				expect(c.puts).toEqual([]);
+				const b = isolate(manifest, async () => merged(manifest.store_key));
+				await b.engine.cardTypeCounts();
+				expect(asked(b.calls)).toEqual({ coordinator: 1, parts: 0 });
+				expect(c.puts).toEqual([catalogCacheUrl(manifest.store_key)]);
+			});
+		}
+
+		test("the isolate's own merge is kept only when every partition names the manifest's build", async () => {
+			const refuses = async () => {
+				throw new Error("sibling down");
+			};
+			for (const [p2, kept] of [
+				[{}, true],
+				[{ storeKey: "card-store-v1-101.store" }, false],
+				[{ storeKey: undefined }, false],
+			] as const) {
+				const c = installFakeCaches();
+				resetCatalogMemoForTests();
+				const manifest = manifestOf(N);
+				const a = isolate(manifest, refuses, (p) => (p === 2 ? p2 : {}));
+				expect(await a.engine.cardTypeCounts()).toEqual({ creature: 4 });
+				expect(asked(a.calls)).toEqual({ coordinator: 1, parts: N });
+				expect(c.puts.length).toBe(kept ? 1 : 0);
+				const b = isolate(manifest, refuses);
+				await b.engine.cardTypeCounts();
+				expect(asked(b.calls).parts).toBe(kept ? 0 : N);
+			}
+			// Every partition on the code before: no share names a build, so agreeing on none is not agreeing.
+			const c = installFakeCaches();
+			resetCatalogMemoForTests();
+			await isolate(manifestOf(N), refuses, () => ({ storeKey: undefined })).engine.cardTypeCounts();
+			expect(c.puts).toEqual([]);
+		});
+
+		test("a sum over another partition count, or a reply that is not the tables, is not used at all", async () => {
+			for (const reply of [
+				(key: string) => merged(key, N - 1, { types: { creature: 3 }, keywords: {}, setsWithExtras: [] }),
+				(key: string) => merged(key, N, { types: {} }),
+			]) {
+				installFakeCaches();
+				resetCatalogMemoForTests();
+				const manifest = manifestOf(N);
+				const a = isolate(manifest, async () => reply(manifest.store_key));
+				expect(await a.engine.cardTypeCounts()).toEqual({ creature: 4 });
+				expect(asked(a.calls)).toEqual({ coordinator: 1, parts: N });
+			}
+		});
+
 		test("a colo entry that is not the tables' shape falls through to the fan-out", async () => {
 			const c = installFakeCaches();
 			const manifest = manifestOf(N);
-			c.entries.set(edgeCacheUrl(`catalog:${manifest.store_key}`), '{"types":{}}');
+			c.entries.set(catalogCacheUrl(manifest.store_key), '{"types":{}}');
 			const calls: string[] = [];
 			const engine = new PartitionedEngine(
 				(p) => fakeRemote(p, calls),
@@ -1234,7 +1362,7 @@ describe("batches and catalogs", () => {
 				null,
 			);
 			expect(await engine.cardTypeCounts()).toEqual({ creature: 4 });
-			expect(calls.filter((x) => x.startsWith("cardTypeCounts:")).length).toBe(N);
+			expect(calls.filter((x) => x.startsWith("catalogPart:")).length).toBe(N);
 		});
 	});
 

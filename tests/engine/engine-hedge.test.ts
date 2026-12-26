@@ -10,6 +10,7 @@
 // suite (engine-deadlines.test.ts) does — the whole file runs in about two seconds.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { setCatalogCoordinatorForTests } from "../../src/engine/catalog-tables";
 import { effectiveRegion, type Hint, hedgeRegionFor, type PlacementBlock } from "../../src/engine/placement-policy";
 import { REGION_HINTS } from "../../src/engine/region";
 import {
@@ -397,6 +398,31 @@ describe("the RPC transport", () => {
 		expect(seen.connects).toBe(3);
 		await expect(engine.cardCount()).rejects.toBeInstanceOf(EngineCallTimeoutError);
 		expect(seen.connects).toBe(3);
+	});
+
+	test("the merged tables are asked for once: a failure or a silence is the caller's to answer, not the neighbour's", async () => {
+		setCatalogCoordinatorForTests(20);
+		try {
+			const { hedge, seen } = neighbour({ catalogTables: async () => ({}) });
+			let asked = 0;
+			for (const catalogTables of [
+				() => never(),
+				async () => {
+					throw Object.assign(new Error("Network connection lost."), { retryable: true });
+				},
+			]) {
+				const stub = byId({
+					catalogTables: () => {
+						asked++;
+						return catalogTables();
+					},
+				});
+				await expect(new RemoteEngine(stub, "wnam", "SJC", undefined, false, hedge).catalogTables()).rejects.toThrow();
+			}
+			expect([asked, seen.connects]).toEqual([2, 0]);
+		} finally {
+			setCatalogCoordinatorForTests(2_000);
+		}
 	});
 
 	test("no hedge configured: a hang is today's deadline error, and nothing else is asked", async () => {

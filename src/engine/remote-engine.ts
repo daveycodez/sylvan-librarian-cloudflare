@@ -1,6 +1,7 @@
 // Engine implementation backed by the region's SearchEngine DO — the only
 // serving path: isolates parse and RPC here, never loading the store.
 
+import { CATALOG_COORDINATOR_MS, type CatalogPart, type CatalogReply } from "./catalog-tables";
 import { decodeCollectionPacket } from "./collection-batch";
 import { GATHER_REPORT_HEADER, GatherAsk } from "./gather-telemetry";
 import {
@@ -96,11 +97,8 @@ interface SearchEngineStub {
 		baseUrl: string,
 		reportedShards?: number,
 	): Promise<EngineSerializedResult & Telemetry>;
-	typeAndKeywordCounts(): Promise<{
-		types: Record<string, number>;
-		keywords: Record<string, number>;
-		setsWithExtras: string[];
-	}>;
+	typeAndKeywordCounts(): Promise<CatalogPart>;
+	catalogTables(): Promise<CatalogReply>;
 	randomCardsAsObjects(numCards: number, fields: string[], filterTreeJson?: string): Promise<Record<string, unknown>[]>;
 	randomCardsAsJson(
 		numCards: number,
@@ -912,11 +910,7 @@ export class RemoteEngine implements Engine {
 	gatheredPartitions: number | null = null;
 
 	/** get_catalog reads both catalogs; one RPC serves both calls. */
-	private catalogOnce: Promise<{
-		types: Record<string, number>;
-		keywords: Record<string, number>;
-		setsWithExtras: string[];
-	}> | null = null;
+	private catalogOnce: Promise<CatalogPart> | null = null;
 
 	constructor(
 		/** The object's stub — replaced by `connect()` before a retry, when there is one. */
@@ -1232,21 +1226,34 @@ export class RemoteEngine implements Engine {
 		);
 	}
 
-	private catalog() {
+	/**
+	 * The whole corpus's tables, merged by this partition's object. ONE attempt, neither retried nor
+	 * hedged: every call it stands in for is both, and the caller makes those when this fails.
+	 */
+	async catalogTables(): Promise<CatalogReply> {
+		return withDeadline(
+			unwrap(this.stub.catalogTables()),
+			CATALOG_COORDINATOR_MS,
+			`${this.region} partition ${this.hedge?.partition ?? "?"} catalogTables`,
+		);
+	}
+
+	/** This partition's own share of the tables. */
+	catalogPart(): Promise<CatalogPart> {
 		this.catalogOnce ??= this.read("typeAndKeywordCounts", (stub) => stub.typeAndKeywordCounts()).then((r) => r.value);
 		return this.catalogOnce;
 	}
 
 	async cardTypeCounts(): Promise<Record<string, number>> {
-		return (await this.catalog()).types;
+		return (await this.catalogPart()).types;
 	}
 
 	async cardKeywordCounts(): Promise<Record<string, number>> {
-		return (await this.catalog()).keywords;
+		return (await this.catalogPart()).keywords;
 	}
 
 	async setsWithExtras(): Promise<string[]> {
-		return (await this.catalog()).setsWithExtras;
+		return (await this.catalogPart()).setsWithExtras;
 	}
 
 	async randomCardsAsObjects(

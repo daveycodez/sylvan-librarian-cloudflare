@@ -10,6 +10,7 @@
 // objects that hold the tag under their OWN build's spelling alone.
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { encodeCatalogTables } from "../../src/engine/catalog-tables";
 import { PartitionedEngine } from "../../src/engine/partitioned-engine";
 import { RemoteEngine, tagCheckOf } from "../../src/engine/remote-engine";
 import {
@@ -140,7 +141,11 @@ function region(router: string, ...objects: (string | null)[]) {
 		gatherScryfallSearch: json("gather"),
 		randomCardsAsJson: (_n: number, _f: string[], _s: string, filterTreeJson: string, tagSpellings?: unknown) =>
 			json("random")({ filterTreeJson, ...(tagSpellings === undefined ? {} : { tagSpellings }) }),
-		typeAndKeywordCounts: async () => ({ types: {}, keywords: {}, setsWithExtras: [] }),
+		catalogTables: async () => ({
+			bytes: encodeCatalogTables({ types: {}, keywords: {}, setsWithExtras: [] }),
+			storeKey: manifestOf(router).store_key,
+			partitions: N,
+		}),
 		fetch: async (request: Request) => {
 			const body = (await request.json()) as { call: string; opts: Record<string, unknown> };
 			const { cards, riders } = await answer(body.call === "cards" ? "pinned" : "gather", body.opts);

@@ -204,6 +204,7 @@ async function resolveEngine(
 		() => oracleTagPartitionsSoon(env, manifest, (p) => ctx.waitUntil(p)),
 		// One gather in a hundred reports where its time went, unless the deployment says otherwise.
 		() => sampleGather((env as { GATHER_SAMPLE_RATE?: string }).GATHER_SAMPLE_RATE),
+		(p) => ctx.waitUntil(p),
 	);
 }
 

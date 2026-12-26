@@ -211,6 +211,35 @@ describe("through /cards/search, against the store's own keywords and the mirror
 		return fake;
 	};
 
+	test("beside a set term, both tables are read — but not the sets' when extras were asked for", async () => {
+		const reads: string[] = [];
+		const fake = engine();
+		fake.setsWithExtras = async () => {
+			reads.push("sets");
+			return ["lea"];
+		};
+		const counts = fake.cardKeywordCounts.bind(fake);
+		fake.cardKeywordCounts = async () => {
+			reads.push("keywords");
+			return counts();
+		};
+		const ask = async (q: string, more = "") => {
+			reads.length = 0;
+			const path = `/cards/search?q=${encodeURIComponent(q)}${more}`;
+			const res = await testDispatch(makeCtx({ engine: fake, kv: kv() }), path);
+			const body = (await json(res)) as { warnings?: string[] };
+			const closed = (fake.lastSearch?.filterTreeJson ?? "").includes('"extra"');
+			return { reads: [...reads], warnings: body.warnings, closed };
+		};
+		const warnings = [ignored("kw:nonsense", "Unknown keyword “nonsense”")];
+		const q = "e:khm kw:nonsense kw:flying";
+		expect(await ask(q)).toEqual({ reads: ["keywords", "sets"], warnings, closed: true });
+		// The keyword is still checked, and the gate is as open as reading the table would have left it.
+		expect(await ask(`${q} include:extras`)).toEqual({ reads: ["keywords"], warnings, closed: false });
+		expect(await ask(q, "&include_extras=true")).toEqual({ reads: ["keywords"], warnings, closed: false });
+		expect(await ask("e:lea", "&include_extras=true")).toEqual({ reads: [], warnings: undefined, closed: false });
+	});
+
 	test("an unknown keyword alone is the 400 carrying the sentence", async () => {
 		const res = await testDispatch(makeCtx({ engine: engine(), kv: kv() }), "/cards/search?q=keyword%3Anonsense");
 		expect(res.status).toBe(400);
