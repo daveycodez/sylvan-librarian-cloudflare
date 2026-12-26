@@ -16,6 +16,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { parseArgs } from "node:util";
+import ts from "typescript";
 import { encodeOracleTagPartitions, oracleTagsKey } from "../src/engine/oracle-tag-partitions";
 import { buildRoutingFilter, nameKey, scryfallIdKey } from "../src/engine/routing-filter";
 import {
@@ -146,7 +147,7 @@ async function remake(share: number): Promise<void> {
 			if (!f.module.startsWith("src/") || (searches.get(f.end) ?? 0) < share * FIRST_SEARCHES.length) continue;
 			// esbuild numbers a name two modules share; the list keeps the name the source spells.
 			const spelled = f.owner ?? f.name;
-			const name = spelled.replace(/\d+$/, (n) => (sourceDeclares(f.module, spelled) ? n : ""));
+			const name = spelled.replace(/\d+$/, (n) => (sourceNames(f.module).has(spelled) ? n : ""));
 			list[f.module] = [...(list[f.module] ?? []), f.owner ? `${name}.${f.name}` : name];
 			count++;
 			bytes += f.end - f.start;
@@ -164,10 +165,21 @@ async function remake(share: number): Promise<void> {
 	}
 }
 
-/** Whether a source file itself has a function or class called `name`, so that a digit at its end is its own. */
-export function sourceDeclares(module: string, name: string): boolean {
-	const declared = new RegExp(`(?:function\\*?|class)\\s+${name}\\b|(?:const|let|var)\\s+${name}\\s*=\\s*class\\b`);
-	return declared.test(readFileSync(join(ROOT, module), "utf8"));
+/**
+ * The functions and classes a source file has at its top level, by the name the module knows them by:
+ * `C2` for `const C2 = class C {}`, whose `C` only the class itself can say.
+ */
+export function sourceNames(module: string, text = readFileSync(join(ROOT, module), "utf8")): Set<string> {
+	const names = new Set<string>();
+	for (const statement of ts.createSourceFile(module, text, ts.ScriptTarget.Latest).statements) {
+		if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+			if (statement.name) names.add(statement.name.text);
+		} else if (ts.isVariableStatement(statement)) {
+			for (const { name, initializer } of statement.declarationList.declarations)
+				if (ts.isIdentifier(name) && initializer && ts.isClassExpression(initializer)) names.add(name.text);
+		}
+	}
+	return names;
 }
 
 if (import.meta.main) await remake(shareOf(process.argv.slice(2)));

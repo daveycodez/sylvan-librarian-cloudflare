@@ -20,7 +20,7 @@ import {
 	readEagerFunctions,
 	stripWhitespace,
 } from "../../scripts/build-worker";
-import { sourceDeclares } from "../../scripts/eager-functions";
+import { sourceNames } from "../../scripts/eager-functions";
 
 const { code: bundle, files } = await bundleWorker();
 const list = readEagerFunctions();
@@ -44,12 +44,28 @@ describe("the deployed bundle", () => {
 
 	// The bundle alone cannot tell a class C that is gone from one esbuild had to call C2.
 	test("is asked only for functions and classes their source files declare", () => {
-		const gone = Object.entries(list).flatMap(([module, names]) =>
-			names.filter((name) => !sourceDeclares(module, name.split(".")[0] as string)).map((name) => `${module}: ${name}`),
-		);
+		const gone = Object.entries(list).flatMap(([module, names]) => {
+			const declared = sourceNames(module);
+			return names.filter((name) => !declared.has(name.split(".")[0] as string)).map((name) => `${module}: ${name}`);
+		});
 		expect(gone).toEqual([]);
-		expect(sourceDeclares("src/parser/parser.ts", "Parser")).toBe(true);
-		expect(sourceDeclares("src/parser/parser.ts", "Parse")).toBe(false);
+	});
+
+	test("and a name only a comment, a string, an inner scope or the class itself knows is not declared", () => {
+		const text = `
+			// class C {}
+			/* function C() {} */
+			const text = "class C {}";
+			const C2 = class C { m() {} };
+			function f2() { function f() {} class C {} }
+			export class D {}
+			export default async function* g() {}
+			let E = class {}, h = () => {};
+		`;
+		expect([...sourceNames("src/e.ts", text)]).toEqual(["C2", "f2", "D", "g", "E"]);
+		// Why the source is asked: the bundle has C2.m for a stale C.m, and nothing is missing.
+		const code = "// src/e.ts\nvar C2 = class C { m() {} };\n";
+		expect(compileEagerly(code, { "src/e.ts": ["C.m"] }).missing).toEqual([]);
 	});
 
 	test("differs from the plain one only in where, and how, those functions are written", () => {
