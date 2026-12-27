@@ -208,21 +208,16 @@ describe("card images come from Scryfall, derived from scryfall_id", () => {
 	const ID = "9d9a9350-4734-4cc1-986d-467e6715199f";
 
 	test("the front URL shards on the first two characters of the id", () => {
-		expect(scryfallImageUrl(ID, "normal")).toBe(`https://cards.scryfall.io/normal/front/9/d/${ID}.jpg`);
-	});
-
-	test("png is the lossless version and carries the matching extension", () => {
-		expect(scryfallImageUrl(ID, "png")).toBe(`https://cards.scryfall.io/png/front/9/d/${ID}.png`);
-		expect(scryfallImageUrl(ID, "large")).toEndWith(".jpg");
+		expect(scryfallImageUrl(ID, "grid")).toBe(`https://cards.scryfall.io/grid/front/9/d/${ID}.webp`);
 	});
 
 	test("the back face is a side, not a face index", () => {
-		expect(scryfallImageUrl(ID, "normal", true)).toContain("/back/");
-		expect(scryfallImageUrl(ID, "normal", false)).toContain("/front/");
+		expect(scryfallImageUrl(ID, "grid", true)).toContain("/back/");
+		expect(scryfallImageUrl(ID, "grid", false)).toContain("/front/");
 	});
 
 	test("a row without scryfall_id yields no URL rather than a 404-ing one", () => {
-		expect(buildImageUrl({ name: "Whatever", set_code: "bot", collector_number: "6" }, "normal")).toBe("");
+		expect(buildImageUrl({ name: "Whatever", set_code: "bot", collector_number: "6" }, "grid")).toBe("");
 	});
 
 	test("a rendered card names Scryfall and never the CloudFront mirror", () => {
@@ -231,9 +226,23 @@ describe("card images come from Scryfall, derived from scryfall_id", () => {
 		expect(html).not.toContain("cloudfront.net");
 		// The srcset advertises the widths Scryfall actually publishes. Claiming a
 		// width the CDN does not serve makes the browser pick the wrong source.
-		expect(html).toContain("488w");
-		expect(html).toContain("672w");
-		expect(html).toContain("745w");
+		expect(html).toContain(`https://cards.scryfall.io/grid/front/9/d/${ID}.webp 488w`);
+		expect(html).toContain(`https://cards.scryfall.io/display/front/9/d/${ID}.webp 672w`);
+		expect(html).not.toContain("745w");
+	});
+
+	// Scryfall retires the small, large, border_crop and art_crop JPEGs, and hotlinking its PNGs, on
+	// 2027-01-01. The browser scripts build their own URLs, so read what they ship as well.
+	test("no page asks for an image version Scryfall retires on 2027-01-01", async () => {
+		const html = createCardHtml({ name: "Slicer, Hired Muscle", scryfall_id: ID }, 0);
+		expect(html).not.toMatch(/\.(jpg|png)\b/);
+		for (const file of ["app.js", "app.min.js", "card.js"]) {
+			const js = await Bun.file(new URL(`../../public/static/${file}`, import.meta.url)).text();
+			const versions = [...js.matchAll(/buildImageUrl\(\s*\w+,\s*["'](\w+)["']/g)].map((m) => m[1] as string);
+			expect(versions.length, `${file} names an image version`).toBeGreaterThan(0);
+			for (const version of versions) expect(["grid", "display"], `${file}: ${version}`).toContain(version);
+			expect(js, file).not.toMatch(/["'](small|large|png|border_crop|art_crop)["']/);
+		}
 	});
 });
 

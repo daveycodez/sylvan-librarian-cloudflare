@@ -971,7 +971,9 @@ The complete list of intentional differences:
   a pure function of the card's id, so nothing extra is stored. Two consequences:
   `scryfall_id` is a tenth default result field (`/random_search` has no `fields`
   parameter for the page to ask for it), and the srcset advertises Scryfall's
-  three real widths — 488/672/745 — rather than upstream's four renditions.
+  two real WebP widths — `grid` 488 and `display` 672 — rather than upstream's
+  four renditions. The pages ask only for WebP: Scryfall retires most of its
+  JPEGs, and hotlinking its PNGs, on January 1, 2027.
   Fonts still come from upstream's CDN, which is why the CSP keeps naming it.
 - **`warnings` on a search envelope.** Present only when an in-query directive
   said something worth reporting — an unknown value that was ignored, or one

@@ -24,6 +24,8 @@ A card image is currently a third-party request on every page view. Mirroring ma
 
 That weakens the "crawl an undocumented path once" argument rather than the mirror itself: these names are now a published part of the card object, so they are considerably less likely to move without notice, and the *sooner rather than later* urgency in the original paragraph is gone. What the mirror still buys — no third-party request per page view, art as a property of the deployment, bundleable bytes — is untouched.
 
+**Updated 2026-12-27: the JPEG half of this plan is going away.** Scryfall [retires](https://scryfall.com/blog/new-webp-images-jpeg-deprecations-237) the `small`, `large`, `border_crop` and `art_crop` JPEGs, and hotlinking the PNG, on 2027-01-01. The `normal` JPEG stays, under a new `image_uris` key, `jpeg`, which makes the live API's key count twelve. The site's own pages now ask only for `grid` and `display`. `version=` has also caught up with the WebP names, so the next paragraph describes August, not today.
+
 One caveat the promotion introduces: `version=` did **not** grow with `image_uris`. `?format=image&version=thumb` redirects to the LARGE jpg, byte for byte the fallback `version=bogus` gets, and the same for grid/display/art/crop (*measured* 2026-08-16). So the eleven names are emitted as URLs and refused as parameters, and anything here that treats "an `image_uris` key" and "a `version=` value" as one vocabulary is wrong in both directions.
 
 ### The honest risks
@@ -61,7 +63,7 @@ Against **95,131 printings** (the store's `printing_count`), front faces only (*
 | all five variants | 17.4 GB | 33.6 GB | **$0.26** |
 | all five + `png` (JPEG only) | 97.7 GB | 113.9 GB | $1.47 |
 
-**Skip `png`.** It has no WebP counterpart, it is 80 GB of the 114 on its own, and nothing in this stack requests it — `magic-card.tsx` asks for `large`, `magic-card-row.tsx` for `art_crop`. It can be backfilled if a print/export feature ever wants it.
+**Skip `png`.** It has no WebP counterpart, it is 80 GB of the 114 on its own, and nothing in this stack requests it (this site's card popup and card page did until 2026-12-27) — `magic-card.tsx` asks for `large`, `magic-card-row.tsx` for `art_crop`. It can be backfilled if a print/export feature ever wants it.
 
 One-time fill is ~476k Class A writes ≈ **$2.14** at $4.50/million (*estimated*, five variants × 95,131). Back faces add to that; see §5. Reads are Class B at $0.36/million and mostly absorbed by the edge cache in front of the bucket.
 

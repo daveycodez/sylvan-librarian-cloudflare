@@ -19,14 +19,14 @@
 export type EngineRow = Record<string, unknown>;
 
 /**
- * The `version` vocabulary of `format=image` — SIX names, not the eleven `image_uris` carries.
+ * Scryfall's original six `version` names for `format=image`. imageUri() below accepts any key of
+ * the card's `image_uris`, so the five webp names work as parameters here too.
  *
- * The two lists used to be the same list, and are not any more: Scryfall's `image_uris` gained five
- * webp sizes (see IMAGE_EXTENSIONS) that `version=` does not accept. Measured against
- * api.scryfall.com on 2026-08-16 — `?format=image&version=thumb` redirects to the LARGE jpg, byte
- * for byte the same fallback `version=bogus` gets, and the same for grid/display/art/crop. So these
- * five are emitted as URLs and refused as parameters, and widening this tuple to match the other
- * would silently change five 302 targets.
+ * SCRYFALL HAS MOVED ON, AND THIS DEFAULT HAS NOT (measured against api.scryfall.com 2026-12-27).
+ * `version=thumb` and the other webp names now redirect to their own webp, `version=jpeg` to the
+ * `normal` jpg, and no `version` at all to `display` webp rather than `large` jpg. The `large` jpg
+ * is retired on 2027-01-01 along with `small`, `art_crop` and `border_crop`. DEFAULT_IMAGE_VERSION
+ * stays `large` only until the clients that read this API have been checked for webp.
  */
 export const IMAGE_VERSIONS = ["small", "normal", "large", "png", "art_crop", "border_crop"] as const;
 export const DEFAULT_IMAGE_VERSION = "large";
