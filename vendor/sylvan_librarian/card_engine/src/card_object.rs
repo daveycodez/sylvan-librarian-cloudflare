@@ -36,13 +36,16 @@ pub(crate) const CARD_BACK_ID: &str = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 
 /// Image size -> file extension, in Scryfall's own order.
 ///
-/// ELEVEN, not the six this file shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
-/// `display`, `art`, `crop` — and every card object it serves carries all eleven; a six-key
-/// `image_uris` differed from Scryfall on every card object emitted.
+/// TWELVE, not the six this file shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
+/// `display`, `art`, `crop` — and then `jpeg`, and every card object it serves carries them all.
+///
+/// `jpeg` is `normal` under the name Scryfall is moving it to (measured against api.scryfall.com
+/// 2026-12-27: the last key, with the same `/normal/….jpg` URL). Scryfall serves both today, so
+/// both are here.
 ///
 /// Unconditional, and measured that way: across all 540,484 printings in the 2026-08-16 all_cards
 /// bulk, `image_uris` is either wholly ABSENT (8,444 cards, 7,641 faces — the layouts whose picture
-/// lives on the other level) or carries exactly these eleven keys in exactly this order. No card,
+/// lives on the other level) or carries exactly the first eleven keys in exactly this order. No card,
 /// face, layout or `image_status` carries a partial set, so there is no per-key conditionality to
 /// round-trip the way `printed_*` has.
 ///
@@ -51,10 +54,8 @@ pub(crate) const CARD_BACK_ID: &str = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 /// different sizes of one path, not a stored pair. These five cost zero archive bytes, which is why
 /// they are a table and not a column.
 ///
-/// NOT the `version=` vocabulary of `format=image`, which stays six: measured against
-/// api.scryfall.com, `version=thumb` redirects to the LARGE jpg, the same fallback `version=bogus`
-/// gets, and the same for grid/display/art/crop.
-const IMAGE_EXTENSIONS: [(&str, &str); 11] = [
+/// Each key is also a `version=` value of `format=image` (measured 2026-12-27).
+const IMAGE_EXTENSIONS: [(&str, &str); 12] = [
     ("small", "jpg"),
     ("normal", "jpg"),
     ("large", "jpg"),
@@ -66,7 +67,13 @@ const IMAGE_EXTENSIONS: [(&str, &str); 11] = [
     ("display", "webp"),
     ("art", "webp"),
     ("crop", "webp"),
+    ("jpeg", "jpg"),
 ];
+
+/// The directory a size's files live in: its own name, except `jpeg`, which is `normal`'s file.
+fn image_directory(size: &str) -> &str {
+    if size == "jpeg" { "normal" } else { size }
+}
 
 // ─── row accessors, mirroring the port's str/num/bool/list ───────────────────
 //
@@ -420,9 +427,10 @@ fn write_image_uris(out: &mut Vec<u8>, scryfall_id: &str, updated_at: Option<u64
     let mut first_key = true;
     for (size, ext) in IMAGE_EXTENSIONS {
         write_key(out, &mut first_key, size);
+        let directory = image_directory(size);
         write_json_str(
             out,
-            &format!("https://cards.scryfall.io/{size}/{face}/{first}/{second}/{scryfall_id}.{ext}{suffix}"),
+            &format!("https://cards.scryfall.io/{directory}/{face}/{first}/{second}/{scryfall_id}.{ext}{suffix}"),
         );
     }
     out.push(b'}');
@@ -1312,33 +1320,34 @@ mod tests {
         assert!(faces[0].get("colors").is_none(), "...and no colours of their own");
     }
 
-    /// All ELEVEN sizes, in Scryfall's order, with the webp five spelled out.
+    /// All TWELVE sizes, in Scryfall's order, with the webp five and `jpeg`'s directory spelled out.
     ///
     /// A key-SET test, not a URL-shape one: the six-key version of this table was wrong on every
     /// card object for as long as it shipped, and neither parity harness could see it because both
     /// reduce `image_uris` before comparing. Pinned to the bytes, so a size added in the middle of
     /// the table fails here rather than reordering every card object silently.
     #[test]
-    fn image_uris_carries_scryfalls_eleven_sizes_in_scryfalls_order() {
-        const EXPECTED: [(&str, &str); 11] = [
-            ("small", "jpg"),
-            ("normal", "jpg"),
-            ("large", "jpg"),
-            ("png", "png"),
-            ("art_crop", "jpg"),
-            ("border_crop", "jpg"),
-            ("thumb", "webp"),
-            ("grid", "webp"),
-            ("display", "webp"),
-            ("art", "webp"),
-            ("crop", "webp"),
+    fn image_uris_carries_scryfalls_twelve_sizes_in_scryfalls_order() {
+        const EXPECTED: [(&str, &str, &str); 12] = [
+            ("small", "small", "jpg"),
+            ("normal", "normal", "jpg"),
+            ("large", "large", "jpg"),
+            ("png", "png", "png"),
+            ("art_crop", "art_crop", "jpg"),
+            ("border_crop", "border_crop", "jpg"),
+            ("thumb", "thumb", "webp"),
+            ("grid", "grid", "webp"),
+            ("display", "display", "webp"),
+            ("art", "art", "webp"),
+            ("crop", "crop", "webp"),
+            ("jpeg", "normal", "jpg"),
         ];
         let id = "cd000000-0000-0000-0000-000000000002";
         let expected = |face: &str, suffix: &str| {
             let body = EXPECTED
                 .iter()
-                .map(|(size, ext)| {
-                    format!(r#""{size}":"https://cards.scryfall.io/{size}/{face}/c/d/{id}.{ext}{suffix}""#)
+                .map(|(size, directory, ext)| {
+                    format!(r#""{size}":"https://cards.scryfall.io/{directory}/{face}/c/d/{id}.{ext}{suffix}""#)
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -1350,7 +1359,7 @@ mod tests {
         write_image_uris(&mut out, id, Some(1_783_903_008), "front");
         assert_eq!(String::from_utf8(out).expect("utf-8"), expected("front", "?1783903008"));
 
-        // Per-face, back half, no cache-buster — the same eleven keys either way.
+        // Per-face, back half, no cache-buster — the same twelve keys either way.
         let mut out = Vec::new();
         write_image_uris(&mut out, id, None, "back");
         assert_eq!(String::from_utf8(out).expect("utf-8"), expected("back", ""));

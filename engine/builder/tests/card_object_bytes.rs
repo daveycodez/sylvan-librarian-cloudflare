@@ -9,8 +9,9 @@
 //! and `all_parts[].uri`). The live harnesses could not see the order at all: both sort keys.
 //!
 //! So the fixtures here are SCRYFALL'S OBJECTS, fetched from api.scryfall.com on 2026-09-26 and
-//! changed in exactly one way — the affiliate wrapper on the tcgplayer links unwrapped, the port's
-//! one documented deviation. Each goes through the whole native pipeline (transform → finalize →
+//! changed in two ways — the affiliate wrapper on the tcgplayer links unwrapped, the port's one
+//! documented deviation, and the `jpeg` image key Scryfall has added since, taken from the same
+//! cards on 2026-12-27. Each goes through the whole native pipeline (transform → finalize →
 //! partitioned store → engine row → `write_scryfall_card`) and must come back as the same bytes.
 //! Fifteen printings chosen to reach every gap: split, transform, battle, reversible and its
 //! ordinary sibling, plane, scheme (a starred collector number), vanguard, an Unfinity attraction,

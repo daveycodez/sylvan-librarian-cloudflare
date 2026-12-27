@@ -20,7 +20,7 @@ export type EngineRow = Record<string, unknown>;
 
 /**
  * Scryfall's original six `version` names for `format=image`. imageUri() below accepts any key of
- * the card's `image_uris`, so the five webp names work as parameters here too.
+ * the card's `image_uris`, so the five webp names and `jpeg` work as parameters here too.
  *
  * SCRYFALL HAS MOVED ON, AND THIS DEFAULT HAS NOT (measured against api.scryfall.com 2026-12-27).
  * `version=thumb` and the other webp names now redirect to their own webp, `version=jpeg` to the
@@ -57,13 +57,16 @@ export const CARD_BACK_ID = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 /**
  * The file extension each `image_uris` size is served as, in Scryfall's own key order.
  *
- * ELEVEN, not the six this port shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
- * `display`, `art`, `crop` — and every card object it serves carries all eleven; a six-key
- * `image_uris` differed from Scryfall on every card object this mirror has ever emitted.
+ * TWELVE, not the six this port shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
+ * `display`, `art`, `crop` — and then `jpeg`, and every card object it serves carries them all.
+ *
+ * `jpeg` is `normal` under the name Scryfall is moving it to (measured against api.scryfall.com
+ * 2026-12-27: the last key, with the same `/normal/….jpg` URL). Scryfall serves both today, so
+ * both are here.
  *
  * Unconditional, and measured that way: across all 540,484 printings in the 2026-08-16 all_cards
  * bulk, `image_uris` is either wholly ABSENT (8,444 cards, 7,641 faces — the layouts whose picture
- * lives on the other level) or carries exactly these eleven keys in exactly this order. Not one
+ * lives on the other level) or carries exactly the first eleven keys in exactly this order. Not one
  * card, face, layout or `image_status` carries a partial set, so there is no per-key conditionality
  * to round-trip the way `printed_*` has.
  *
@@ -89,10 +92,16 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
 	display: "webp",
 	art: "webp",
 	crop: "webp",
+	jpeg: "jpg",
 };
 
-/** The same table pre-entried, because imageUris() walks it once per card and once per face. */
-const IMAGE_EXTENSION_ENTRIES: readonly (readonly [string, string])[] = Object.entries(IMAGE_EXTENSIONS);
+/**
+ * The same table pre-entried as [size, directory, extension], because imageUris() walks it once per
+ * card and once per face. A size's directory is its own name, except `jpeg`, which is `normal`'s file.
+ */
+const IMAGE_EXTENSION_ENTRIES: readonly (readonly [string, string, string])[] = Object.entries(IMAGE_EXTENSIONS).map(
+	([size, ext]) => [size, size === "jpeg" ? "normal" : size, ext] as const,
+);
 
 /**
  * Every field the engine must return for a card object to be assembled. Passed as `fields=` on
@@ -443,10 +452,10 @@ export function imageUris(
 	const [first, second] = [scryfallId[0], scryfallId[1]];
 	const out: Record<string, string> = {};
 	// IMAGE_EXTENSION_ENTRIES, not Object.entries(IMAGE_EXTENSIONS): this runs once per card and
-	// again per face, so a /cards/search page called it 175+ times and allocated the same eleven
+	// again per face, so a /cards/search page called it 175+ times and allocated the same twelve
 	// pairs every time.
-	for (const [size, ext] of IMAGE_EXTENSION_ENTRIES) {
-		out[size] = `https://cards.scryfall.io/${size}/${face}/${first}/${second}/${scryfallId}.${ext}${suffix}`;
+	for (const [size, directory, ext] of IMAGE_EXTENSION_ENTRIES) {
+		out[size] = `https://cards.scryfall.io/${directory}/${face}/${first}/${second}/${scryfallId}.${ext}${suffix}`;
 	}
 	return out;
 }

@@ -765,7 +765,7 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 	//
 	// So this constant is SCRYFALL'S, not ours: read off api.scryfall.com and confirmed against all
 	// 540,484 printings in the 2026-08-16 all_cards bulk, where `image_uris` is either wholly absent
-	// or exactly these eleven keys in exactly this order — no layout, no `image_status` and no face
+	// or exactly the first eleven keys in exactly this order — no layout, no `image_status` and no face
 	// position produces a partial set. Written down here so that changing our table alone cannot
 	// make the suite agree with itself again.
 
@@ -878,9 +878,27 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 		"display",
 		"art",
 		"crop",
+		// Added since that bulk: `normal` under its new name (api.scryfall.com, 2026-12-27).
+		"jpeg",
 	];
 
-	test("image_uris carries Scryfall's eleven keys in Scryfall's order, top level and per face", () => {
+	test("jpeg and normal are the same file, front and back, from both builders", () => {
+		const back = asRow({ ...FULL, layout: "transform", card_faces: [{ name: "A" }, { name: "B" }] });
+		for (const [who, built] of [
+			["TypeScript", toScryfallCard(back, BASE) as Record<string, unknown>],
+			["Rust", JSON.parse(scryfall_card_from_row(JSON.stringify(back), BASE)) as Record<string, unknown>],
+		] as const) {
+			const faces = built.card_faces as { image_uris: Record<string, string> }[];
+			expect(faces.length).toBe(2);
+			for (const [i, side] of ["front", "back"].entries()) {
+				const uris = faces[i]?.image_uris as Record<string, string>;
+				expect(uris.jpeg, `${who} ${side}`).toBe(uris.normal as string);
+				expect(uris.jpeg, `${who} ${side}`).toMatch(new RegExp(`/normal/${side}/.*\\.jpg`));
+			}
+		}
+	});
+
+	test("image_uris carries Scryfall's twelve keys in Scryfall's order, top level and per face", () => {
 		const imagesOf = (built: Record<string, unknown>): string[][] => {
 			const found: string[][] = [];
 			const top = built.image_uris;
