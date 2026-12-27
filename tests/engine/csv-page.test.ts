@@ -82,7 +82,7 @@ describe("the cells that decide the design", () => {
 
 	test("an unscanned two-image printing links no image; a scanned one links its front face's", () => {
 		expect(cells(named("Art // Art"))[15]).toBe("");
-		expect(cells(named("Delver of Secrets // Insectile Aberration"))[15]).toMatch(/\/large\/front\/.*\.jpg\?\d+$/);
+		expect(cells(named("Delver of Secrets // Insectile Aberration"))[15]).toMatch(/\/display\/front\/.*\.webp\?\d+$/);
 	});
 
 	test("a foreign faced printing's link spells the printed name its faces carry", () => {

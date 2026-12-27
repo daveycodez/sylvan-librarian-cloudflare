@@ -22,14 +22,11 @@ export type EngineRow = Record<string, unknown>;
  * Scryfall's original six `version` names for `format=image`. imageUri() below accepts any key of
  * the card's `image_uris`, so the five webp names and `jpeg` work as parameters here too.
  *
- * SCRYFALL HAS MOVED ON, AND THIS DEFAULT HAS NOT (measured against api.scryfall.com 2026-12-27).
- * `version=thumb` and the other webp names now redirect to their own webp, `version=jpeg` to the
- * `normal` jpg, and no `version` at all to `display` webp rather than `large` jpg. The `large` jpg
- * is retired on 2027-01-01 along with `small`, `art_crop` and `border_crop`. DEFAULT_IMAGE_VERSION
- * stays `large` only until the clients that read this API have been checked for webp.
+ * No `version`, or one Scryfall does not know, means `display` (measured against api.scryfall.com
+ * 2026-12-27). It was the `large` jpg, which Scryfall retires on 2027-01-01.
  */
 export const IMAGE_VERSIONS = ["small", "normal", "large", "png", "art_crop", "border_crop"] as const;
-export const DEFAULT_IMAGE_VERSION = "large";
+export const DEFAULT_IMAGE_VERSION = "display";
 
 /**
  * Scryfall pages every card list at 175, and clients page by following `next_page` rather than by
@@ -1134,30 +1131,20 @@ export function withResolvedMultilingual(url: string | undefined, widened: boole
 
 // ─── format=text and format=image ────────────────────────────────────────────
 
-/** The requested face of a card, falling back to the card itself. */
-function faceOf(card: Record<string, unknown>, face: string): Record<string, unknown> {
-	const list_ = (card.card_faces as Record<string, unknown>[] | undefined) ?? [];
-	const back = list_[1];
-	if (face === "back" && back !== undefined) return back;
-	return card;
-}
-
 /**
  * The image URL for a card at a given size and face, or undefined when it has none.
  *
- * An UNRECOGNIZED `version` falls back to the default size rather than missing: measured
- * 2026-08-16, `?format=image&version=bogus` 302s to the same `large` front image `?format=image`
- * alone does, and `&face=sideways` likewise redirects to the front. This port answered
- * `404 "No image is available for this card in that version."` to the first of those — a sentence
- * about the CARD, for a mistake in the URL, on a card whose image is right there. `faceOf` already
- * had the face half of the rule; only the version half was missing.
+ * A two-image layout has no `image_uris` of its own: its pictures are on its faces, so the front is
+ * face 0's map. Reading only the card answered 404 for every such card unless `face=back` was sent.
  *
- * The 404 stays for the case it was written for: a card that genuinely carries no image map, where
- * even the default size has nothing to point at.
+ * An UNRECOGNIZED `version` falls back to the default size rather than missing, and an unrecognized
+ * `face` to the front (`version=bogus` and `face=sideways`, measured 2026-08-16 and 2026-12-27).
+ *
+ * Undefined is a card that carries no image map at all: a printing Scryfall has not scanned.
  */
 export function imageUri(card: Record<string, unknown>, version: string, face: string): string | undefined {
-	const selected = faceOf(card, face);
-	const uris = (selected.image_uris ?? card.image_uris ?? {}) as Record<string, string>;
+	const faces = (card.card_faces as Record<string, unknown>[] | undefined) ?? [];
+	const uris = (card.image_uris ?? faces[face === "back" ? 1 : 0]?.image_uris ?? {}) as Record<string, string>;
 	// OWN properties only: the map is a plain object, and indexing it walks Object.prototype —
 	// `version=constructor` redirected to `function Object() { [native code] }`, cached 48h. The
 	// same trap resolveAction documents for route names.

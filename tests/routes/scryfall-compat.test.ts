@@ -1038,18 +1038,61 @@ describe("GET /cards/named", () => {
 	test("format=image redirects to the CDN", async () => {
 		const res = await testDispatch(ctx, "/cards/named?exact=Llanowar%20Elves&format=image");
 		expect(res.status).toBe(302);
-		expect(res.headers.get("Location")).toContain("cards.scryfall.io");
+		expect(res.headers.get("Location")).toMatch(/^https:\/\/cards\.scryfall\.io\/display\/front\/.*\.webp/);
 	});
 
-	test("a version named after an Object.prototype member falls back to large like any unknown version", async () => {
+	// Every row below was read off api.scryfall.com on 2026-12-27: isd/51, dis/149, lea/161 and the
+	// unscanned art-series printing astx/66s.
+	test("format=image picks the face, the size and the refusal Scryfall does", async () => {
+		const id = "11bf83bb-c95b-4b4f-9a56-ce7a1816307a";
+		const faces = [{ name: "A" }, { name: "B" }];
+		const at = (path: string, ext: string) => `https://cards.scryfall.io/${path}/1/1/${id}.${ext}`;
+		const noBack = "This card does not have a second face";
+		const noImage = "This card does not have an image available on Scryfall yet";
+		const transform = { layout: "transform", card_faces: faces };
+		const split = { layout: "split", card_faces: faces };
+		const unscanned = { layout: "art_series", image_status: "missing", card_faces: faces };
+		const cases: [Record<string, unknown>, string, string][] = [
+			[transform, "", at("display/front", "webp")],
+			[transform, "&face=front", at("display/front", "webp")],
+			[transform, "&face=back", at("display/back", "webp")],
+			[transform, "&face=sideways", at("display/front", "webp")],
+			[transform, "&version=bogus", at("display/front", "webp")],
+			[transform, "&version=png&face=back", at("png/back", "png")],
+			[transform, "&version=jpeg", at("normal/front", "jpg")],
+			[transform, "&version=large", at("large/front", "jpg")],
+			[split, "", at("display/front", "webp")],
+			[split, "&face=back", noBack],
+			[{ layout: "normal" }, "", at("display/front", "webp")],
+			[{ layout: "normal" }, "&face=back", noBack],
+			[unscanned, "", noImage],
+			[unscanned, "&face=back", noImage],
+		];
+		for (const [row, params, want] of cases) {
+			const engine = new FakeEngine();
+			const card = toScryfallCard({ name: "A // B", scryfall_id: id, set_code: "isd", collector_number: "51", ...row });
+			(engine as Engine).scryfallExactName = async () => card as never;
+			const res = await testDispatch(makeCtx({ engine }), `/cards/named?exact=a&format=image${params}`);
+			const label = `${row.layout}${params}`;
+			if (want.startsWith("https:")) {
+				expect([label, res.status, res.headers.get("Location")]).toEqual([label, 302, want]);
+			} else {
+				const body = await json(res);
+				expect([label, res.status, body.code, body.details]).toEqual([label, 422, "validation_error", want]);
+				expect(res.headers.get("Cache-Control")).toBe("public");
+			}
+		}
+	});
+
+	test("a version named after an Object.prototype member falls back to the default like any unknown version", async () => {
 		// `uris[version]` on a plain object found `constructor`, `__proto__` and friends, and
 		// answered a 302 to `function Object() { [native code] }` — cached 48 hours.
 		const plain = await testDispatch(ctx, "/cards/named?exact=Llanowar%20Elves&format=image");
-		const large = plain.headers.get("Location");
+		const fallback = plain.headers.get("Location");
 		for (const version of ["constructor", "__proto__", "hasOwnProperty", "toString", "valueOf"]) {
 			const res = await testDispatch(ctx, `/cards/named?exact=Llanowar%20Elves&format=image&version=${version}`);
 			expect(res.status).toBe(302);
-			expect(res.headers.get("Location")).toBe(large);
+			expect(res.headers.get("Location")).toBe(fallback);
 		}
 	});
 });

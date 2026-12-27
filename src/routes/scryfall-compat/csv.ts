@@ -49,8 +49,8 @@ export const CSV_COLUMNS = [
 	"scryfall_id",
 ] as const;
 
-/** The image size CSV links to — `large`, not the card object's whole `image_uris` map. */
-const CSV_IMAGE_VERSION = "large";
+/** The image size CSV links to — `display` (measured 2026-12-27), not the card object's whole `image_uris` map. */
+const CSV_IMAGE_VERSION = "display";
 
 /** Content type Scryfall sends, WITHOUT a charset — unlike every JSON response here. */
 export const CSV_CONTENT_TYPE = "text/csv";
@@ -156,7 +156,7 @@ function manaCostCell(card: Record<string, unknown>): string | null {
 }
 
 /**
- * The `large` image, front face.
+ * The `display` image, front face.
  *
  * Top-level `image_uris` on every layout that has one; a two-image layout has none, and its FRONT
  * face's map is the one CSV links to (a row is one line and cannot carry two pictures).

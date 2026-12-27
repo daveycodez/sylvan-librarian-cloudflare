@@ -2126,7 +2126,7 @@ for (const format of ["json", "text", "csv", "image"])
 	addPeripheral(`format-random-${format}`, "formats", `/cards/random?format=${format}`, [`format:random:${format}`]);
 
 // image sub-parameters, including the two Scryfall falls back on rather than rejecting
-for (const version of ["small", "normal", "large", "png", "art_crop", "border_crop", "bogus"])
+for (const version of ["small", "normal", "large", "png", "art_crop", "border_crop", "display", "jpeg", "bogus"])
 	addPeripheral(
 		`format-image-version-${version}`,
 		"formats",
@@ -2140,6 +2140,12 @@ for (const face of ["front", "back", "sideways"])
 	});
 // A two-image layout, where `back` is a different picture rather than the same one.
 addPeripheral("format-image-dfc-back", "formats", "/cards/khm/1?format=image&face=back", ["image:face:dfc-back"]);
+// A card whose pictures are on its faces, and a two-faced card with one picture.
+addPeripheral("format-image-two-image", "formats", "/cards/isd/51?format=image", ["image:face:two-image-front"]);
+addPeripheral("format-image-two-image-back", "formats", "/cards/isd/51?format=image&face=back", [
+	"image:face:two-image-back",
+]);
+addPeripheral("format-image-split-back", "formats", "/cards/dis/149?format=image&face=back", ["image:face:split-back"]);
 
 // CSV over paging, quoting, and every cell rule that has an edge
 addPeripheral("csv-page1-of-many", "formats", "/cards/search?q=t%3Agoblin&order=name&format=csv", [
