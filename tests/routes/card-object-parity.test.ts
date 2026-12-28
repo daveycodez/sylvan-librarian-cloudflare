@@ -874,24 +874,10 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 		}
 	});
 
-	/** Scryfall's `image_uris` key set, in Scryfall's order. Their shape, not ours. */
-	const SCRYFALL_IMAGE_KEYS = [
-		"small",
-		"normal",
-		"large",
-		"png",
-		"art_crop",
-		"border_crop",
-		"thumb",
-		"grid",
-		"display",
-		"art",
-		"crop",
-		// Added since that bulk: `normal` under its new name (api.scryfall.com, 2026-12-27).
-		"jpeg",
-	];
+	/** The `image_uris` keys Scryfall keeps in its 2027 image change, in its order. Their shape, not ours. */
+	const SCRYFALL_IMAGE_KEYS = ["png", "thumb", "grid", "display", "art", "crop", "jpeg"];
 
-	test("jpeg and normal are the same file, front and back, from both builders", () => {
+	test("jpeg is the file normal was, front and back, from both builders", () => {
 		const back = asRow({ ...FULL, layout: "transform", card_faces: [{ name: "A" }, { name: "B" }] });
 		for (const [who, built] of [
 			["TypeScript", toScryfallCard(back, BASE) as Record<string, unknown>],
@@ -901,7 +887,7 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 			expect(faces.length).toBe(2);
 			for (const [i, side] of ["front", "back"].entries()) {
 				const uris = faces[i]?.image_uris as Record<string, string>;
-				expect(uris.jpeg, `${who} ${side}`).toBe(uris.normal as string);
+				expect(uris, `${who} ${side}`).not.toHaveProperty("normal");
 				expect(uris.jpeg, `${who} ${side}`).toMatch(new RegExp(`/normal/${side}/.*\\.jpg`));
 			}
 		}
@@ -914,7 +900,7 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 		expect(JSON.parse(scryfall_card_from_row(JSON.stringify(row), BASE)).image_uris).toEqual(want);
 	});
 
-	test("image_uris carries Scryfall's twelve keys in Scryfall's order, top level and per face", () => {
+	test("image_uris carries Scryfall's seven keys in Scryfall's order, top level and per face", () => {
 		const imagesOf = (built: Record<string, unknown>): string[][] => {
 			const found: string[][] = [];
 			const top = built.image_uris;

@@ -1,6 +1,18 @@
 {
-	"scryfall_only_keys": [],
-	"scryfall_only_key_notes": {},
+	"scryfall_only_keys": [
+		"**.image_uris.small",
+		"**.image_uris.normal",
+		"**.image_uris.large",
+		"**.image_uris.art_crop",
+		"**.image_uris.border_crop"
+	],
+	"scryfall_only_key_notes": {
+		"**.image_uris.small": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.normal": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.large": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.art_crop": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.border_crop": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it."
+	},
 	"field_deviations": [
 		{
 			"name": "printing-preference-on-name-hits",

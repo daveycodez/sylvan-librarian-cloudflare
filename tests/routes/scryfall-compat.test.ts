@@ -1080,7 +1080,14 @@ describe("GET /cards/named", () => {
 			[transform, "&version=bogus", at("display/front", "webp")],
 			[transform, "&version=png&face=back", at("png/back", "png")],
 			[transform, "&version=jpeg", at("normal/front", "jpg")],
-			[transform, "&version=large", at("large/front", "jpg")],
+			// The retired names are not versions any more, so each is the default like `bogus`.
+			...["small", "normal", "large", "art_crop", "border_crop"].map(
+				(version): [Record<string, unknown>, string, string] => [
+					transform,
+					`&version=${version}`,
+					at("display/front", "webp"),
+				],
+			),
 			[split, "", at("display/front", "webp")],
 			[split, "&face=back", noBack],
 			[{ layout: "normal" }, "", at("display/front", "webp")],
@@ -3174,7 +3181,7 @@ describe("the card object", () => {
 		// This port sources images from Scryfall's CDN rather than upstream's CloudFront mirror,
 		// and the card object has to agree with the pages that already do.
 		const images = card.image_uris as Record<string, string>;
-		expect(images.normal).toBe("https://cards.scryfall.io/normal/front/a/a/aaaaaaaa-0000-4000-8000-000000000001.jpg");
+		expect(images.jpeg).toBe("https://cards.scryfall.io/normal/front/a/a/aaaaaaaa-0000-4000-8000-000000000001.jpg");
 	});
 
 	test("prices are Scryfall's two-decimal strings, with null for the ones it has no value for", () => {
@@ -3259,7 +3266,7 @@ describe("the card object", () => {
 		const [front, back] = faces as [Record<string, unknown>, Record<string, unknown>];
 		expect(front.object).toBe("card_face");
 		// Each face gets its own front/back image, which the engine deliberately does not store.
-		expect((back.image_uris as Record<string, string>).normal).toContain("/back/");
+		expect((back.image_uris as Record<string, string>).jpeg).toContain("/back/");
 		// A face's absent key stays absent, exactly like the card's — `null` here, not `""`, which
 		// on `mana_cost` would be the costless back face Scryfall does send.
 		expect("mana_cost" in back).toBe(false);
@@ -3278,7 +3285,7 @@ describe("the card object", () => {
 		// Scryfall serves ONE image for a split card and joins the faces' costs; the faces carry
 		// neither a picture nor a colour list of their own.
 		expect(card.mana_cost).toBe("{1}{R} // {1}{U}");
-		expect((card.image_uris as Record<string, string>).normal).toContain("/front/");
+		expect((card.image_uris as Record<string, string>).jpeg).toContain("/front/");
 		const faces = card.card_faces as Record<string, unknown>[];
 		expect("image_uris" in (faces[0] as Record<string, unknown>)).toBe(false);
 		expect("colors" in (faces[0] as Record<string, unknown>)).toBe(false);

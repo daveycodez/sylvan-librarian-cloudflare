@@ -36,35 +36,24 @@ pub(crate) const CARD_BACK_ID: &str = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 
 /// Image size -> file extension, in Scryfall's own order.
 ///
-/// TWELVE, not the six this file shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
-/// `display`, `art`, `crop` — and then `jpeg`, and every card object it serves carries them all.
+/// The seven keys Scryfall keeps in its October 2026 image change ("New WebP images + JPEG
+/// Deprecations", scryfall.com/blog 237): `small`, `large`, `border_crop` and `art_crop` are gone,
+/// `normal` is `jpeg` (the same `/normal/….jpg` file), and `png` stays available but may not be
+/// hotlinked. The order is api.scryfall.com's with the five taken out (2026-12-27).
 ///
-/// `jpeg` is `normal` under the name Scryfall is moving it to (measured against api.scryfall.com
-/// 2026-12-27: the last key, with the same `/normal/….jpg` URL). Scryfall serves both today, so
-/// both are here.
+/// Unconditional: across all 540,484 printings in the 2026-08-16 all_cards bulk, `image_uris` is
+/// either wholly ABSENT (8,444 cards, 7,641 faces, the layouts whose picture lives on the other
+/// level) or carries every key in one order, so there is no per-key conditionality to round-trip.
 ///
-/// Unconditional, and measured that way: across all 540,484 printings in the 2026-08-16 all_cards
-/// bulk, `image_uris` is either wholly ABSENT (8,444 cards, 7,641 faces — the layouts whose picture
-/// lives on the other level) or carries exactly the first eleven keys in exactly this order. No card,
-/// face, layout or `image_status` carries a partial set, so there is no per-key conditionality to
-/// round-trip the way `printed_*` has.
-///
-/// Derived, not stored: the same scan confirms all eleven URLs are the same pure function of the id
-/// and the face on every one of the 548,604 objects that has them — `art_crop` and `art` are
-/// different sizes of one path, not a stored pair. These five cost zero archive bytes, which is why
-/// they are a table and not a column.
+/// Derived, not stored: every URL is the same pure function of the id and the face on all 548,604
+/// objects that have them, so a key costs zero archive bytes and this is a table, not a column.
 ///
 /// The one exception is to the VALUES: a one-image printing with no scan (`image_status: "missing"`)
 /// serves MISSING_IMAGE_URI for every key.
 ///
-/// Each key is also a `version=` value of `format=image` (measured 2026-12-27).
-const IMAGE_EXTENSIONS: [(&str, &str); 12] = [
-    ("small", "jpg"),
-    ("normal", "jpg"),
-    ("large", "jpg"),
+/// Each key is also a `version=` value of `format=image`; any other value means `display`.
+const IMAGE_EXTENSIONS: [(&str, &str); 7] = [
     ("png", "png"),
-    ("art_crop", "jpg"),
-    ("border_crop", "jpg"),
     ("thumb", "webp"),
     ("grid", "webp"),
     ("display", "webp"),
@@ -1311,7 +1300,7 @@ mod tests {
         let single = build(base.clone());
         assert_eq!(single["mana_cost"], "{U}");
         assert!(single.get("card_faces").is_none());
-        assert!(single["image_uris"]["small"].as_str().unwrap().contains("/front/"));
+        assert!(single["image_uris"]["grid"].as_str().unwrap().contains("/front/"));
 
         // A TWO-IMAGE layout: each face owns its picture, and the card carries neither the
         // picture nor the values that ride with it.
@@ -1362,21 +1351,16 @@ mod tests {
         assert!(faces[0].get("colors").is_none(), "...and no colours of their own");
     }
 
-    /// All TWELVE sizes, in Scryfall's order, with the webp five and `jpeg`'s directory spelled out.
+    /// All SEVEN sizes, in Scryfall's order, with the webp five and `jpeg`'s directory spelled out.
     ///
     /// A key-SET test, not a URL-shape one: the six-key version of this table was wrong on every
     /// card object for as long as it shipped, and neither parity harness could see it because both
     /// reduce `image_uris` before comparing. Pinned to the bytes, so a size added in the middle of
     /// the table fails here rather than reordering every card object silently.
     #[test]
-    fn image_uris_carries_scryfalls_twelve_sizes_in_scryfalls_order() {
-        const EXPECTED: [(&str, &str, &str); 12] = [
-            ("small", "small", "jpg"),
-            ("normal", "normal", "jpg"),
-            ("large", "large", "jpg"),
+    fn image_uris_carries_scryfalls_seven_sizes_in_scryfalls_order() {
+        const EXPECTED: [(&str, &str, &str); 7] = [
             ("png", "png", "png"),
-            ("art_crop", "art_crop", "jpg"),
-            ("border_crop", "border_crop", "jpg"),
             ("thumb", "thumb", "webp"),
             ("grid", "grid", "webp"),
             ("display", "display", "webp"),
@@ -1401,7 +1385,7 @@ mod tests {
         write_image_uris(&mut out, id, Some(1_783_903_008), "front");
         assert_eq!(String::from_utf8(out).expect("utf-8"), expected("front", "?1783903008"));
 
-        // Per-face, back half, no cache-buster — the same twelve keys either way.
+        // Per-face, back half, no cache-buster — the same seven keys either way.
         let mut out = Vec::new();
         write_image_uris(&mut out, id, None, "back");
         assert_eq!(String::from_utf8(out).expect("utf-8"), expected("back", ""));
@@ -1499,7 +1483,7 @@ mod tests {
             assert!(face.get("image_uris").is_none(), "{face}");
         }
         let scanned = art("highres_scan");
-        assert!(scanned["card_faces"][1]["image_uris"]["small"].as_str().is_some_and(|u| u.contains("/back/")));
+        assert!(scanned["card_faces"][1]["image_uris"]["grid"].as_str().is_some_and(|u| u.contains("/back/")));
     }
 
     /// EDHREC files most multi-face cards under the FRONT face and split-likes under both halves.

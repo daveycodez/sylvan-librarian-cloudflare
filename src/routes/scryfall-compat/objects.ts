@@ -19,13 +19,9 @@
 export type EngineRow = Record<string, unknown>;
 
 /**
- * Scryfall's original six `version` names for `format=image`. imageUri() below accepts any key of
- * the card's `image_uris`, so the five webp names and `jpeg` work as parameters here too.
- *
- * No `version`, or one Scryfall does not know, means `display` (measured against api.scryfall.com
- * 2026-12-27). It was the `large` jpg, which Scryfall retires on 2027-01-01.
+ * What `format=image` serves for no `version`, or for one that is not a key of the card's
+ * `image_uris` (measured against api.scryfall.com 2026-12-27).
  */
-export const IMAGE_VERSIONS = ["small", "normal", "large", "png", "art_crop", "border_crop"] as const;
 export const DEFAULT_IMAGE_VERSION = "display";
 
 /**
@@ -54,34 +50,20 @@ export const CARD_BACK_ID = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 /**
  * The file extension each `image_uris` size is served as, in Scryfall's own key order.
  *
- * TWELVE, not the six this port shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
- * `display`, `art`, `crop` — and then `jpeg`, and every card object it serves carries them all.
+ * The seven keys Scryfall keeps in its October 2026 image change ("New WebP images + JPEG
+ * Deprecations", scryfall.com/blog 237): `small`, `large`, `border_crop` and `art_crop` are gone,
+ * `normal` is `jpeg` (the same `/normal/….jpg` file), and `png` stays available but may not be
+ * hotlinked. The order is api.scryfall.com's with the five taken out (2026-12-27).
  *
- * `jpeg` is `normal` under the name Scryfall is moving it to (measured against api.scryfall.com
- * 2026-12-27: the last key, with the same `/normal/….jpg` URL). Scryfall serves both today, so
- * both are here.
- *
- * Unconditional, and measured that way: across all 540,484 printings in the 2026-08-16 all_cards
- * bulk, `image_uris` is either wholly ABSENT (8,444 cards, 7,641 faces — the layouts whose picture
- * lives on the other level) or carries exactly the first eleven keys in exactly this order. Not one
- * card, face, layout or `image_status` carries a partial set, so there is no per-key conditionality
- * to round-trip the way `printed_*` has.
- *
- * Derived, not stored: the same scan confirms all eleven URLs are the same pure function of the id
- * and the face on every one of the 548,604 objects that has them — `art_crop` and `art` are
- * different sizes of the same path, not a stored pair. Adding them costs zero archive bytes, which
- * is why this is a table and not a column.
+ * Unconditional and derived, both measured over the 2026-08-16 all_cards bulk: `image_uris` is
+ * either wholly absent (the layouts whose picture lives on the other level) or carries every key,
+ * and every URL is the same pure function of the id and the face. So this is a table, not a column.
  *
  * The one exception is to the VALUES, not the key set: a one-image printing with no scan
  * (`image_status: "missing"`) serves MISSING_IMAGE_URI for every key.
  */
 const IMAGE_EXTENSIONS: Record<string, string> = {
-	small: "jpg",
-	normal: "jpg",
-	large: "jpg",
 	png: "png",
-	art_crop: "jpg",
-	border_crop: "jpg",
 	thumb: "webp",
 	grid: "webp",
 	display: "webp",
