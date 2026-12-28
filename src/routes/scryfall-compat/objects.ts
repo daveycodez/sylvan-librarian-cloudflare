@@ -120,14 +120,15 @@ function missingImageUris(): Record<string, string> {
  * no `frame` at all — see the FIELD_TABLE note in card_engine's lib.rs.
  */
 /**
- * Whether SOME marketplace sells this printing — the condition `purchase_uris` is emitted under.
+ * Whether the printing carries `purchase_uris`: every one does but those whose only game is Arena.
  *
- * `paper` covers tcgplayer and cardmarket, `mtgo` covers cardhoarder, and nothing sells Arena.
- * An absent `games` list emits, because the omission is a positive claim about the printing.
+ * Over the 2026-08-16 default_cards bulk, all 3,675 `["arena"]` printings lack the key and every
+ * other printing without a `content_warning` has it, the `["astral"]` and `["sega"]` ones included.
+ * An absent `games` list emits.
  */
 function soldSomewhere(row: EngineRow): boolean {
 	const games = list(row, "games");
-	return games.length === 0 || games.some((g) => g === "paper" || g === "mtgo");
+	return games.length === 0 || games.some((g) => g !== "arena");
 }
 
 export const CARD_OBJECT_FIELDS: readonly string[] = [
@@ -206,11 +207,12 @@ export const CARD_OBJECT_FIELDS: readonly string[] = [
 	"all_parts",
 	"produced_mana",
 	"color_indicator",
-	// The x27 residue: `artist_ids` off the collection vocab, and the six rare keys a printing's
+	// The x27 residue: `artist_ids` off the collection vocab, and the seven rare keys a printing's
 	// `extras_id` string holds (see core_api.rs's PRINTING_EXTRA_KEYS). Engine-only names — none
 	// is in /search's RESULT_FIELD_NAMES, so upstream's `fields=` surface does not change.
 	"artist_ids",
 	"resource_id",
+	"game_changer_category",
 	"variation_of",
 	"attraction_lights",
 	"card_back_id",
@@ -574,7 +576,7 @@ function scryfallUri(row: EngineRow, name: string, setCode: string, number: stri
  * `printed=true` for every translated printing and `printed=false` for English — and for the
  * Phyrexian and Quenya glyph printings, which were most of the 54 bulk-corpus exceptions and are a
  * rule: every live `lang:ph` and `lang:qya` printing that links Gatherer says `printed=false`
- * (measured 2026-09-26). What remains (dd2's two ja printings) is not derivable from the row.
+ * (measured 2026-09-26). The other 32 are GATHERER_UNPRINTED_IDS: nothing on the row predicts them.
  *
  * A `content_warning` printing keeps the gatherer link and nothing else (leg/62, live) — the
  * marketplace links are what the warning withdraws, `purchase_uris` included.
@@ -585,6 +587,20 @@ function quotePlus(value: string): string {
 		.replace(/%20/g, "+")
 		.replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
+
+/**
+ * The translated printings whose Gatherer link says `printed=false` all the same, as inclusive
+ * multiverse id ranges. The same list, with its measurements, is in card_object.rs.
+ */
+const GATHERER_UNPRINTED_IDS: readonly (readonly [number, number])[] = [
+	[97052, 97052],
+	[97061, 97064],
+	[227445, 227445],
+	[227476, 227476],
+	[485276, 485280],
+	[553570, 553579],
+	[558107, 558116],
+];
 
 /**
  * `edhrec` takes `searchName`, which is the front face's on most multi-face layouts — see
@@ -600,7 +616,12 @@ function relatedUris(
 	const out: Record<string, string> = {};
 	const firstId = multiverseIds[0];
 	if (typeof firstId === "number") {
-		const printed = lang === "en" || lang === "ph" || lang === "qya" ? "false" : "true";
+		const unprinted =
+			lang === "en" ||
+			lang === "ph" ||
+			lang === "qya" ||
+			GATHERER_UNPRINTED_IDS.some(([first, last]) => firstId >= first && firstId <= last);
+		const printed = unprinted ? "false" : "true";
 		out.gatherer = `https://gatherer.wizards.com/Pages/Card/Details.aspx?multiverseid=${firstId}&printed=${printed}`;
 	}
 	if (contentWarning) return out;
@@ -922,6 +943,7 @@ export function toScryfallCard(row: EngineRow, baseUrl = "https://api.scryfall.c
 	// and the engine stores them in the same is-tag set everything else uses.
 	card.reserved = isTags.includes("reserved");
 	card.game_changer = isTags.includes("gamechanger");
+	set("game_changer_category", extra("game_changer_category"));
 	// Deprecated by `finishes`, and still on every object api.scryfall.com serves.
 	card.foil = bool(row, "foil");
 	card.nonfoil = bool(row, "nonfoil");
@@ -1111,12 +1133,16 @@ export function catalogObject(values: string[], uri?: string): Record<string, un
  * Scryfall spells every EFFECTIVE parameter into `next_page` rather than echoing only what the
  * client sent, and clients follow the URL verbatim, so the query string is rebuilt from the
  * resolved values.
+ *
+ * Scryfall leaves `~` bare and escapes `*`, the two characters the form encoding has the other way
+ * round (measured 2026-12-27 on every ASCII mark). `%7E` can only be an encoded `~`: a typed one is
+ * `%257E`.
  */
 export function buildPageUrl(baseUrl: string, params: Record<string, string>, page: number): string {
 	const pairs: [string, string][] = [...Object.entries(params), ["page", String(page)]];
 	pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 	const query = new URLSearchParams(pairs);
-	return `${baseUrl}?${query.toString()}`;
+	return `${baseUrl}?${query.toString().replaceAll("%7E", "~").replaceAll("*", "%2A")}`;
 }
 
 /**

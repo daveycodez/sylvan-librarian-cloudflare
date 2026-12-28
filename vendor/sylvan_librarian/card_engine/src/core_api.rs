@@ -40,7 +40,7 @@ use super::{
     COMPAT_BOOSTER, COMPAT_DIGITAL, COMPAT_FOIL, COMPAT_FULL_ART, COMPAT_HIGHRES_IMAGE,
     COMPAT_NONFOIL, COMPAT_OVERSIZED, COMPAT_PROMO, COMPAT_REPRINT, COMPAT_STORY_SPOTLIGHT,
     COMPAT_TEXTLESS, COMPAT_VARIATION, FINISH_ETCHED, FINISH_FOIL, FINISH_GLOSSY, FINISH_NONFOIL,
-    FINISH_NAMES, NONE_STR, VOCAB_NONE, bits_to_names, compat_flag, games_pack, games_to_names,
+    FINISH_NAMES, NONE_STR, VOCAB_NONE, bits_to_names, compat_flag, games_pack, games_to_names, IN_TAGS_TAGGED_GAMES,
     // The engine surface #912 adds: external-id addressing, fuzzy name match, autocomplete.
     EXT_ARENA, EXT_CARDMARKET, EXT_MTGO, EXT_MULTIVERSE, EXT_TCGPLAYER, FuzzyOutcome, fuzzy_name_match_in, record_of_exact_name,
     // The multilingual surface: the widened driver and the virtual-pid resolvers. The by-id
@@ -433,8 +433,10 @@ pub(crate) const DEFAULT_CARD_BACK_ID: &str = crate::card_object::CARD_BACK_ID;
 /// The residue keys `Printing::extras_id` holds, in the order the card object emits them. Each is
 /// kept VERBATIM when the printing's residue carries it — a value, an array or an object alike —
 /// and absent otherwise, so the writers can emit exactly what Scryfall sent.
-pub(crate) const PRINTING_EXTRA_KEYS: [&str; 6] =
-    ["resource_id", "variation_of", "attraction_lights", "card_back_id", "preview", "content_warning"];
+pub(crate) const PRINTING_EXTRA_KEYS: [&str; 7] = [
+    "resource_id", "game_changer_category", "variation_of", "attraction_lights", "card_back_id", "preview",
+    "content_warning",
+];
 
 /// `Printing::artist_ids_vid`: the residue's `artist_ids`, joined with `,` and interned into the
 /// collection vocab; VOCAB_NONE when Scryfall sent no list at all. An EMPTY list interns the empty
@@ -474,6 +476,18 @@ fn jv_printing_extras(d: &Value, it: &mut Interner) -> u32 {
         return NONE_STR;
     }
     it.intern(Value::Object(extras).to_string())
+}
+
+/// A printing's `games`. The packed byte has no bit for `astral` and `sega`; a printing of either
+/// carries it as an is-tag and nothing in the byte (all 12 and all 10 of them list that game alone,
+/// 2026-12-27), so the tags are read only where the byte is empty.
+fn printing_games(p: &APrinting, vocab: &AStrings) -> Vec<&'static str> {
+    let names = games_to_names(p.compat.games);
+    if !names.is_empty() {
+        return names;
+    }
+    let tags = sorted_strs(vocab, &p.card_is_tags);
+    IN_TAGS_TAGGED_GAMES.iter().filter(|(tag, _)| tags.contains(tag)).map(|(_, game)| *game).collect()
 }
 
 /// One key of a printing's rare residue (see `Printing::extras_id`), or `null` when the printing
@@ -4051,7 +4065,7 @@ const JSON_FIELD_TABLE: &[(&str, JsonFieldExtractor)] = &[
         str_vec_value(p.compat.frame_effects.iter().map(|id| coll_str(v, u16::from(*id))).collect())
     }),
     // Scryfall's own order, not a fixed one -- the byte carries the permutation (see GAME_ORDERS).
-    ("games", |_c, p, _s, _v| str_vec_value(games_to_names(p.compat.games))),
+    ("games", |_c, p, _s, v| str_vec_value(printing_games(p, v))),
     ("finishes", |_c, p, _s, _v| str_vec_value(bits_to_names(p.compat.finishes, FINISH_NAMES))),
     ("booster", |_c, p, _s, _v| Value::from(compat_flag(&p.compat, COMPAT_BOOSTER))),
     ("digital", |_c, p, _s, _v| Value::from(compat_flag(&p.compat, COMPAT_DIGITAL))),
@@ -4078,6 +4092,7 @@ const JSON_FIELD_TABLE: &[(&str, JsonFieldExtractor)] = &[
     // The rare residue, verbatim — see `Printing::extras_id` and PRINTING_EXTRA_KEYS. Each is
     // `null` when the printing does not carry the key.
     ("resource_id", |_c, p, s, _v| printing_extra(p, s, "resource_id")),
+    ("game_changer_category", |_c, p, s, _v| printing_extra(p, s, "game_changer_category")),
     ("variation_of", |_c, p, s, _v| printing_extra(p, s, "variation_of")),
     ("attraction_lights", |_c, p, s, _v| printing_extra(p, s, "attraction_lights")),
     ("card_back_id", |_c, p, s, _v| printing_extra(p, s, "card_back_id")),
@@ -8143,13 +8158,14 @@ mod tests {
             "variation_of": "3d170015-b125-49a6-a15e-8fd116bbcb14",
             "attraction_lights": [2, 6],
             "content_warning": true,
+            "game_changer_category": "fastmana",
         });
         let bare = annex_row("Lightning Bolt", "oracle-b", "row-b-en", "en", 200.0);
         let (_b, store) = build_store(&[faced, plane, bare]);
         let d = store.data();
         let names = [
             "artist_ids", "resource_id", "variation_of", "attraction_lights", "card_back_id", "preview",
-            "content_warning", "card_faces",
+            "content_warning", "game_changer_category", "card_faces",
         ];
         let fields = resolve_fields_json(Some(names.iter().map(|n| (*n).to_owned()).collect())).expect("resolves");
         let row_of = |name: &str| {
@@ -8177,10 +8193,11 @@ mod tests {
         assert_eq!(plane["variation_of"], json!("3d170015-b125-49a6-a15e-8fd116bbcb14"));
         assert_eq!(plane["attraction_lights"], json!([2, 6]));
         assert_eq!(plane["content_warning"], json!(true));
+        assert_eq!(plane["game_changer_category"], json!("fastmana"));
         assert_eq!(plane["resource_id"], json!(null));
 
         let bolt = row_of("Lightning Bolt");
-        for absent in &names[..7] {
+        for absent in &names[..8] {
             assert_eq!(bolt[*absent], json!(null), "{absent} is absent on a printing that carries none");
         }
         let bolt_at = (0..d.cards.len())

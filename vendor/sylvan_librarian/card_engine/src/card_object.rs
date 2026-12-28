@@ -476,6 +476,25 @@ fn write_prices(out: &mut Vec<u8>, row: &Map<String, Value>) {
     out.push(b'}');
 }
 
+/// The translated printings whose Gatherer link says `printed=false` all the same, as inclusive
+/// multiverse id ranges: every exception in the 2026-08-16 all_cards bulk (32 of ~540k printings:
+/// neo 293-302 ja, snc 451-460, sld 63-67 ja, dd2 1★ and 34★ ja, and five ancient-language promos),
+/// each still so on api.scryfall.com 2026-12-27. `GATHERER_UNPRINTED_IDS` in objects.ts is the
+/// same list.
+const GATHERER_UNPRINTED_IDS: [(u64, u64); 7] = [
+    (97052, 97052),
+    (97061, 97064),
+    (227445, 227445),
+    (227476, 227476),
+    (485276, 485280),
+    (553570, 553579),
+    (558107, 558116),
+];
+
+fn gatherer_unprinted(id: u64) -> bool {
+    GATHERER_UNPRINTED_IDS.iter().any(|&(first, last)| (first..=last).contains(&id))
+}
+
 /// `related_uris`, pointing at the destinations directly rather than through Scryfall's affiliate
 /// wrapper — emitting the wrapper from this host would route another service's revenue to them.
 ///
@@ -486,8 +505,7 @@ fn write_prices(out: &mut Vec<u8>, row: &Map<String, Value>) {
 /// measured on api.scryfall.com 2026-09-26, every `lang:ph` and `lang:qya` printing that links to
 /// Gatherer at all says `printed=false` (19 and 3 of them) — the glyph languages have no Gatherer
 /// translation, the same reason `SLUG_PRINTED_IGNORED` keeps their printed names out of the slug.
-/// What is left (dd2's two ja printings) lives on Scryfall's side of the wire and is not derivable
-/// from the row, so it stays a known limit.
+/// The other 32 are GATHERER_UNPRINTED_IDS: nothing on the row predicts them, so they are a list.
 ///
 /// `edhrec` takes `search_name`, which is the front face's on most multi-face layouts — see
 /// JOINED_SEARCH_LAYOUTS. The two tcgplayer searches take the joined name on every layout.
@@ -507,7 +525,8 @@ fn write_related_uris(
     out.push(b'{');
     let mut first = true;
     if let Some(id) = multiverse_first {
-        let printed = if matches!(lang, "en" | "ph" | "qya") { "false" } else { "true" };
+        let unprinted = matches!(lang, "en" | "ph" | "qya") || gatherer_unprinted(id);
+        let printed = if unprinted { "false" } else { "true" };
         write_key(out, &mut first, "gatherer");
         write_json_str(
             out,
@@ -1052,6 +1071,9 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
     // card, and the engine stores them in the same is-tag set everything else uses.
     write_bool(out, &mut first, "reserved", is_tag("reserved"));
     write_bool(out, &mut first, "game_changer", is_tag("gamechanger"));
+    if let Some(v) = extra("game_changer_category") {
+        write_value(out, &mut first, "game_changer_category", v);
+    }
     // Deprecated by `finishes`, and still on every object api.scryfall.com serves.
     write_bool(out, &mut first, "foil", bool_of(row, "foil"));
     write_bool(out, &mut first, "nonfoil", bool_of(row, "nonfoil"));
@@ -1147,18 +1169,15 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
     write_key(out, &mut first, "related_uris");
     let multiverse_first = list_of(row, "multiverse_ids").and_then(|ids| ids.first()).and_then(Value::as_u64);
     write_related_uris(out, name, search_name, multiverse_first, lang, content_warning);
-    // A printing NO MARKETPLACE SELLS omits the key rather than carrying three dead links, and
-    // the rule is the marketplaces rather than `digital` — measured 2026-08-16: prm/80925
-    // (games ["mtgo"], digital true) HAS purchase_uris, ymid/59 and khm/A-198 (games ["arena"],
-    // digital true) do not. tcgplayer and cardmarket sell cardboard, cardhoarder sells MTGO, and
-    // nothing sells Arena. An ABSENT or empty `games` emits: the omission is a positive statement
-    // ("this printing is sold nowhere"), and a row that never carried the column has made no such
-    // statement. A `content_warning` printing is sold nowhere either, as far as Scryfall's links
-    // go — see `write_related_uris`.
+    // An ARENA-ONLY printing omits the key rather than carrying three dead links: tcgplayer and
+    // cardmarket sell cardboard, cardhoarder sells MTGO, and nothing sells Arena. That is the whole
+    // rule, not "some marketplace sells it": over the 2026-08-16 default_cards bulk, all 3,675
+    // printings whose `games` is ["arena"] lack purchase_uris, and every other printing without a
+    // `content_warning` has it, the 12 ["astral"] and 10 ["sega"] ones included. An absent or empty
+    // `games` emits. A `content_warning` printing is sold nowhere either, as far as Scryfall's
+    // links go; see `write_related_uris`.
     let sold = !content_warning
-        && list_of(row, "games").is_none_or(|gs| {
-            gs.is_empty() || gs.iter().any(|g| matches!(g.as_str(), Some("paper") | Some("mtgo")))
-        });
+        && list_of(row, "games").is_none_or(|gs| gs.is_empty() || gs.iter().any(|g| g.as_str() != Some("arena")));
     if sold {
         write_key(out, &mut first, "purchase_uris");
         write_purchase_uris(out, row, search_name);

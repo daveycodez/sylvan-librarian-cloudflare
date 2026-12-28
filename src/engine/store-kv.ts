@@ -2552,8 +2552,14 @@ export async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
  *   101 (2026-12-25): Southport Keep (ph23/4) and Feldon's Candy Cane (hho/26) lose the stored
  *      `is:extra` tag so default `atag:dragon` and `atag:candy-cane` searches find them. PH23 #1 and #2
  *      and HHO #26p remain extras. The archive layout is unchanged.
+ *
+ *   102 (2026-12-27): `game_changer_category`, a key api.scryfall.com now sends on its 59 Game Changer
+ *      cards (`tutor`, `fastmana`, `advantage`, `disruption`, `combo`). The builder's residue already
+ *      held it and the archive dropped it; it joins the keys in `Printing::extras_id`
+ *      (core_api.rs PRINTING_EXTRA_KEYS), which only a rebuild writes, hence the generation. The
+ *      archive layout is unchanged, and a build that does not know the key ignores it.
  */
-export const STORE_CONTENT_GENERATION = 101;
+export const STORE_CONTENT_GENERATION = 102;
 
 /**
  * Which per-build SIDE BLOBS — and which formats of them — the code publishing a store writes beside

@@ -617,6 +617,7 @@ const CASES: [string, Record<string, unknown>][] = [
 		{
 			...FULL,
 			card_is_tags: ["gamechanger"],
+			game_changer_category: "tutor",
 			resource_id: "A59396A4D646C69A1DD41F9906BE9A9CDECE83F18DC5C53501DD7BAE50511DBB",
 			variation_of: "3d170015-b125-49a6-a15e-8fd116bbcb14",
 			attraction_lights: [2, 6],
@@ -629,6 +630,13 @@ const CASES: [string, Record<string, unknown>][] = [
 	// An empty artist list is a list, and the glyph languages link Gatherer's untranslated page.
 	["an empty artist_ids list", { ...FULL, artist_ids: [] }],
 	["a Phyrexian printing — gatherer printed=false", { ...FULL_FOREIGN, lang: "ph" }],
+	// GATHERER_UNPRINTED_IDS: a translated printing on the list, the id just past a range, and the
+	// one-game printings `purchase_uris` turns on (only Arena alone withdraws it).
+	["a listed ja printing — gatherer printed=false", { ...FULL_FOREIGN, lang: "ja", multiverse_ids: [485280] }],
+	["the id after the list's range — printed=true", { ...FULL_FOREIGN, lang: "ja", multiverse_ids: [485281] }],
+	["an Astral-only printing keeps purchase_uris", { ...FULL, games: ["astral"] }],
+	["a Sega-only printing keeps purchase_uris", { ...FULL, games: ["sega"] }],
+	["an Arena-only printing has no purchase_uris", { ...FULL, games: ["arena"] }],
 	// A non-ASCII collector number percent-encodes in scryfall_uri, as the slug does (oarc/1★).
 	["a starred collector number", { ...FULL, collector_number: "1★" }],
 	// A format Scryfall adds after LEGALITY_ORDER was written follows the known ones, not dropped.
@@ -1005,6 +1013,7 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 		"games",
 		"reserved",
 		"game_changer",
+		"game_changer_category",
 		"foil",
 		"nonfoil",
 		"finishes",
@@ -1253,6 +1262,7 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 		color_indicator: ["color_indicator"],
 		artist_ids: ["artist_ids"],
 		resource_id: ["resource_id"],
+		game_changer_category: ["game_changer_category"],
 		variation_of: ["variation_of"],
 		attraction_lights: ["attraction_lights"],
 		card_back_id: [], // feeds the derived `card_back_id`, whose default is Scryfall's shared back

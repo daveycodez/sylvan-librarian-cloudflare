@@ -10,8 +10,8 @@
 //!
 //! So the fixtures here are SCRYFALL'S OBJECTS, fetched from api.scryfall.com on 2026-09-26 and
 //! changed in two ways — the affiliate wrapper on the tcgplayer links unwrapped, the port's one
-//! documented deviation, and the `jpeg` image key Scryfall has added since, taken from the same
-//! cards on 2026-12-27. Each goes through the whole native pipeline (transform → finalize →
+//! documented deviation, and the `jpeg` image key and `game_changer_category`, which Scryfall has
+//! added since, taken from the same cards on 2026-12-27. Each goes through the whole native pipeline (transform → finalize →
 //! partitioned store → engine row → `write_scryfall_card`) and must come back as the same bytes.
 //! Fifteen printings chosen to reach every gap: split, transform, battle, reversible and its
 //! ordinary sibling, plane, scheme (a starred collector number), vanguard, an Unfinity attraction,
@@ -25,7 +25,7 @@ use serde_json::Value;
 use sylvan_store_builder::tags::TagData;
 use sylvan_store_builder::transform::{finalize, transform_row};
 
-const FIXTURES: [&str; 23] = [
+const FIXTURES: [&str; 24] = [
     "normal_bolt",
     "split_fire_ice",
     "transform_delver",
@@ -55,6 +55,8 @@ const FIXTURES: [&str; 23] = [
     "no_illustration",
     // A one-image printing with no scan: every image key is the placeholder (added 2026-12-27).
     "unscanned_one_image",
+    // A printing whose only game is one the packed `games` byte has no bit for (added 2026-12-27).
+    "astral_only",
 ];
 
 /// The fields the port's `CARD_OBJECT_FIELDS` asks the engine for (src/routes/scryfall-compat/objects.ts).
@@ -69,7 +71,7 @@ const CARD_OBJECT_FIELDS: &[&str] = &[
     "price_eur_foil", "multiverse_ids", "promo_types", "frame_effects", "games", "finishes", "booster", "digital",
     "foil", "nonfoil", "full_art", "highres_image", "oversized", "promo", "reprint", "story_spotlight", "textless",
     "variation", "card_faces", "all_parts", "produced_mana", "color_indicator", "artist_ids", "resource_id",
-    "variation_of", "attraction_lights", "card_back_id", "preview", "content_warning",
+    "variation_of", "attraction_lights", "card_back_id", "preview", "content_warning", "game_changer_category",
 ];
 
 fn fixture_text(name: &str) -> String {
