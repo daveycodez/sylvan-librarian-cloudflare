@@ -65,8 +65,8 @@ const FIRST_SEARCHES = [
 const BUILT_AT = "1700000000";
 const PARTITIONS = 12;
 
-/** The four KV values a router reads before it can place a search, from a store of a few cards. */
-async function syntheticStore(): Promise<Record<string, string>> {
+/** The four KV values a router reads before it can place a search, from a store of a few cards, in base64. */
+export async function syntheticStore(): Promise<Record<string, string>> {
 	const names = ["Lightning Bolt", "Counterspell", "Goblin Guide", "Llanowar Elves"];
 	const entries = names.flatMap((name, i) => [
 		{ key: scryfallIdKey(`00000000-0000-4000-8000-00000000000${i}`), partition: i },

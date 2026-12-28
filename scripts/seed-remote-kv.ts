@@ -50,7 +50,7 @@ import { cardNamesKey } from "../src/engine/card-names";
 import { kvBytesMetadata, replacedManifest, withPreviousBuiltAt } from "../src/engine/kv-retention";
 import { oracleTagsKey } from "../src/engine/oracle-tag-partitions";
 import { printedNamesKey } from "../src/engine/printed-names";
-import { publishRegressions, shrinkRefusal, tagAliasCounts } from "../src/engine/publish-gate";
+import { publishRegressions, shrinkRefusal } from "../src/engine/publish-gate";
 import {
 	ARCHIVE_FORMAT_VERSION,
 	CARRIED_MANIFEST_BLOCKS,
@@ -74,7 +74,7 @@ import { ORACLE_TAGS_FILE, oracleTagsFromBuildDir } from "./oracle-tags-build";
 import { PRINTED_NAMES_FILE, printedNamesFromBuildDir } from "./printed-names-build";
 import { kvName } from "./project-config";
 import { ROUTING_KEYS_FILE, routingFilterFromBuildDir } from "./routing-filter-build";
-import { TAG_ALIASES_FILE, tagAliasesFileFromBuildDir } from "./tag-aliases-build";
+import { describeTagAliases, tagAliasesFromBuildDir, withTagAliasesFile } from "./tag-aliases-build";
 import { wranglerArgv, wranglerFailure } from "./wrangler-cmd";
 
 const dir = process.argv.slice(2).find((a) => !a.startsWith("--"));
@@ -222,8 +222,7 @@ const routing = routingFilterFromBuildDir(dir, manifest);
 // REQUIRED where the filter is optional: a build without it answers every alias tag spelling with
 // nothing (see src/engine/tag-aliases.ts). The builder writes it beside every store, so absent means
 // a build dir this script should not publish.
-const aliasesPath = tagAliasesFileFromBuildDir(dir);
-const aliasesBytes = readFileSync(aliasesPath).byteLength;
+const aliases = await tagAliasesFromBuildDir(dir);
 const cardNames = cardNamesFromBuildDir(dir);
 const cardNamesStored = cardNames ? gzip(cardNames.raw) : null;
 const printedNames = printedNamesFromBuildDir(dir);
@@ -234,7 +233,7 @@ const builtAt = String(manifest.built_at);
 const incomingBytes =
 	chunksByPartition.reduce((n, pieces) => n + pieces.reduce((m, c) => m + c.length, 0), 0) +
 	(routing?.bytes.byteLength ?? 0) +
-	aliasesBytes +
+	aliases.bytes.byteLength +
 	(cardNamesStored?.byteLength ?? 0) +
 	(printedNamesStored?.byteLength ?? 0) +
 	(oracleTagsStored?.byteLength ?? 0);
@@ -300,16 +299,18 @@ if (routing) {
 }
 
 // The tag alias map, before the manifest for the same reason as the routing filter.
-await kv([
-	"key",
-	"put",
-	tagAliasesKey(manifest.format_version, String(manifest.built_at)),
-	"--path",
-	aliasesPath,
-	...sized(aliasesBytes),
-	"--remote",
-]);
-console.log(`  tag aliases uploaded from ${TAG_ALIASES_FILE}`);
+await withTagAliasesFile(aliases.bytes, (path) =>
+	kv([
+		"key",
+		"put",
+		tagAliasesKey(manifest.format_version, String(manifest.built_at)),
+		"--path",
+		path,
+		...sized(aliases.bytes.byteLength),
+		"--remote",
+	]),
+);
+console.log(`  tag aliases uploaded: ${describeTagAliases(aliases)}`);
 
 // n8: the card-names blob, before the manifest that names it — one more key of this build's family
 // (cardNamesKey, store:card-names-…), so retention keeps and retires it with the archives it
@@ -399,8 +400,7 @@ const replaced = replacedManifest(live.published, ARCHIVE_FORMAT_VERSION);
 // A deploy that would publish a store with fewer cards or tags than the live one fails here, with
 // the live manifest untouched. (Everything uploaded above is this build's own family, which the
 // next publish's retention retires.)
-const aliasCounts = tagAliasCounts(readFileSync(aliasesPath, "utf8"));
-if (aliasCounts) manifest.tag_alias_counts = aliasCounts;
+manifest.tag_alias_counts = { oracle: aliases.tables.oracle.size, art: aliases.tables.art.size };
 const shrunk = publishRegressions(manifest, replaced);
 if (shrunk.length > 0 && process.env.ALLOW_STORE_SHRINK !== "1") {
 	console.error(shrinkRefusal(manifest.store_key, shrunk));

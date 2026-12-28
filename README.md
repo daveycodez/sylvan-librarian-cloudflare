@@ -1136,11 +1136,20 @@ The complete list of intentional differences:
   much older, English-only, unpartitioned store; the 6,252,880-byte cost of the
   alias keys themselves is the part that still stands.) So the store keeps only
   canonical slugs and the parser folds the search term through the build's own
-  alias map — one ~70KB KV value per store build, `store:card-aliases-v<fmt>-
+  alias map — one KV value per store build, under 200KB, `store:card-aliases-v<fmt>-
   <built_at>.store:0`, published beside the archives by whichever publisher
   built them and held by an isolate from its first search that has a tag term, for
   the one build it read last (`src/engine/tag-aliases.ts`); a search without
-  one never reads it. Results
+  one never reads it. The value carries a sorted index of its spellings beside
+  the tables, so a fresh isolate searches a text instead of building dictionaries
+  of ~2,200 aliases (`src/engine/tag-alias-index.ts`). A publisher adds it only
+  after resolving every spelling through it, and seals it with a SHA-256; a
+  Worker that finds no index it knows, or a seal that does not hold, reads the
+  tables, and so does a Worker from before the index. On a real store's map the
+  value grows from 67KB to 168KB and a fresh isolate's first `otag:ramp` takes
+  32.2M instructions instead of 43.3M, 6.0 ms of local CPU instead of 7.3
+  (`scripts/bench-tag-aliases.ts`, local workerd, 2026-12-28; production is not
+  measured). Results
   are identical, because the alias key was never more than a duplicate: the
   builder attached alias `a` under exactly the condition it attached slug `s`.
   The map ships *with the store* rather than as committed code because the

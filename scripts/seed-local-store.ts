@@ -35,7 +35,7 @@ import { CARD_NAMES_FILE, cardNamesFromBuildDir } from "./card-names-build";
 import { ORACLE_TAGS_FILE, oracleTagsFromBuildDir } from "./oracle-tags-build";
 import { PRINTED_NAMES_FILE, printedNamesFromBuildDir } from "./printed-names-build";
 import { ROUTING_KEYS_FILE, routingFilterFromBuildDir } from "./routing-filter-build";
-import { TAG_ALIASES_FILE, tagAliasesFileFromBuildDir } from "./tag-aliases-build";
+import { describeTagAliases, tagAliasesFromBuildDir, withTagAliasesFile } from "./tag-aliases-build";
 import { wranglerArgv } from "./wrangler-cmd";
 
 /** Write one key into miniflare's local KV for the STORE_KV binding. */
@@ -155,8 +155,11 @@ if (routing) {
 }
 // The tag alias map, before the manifest and required (see seed-remote-kv.ts): dev resolves
 // `otag:reanimate-copy` through the same KV value production does, or not at all.
-await localKvPut(tagAliasesKey(manifest.format_version, String(manifest.built_at)), tagAliasesFileFromBuildDir(dir));
-console.log(`Tag aliases seeded from ${TAG_ALIASES_FILE}.`);
+const aliases = await tagAliasesFromBuildDir(dir);
+await withTagAliasesFile(aliases.bytes, (path) =>
+	localKvPut(tagAliasesKey(manifest.format_version, String(manifest.built_at)), path),
+);
+console.log(`Tag aliases seeded: ${describeTagAliases(aliases)}.`);
 // n8: the card-names blob, before the manifest, as seed-remote-kv.ts publishes it.
 const cardNames = cardNamesFromBuildDir(dir);
 if (cardNames) {
