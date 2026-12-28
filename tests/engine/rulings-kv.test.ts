@@ -218,7 +218,7 @@ describe("a bucket that is not a bucket", () => {
 		for (let n = 0; n < 50; n++) rows.push(ruling(uuidIn(0xe0, n), "2020-01-01", `ruling ${n} — “quoted”`));
 		const { bytes } = encodeRulingsBucket(rows);
 		const carried = new TextEncoder().encode(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
-		expect(carried).toEqual(bytes);
+		expect<Uint8Array>(carried).toEqual(bytes);
 		for (let n = 0; n < 50; n++) {
 			expect((rulingsOf(carried, uuidIn(0xe0, n)) as Record<string, unknown>[])[0]?.comment).toBe(
 				`ruling ${n} — “quoted”`,
