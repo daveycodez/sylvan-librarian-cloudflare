@@ -2048,7 +2048,10 @@ interface PeripheralCase {
 	 * that does not say why is indistinguishable from a bug someone got tired of.
 	 */
 	ledger?: string;
-	/** The same, for the `Cache-Control` header alone: any other difference in the case stays NEW. */
+	/**
+	 * The same, for one `Cache-Control` pair alone: Scryfall's 48 hours (IMAGE_TIER_CACHE_CONTROL)
+	 * against the card tier here (CARD_TIER_CACHE_CONTROL). Any other difference stays NEW.
+	 */
 	cacheLedger?: string;
 }
 
@@ -2083,6 +2086,10 @@ const FORMAT_ROUTES: [string, string, string][] = [
 	["setnum", "/cards/khm/1", "?"],
 	["setnumlang", "/cards/khm/1/ja", "?"],
 ];
+/** Scryfall's 48-hour tier, and this port's card tier (`CARDS_CACHE` in routes.ts). */
+const IMAGE_TIER_CACHE_CONTROL = "public, max-age=172800";
+const CARD_TIER_CACHE_CONTROL = "public, max-age=57600, stale-while-revalidate=86400";
+
 /**
  * `/cards/named` is the ONE route whose cache tier this port declines to copy: Scryfall sends 48
  * hours there and 16 everywhere else. See the README's deviations list and the block above
@@ -2107,14 +2114,17 @@ const SEARCH_IMAGE_TIER_LEDGER =
 	"ignored and a List of card objects comes back. This port ties the image tier to serving an image.";
 
 for (const [route, base, sep] of FORMAT_ROUTES) {
+	// An image redirect has Scryfall's 48 hours here too, so `named` is excused for its cards only,
+	// and `search`, which ignores the parameter, for `image` only.
 	const routeLedger = route === "named" ? NAMED_TIER_LEDGER : undefined;
+	const imageLedger = route === "search" ? SEARCH_IMAGE_TIER_LEDGER : undefined;
 	for (const format of ["json", "text", "csv", "image", "bogus", "CSV"]) {
 		addPeripheral(
 			`format-${route}-${format}`,
 			"formats",
 			`${base}${sep}format=${format}`,
 			[`format:${route}:${format}`],
-			{ cacheLedger: routeLedger ?? (format === "image" && route === "search" ? SEARCH_IMAGE_TIER_LEDGER : undefined) },
+			{ cacheLedger: format === "image" ? imageLedger : routeLedger },
 		);
 	}
 	addPeripheral(`format-${route}-pretty`, "formats", `${base}${sep}pretty=true`, [`pretty:${route}`], {
@@ -2129,17 +2139,11 @@ for (const format of ["json", "text", "csv", "image"])
 
 // image sub-parameters, including the two Scryfall falls back on rather than rejecting
 for (const version of ["small", "normal", "large", "png", "art_crop", "border_crop", "display", "jpeg", "bogus"])
-	addPeripheral(
-		`format-image-version-${version}`,
-		"formats",
-		`${NAMED}&format=image&version=${version}`,
-		[`image:version:${version}`],
-		{ cacheLedger: NAMED_TIER_LEDGER },
-	);
+	addPeripheral(`format-image-version-${version}`, "formats", `${NAMED}&format=image&version=${version}`, [
+		`image:version:${version}`,
+	]);
 for (const face of ["front", "back", "sideways"])
-	addPeripheral(`format-image-face-${face}`, "formats", `${NAMED}&format=image&face=${face}`, [`image:face:${face}`], {
-		cacheLedger: NAMED_TIER_LEDGER,
-	});
+	addPeripheral(`format-image-face-${face}`, "formats", `${NAMED}&format=image&face=${face}`, [`image:face:${face}`]);
 // A two-image layout, where `back` is a different picture rather than the same one.
 addPeripheral("format-image-dfc-back", "formats", "/cards/khm/1?format=image&face=back", ["image:face:dfc-back"]);
 // A card whose pictures are on its faces, and a two-faced card with one picture.
@@ -3346,7 +3350,12 @@ async function runPeripheralCase(c: PeripheralCase): Promise<void> {
 			});
 			continue;
 		}
-		if (header === "cache-control" && c.cacheLedger) {
+		if (
+			header === "cache-control" &&
+			c.cacheLedger &&
+			theirsValue === IMAGE_TIER_CACHE_CONTROL &&
+			oursValue === CARD_TIER_CACHE_CONTROL
+		) {
 			record({
 				classification: "LEDGERED",
 				label: c.group,
