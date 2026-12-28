@@ -80,13 +80,14 @@ describe("the cells that decide the design", () => {
 		expect(cells(CSV_TEST_ROWS.find((r) => r.mana_cost === null) as Row)[7]).toBe("");
 	});
 
-	test("an unscanned two-image printing links no image; a scanned one links its front face's", () => {
-		expect(cells(named("Art // Art"))[15]).toBe("");
+	test("a scanned two-image printing links its front face's image", () => {
 		expect(cells(named("Delver of Secrets // Insectile Aberration"))[15]).toMatch(/\/display\/front\/.*\.webp\?\d+$/);
 	});
 
-	test("an unscanned one-image printing links Scryfall's placeholder, not a derived URL", () => {
-		expect(cells(named("Unscanned"))[15]).toBe("https://cards.scryfall.io/soon.webp");
+	test("an unscanned printing links Scryfall's placeholder, with one image or two", () => {
+		for (const name of ["Unscanned", "Art // Art"]) {
+			expect(cells(named(name))[15]).toBe("https://cards.scryfall.io/soon.webp");
+		}
 	});
 
 	test("a foreign faced printing's link spells the printed name its faces carry", () => {
