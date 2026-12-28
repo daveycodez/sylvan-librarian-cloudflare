@@ -1042,7 +1042,7 @@ describe("GET /cards/named", () => {
 	});
 
 	// Every row below was read off api.scryfall.com on 2026-12-27: isd/51, dis/149, lea/161 and the
-	// unscanned art-series printing astx/66s.
+	// unscanned astx/66s (art series) and trk/91/it (one image).
 	test("format=image picks the face, the size and the refusal Scryfall does", async () => {
 		const id = "11bf83bb-c95b-4b4f-9a56-ce7a1816307a";
 		const faces = [{ name: "A" }, { name: "B" }];
@@ -1067,6 +1067,9 @@ describe("GET /cards/named", () => {
 			[{ layout: "normal" }, "&face=back", noBack],
 			[unscanned, "", noImage],
 			[unscanned, "&face=back", noImage],
+			[{ layout: "normal", image_status: "missing" }, "", noImage],
+			[{ layout: "normal", image_status: "missing" }, "&face=back", noImage],
+			[{ layout: "normal", image_status: "missing" }, "&version=png", noImage],
 		];
 		for (const [row, params, want] of cases) {
 			const engine = new FakeEngine();

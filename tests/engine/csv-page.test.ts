@@ -85,6 +85,10 @@ describe("the cells that decide the design", () => {
 		expect(cells(named("Delver of Secrets // Insectile Aberration"))[15]).toMatch(/\/display\/front\/.*\.webp\?\d+$/);
 	});
 
+	test("an unscanned one-image printing links Scryfall's placeholder, not a derived URL", () => {
+		expect(cells(named("Unscanned"))[15]).toBe("https://cards.scryfall.io/soon.webp");
+	});
+
 	test("a foreign faced printing's link spells the printed name its faces carry", () => {
 		expect(cells(named("Emeritus of Conflict // Lightning Bolt"))[16]).toContain(
 			"/es/em%C3%A9rita-del-conflicto-(emeritus-of-conflict-lightning-bolt)",

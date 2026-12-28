@@ -93,6 +93,8 @@ export const CSV_TEST_ROWS: Row[] = [
 		image_status: "missing",
 		card_faces: [face("Art", ""), face("Art", "")],
 	}),
+	// No scan of a one-image printing: the cell is Scryfall's placeholder.
+	row({ name: "Unscanned", image_status: "missing" }),
 	// A reversible card carries neither cmc nor type_line at top level.
 	row({
 		name: "Temple Garden // Temple Garden",

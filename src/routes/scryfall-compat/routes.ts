@@ -470,6 +470,11 @@ function renderCard(
 		// takes the image tier. Compared by value rather than by identity so a second `no-cache`
 		// caller cannot appear later and quietly get the wrong lifetime.
 		const imageCache = cache["Cache-Control"] === RANDOM_CACHE["Cache-Control"] ? cache : IMAGE_CACHE;
+		// No scan comes first, for either face: a one-image printing carries a derived image map even
+		// then, and its URLs are 404s (trk/91/it, front and back, measured 2026-12-27).
+		if (card.image_status === "missing") {
+			return scryfallJson(errorObject("validation_error", 422, NO_IMAGE_DETAILS), pretty, IMAGE_REFUSED_CACHE);
+		}
 		// `face=back` on a card that HAS no back is a 422, not a redirect to the front — measured
 		// 2026-08-16 on `/cards/khm/1?format=image&face=back` (Axgard Braggart, layout `normal`):
 		// `422 validation_error "This card does not have a second face"`, at a bare `public` tier.
