@@ -1557,12 +1557,14 @@ describe("the regex surface, alias by alias", () => {
 
 	/** `<alias>:/…/` spellings the policy DROPS, with the exact sentence Scryfall answers. */
 	const DROPPED: Record<string, [query: string, reason: string]> = {
-		// Outcome 3 — not Scryfall keywords, so the regex question never arises on either side.
-		subtype: ["subtype:/goblin/", "Unknown keyword \u201csubtype\u201d."],
-		subtypes: ["subtypes:/goblin/", "Unknown keyword \u201csubtypes\u201d."],
-		types: ["types:/creature/", "Unknown keyword \u201ctypes\u201d."],
+		// Outcome 3 — not Scryfall keywords. The regex value still picks the sentence (measured
+		// 2026-12-27): `Unknown regular expression keyword`, where `subtype:goblin` is `Unknown keyword` — but never
+		// for a keyword with an underscore.
+		subtype: ["subtype:/goblin/", "Unknown regular expression keyword \u201csubtype\u201d."],
+		subtypes: ["subtypes:/goblin/", "Unknown regular expression keyword \u201csubtypes\u201d."],
+		types: ["types:/creature/", "Unknown regular expression keyword \u201ctypes\u201d."],
 		color_identity: ["color_identity:/w/", "Unknown keyword \u201ccolor_identity\u201d."],
-		coloridentity: ["coloridentity:/w/", "Unknown keyword \u201ccoloridentity\u201d."],
+		coloridentity: ["coloridentity:/w/", "Unknown regular expression keyword \u201ccoloridentity\u201d."],
 		oracle_tags: ["oracle_tags:/draw/", "Unknown keyword \u201coracle_tags\u201d."],
 		art_tags: ["art_tags:/dragon/", "Unknown keyword \u201cart_tags\u201d."],
 		// Outcome 4, the FAILURE half — the delimiters are stripped before the value is judged, so

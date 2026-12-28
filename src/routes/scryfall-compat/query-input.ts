@@ -1,3 +1,5 @@
+import { foldTypographicQuotes } from "../../parser/tokenizer";
+
 /** Scryfall's query prefix limit, measured against the public API on 2026-09-27. */
 export const MAX_SCRYFALL_QUERY_CHARACTERS = 1024;
 
@@ -11,6 +13,17 @@ export function truncateScryfallQuery(query: string | undefined): string | undef
 		end += character.length;
 	}
 	return query.slice(0, end);
+}
+
+/**
+ * The query as Scryfall reads it: cut to its limit, curly quotes straight, an en dash as an em dash
+ * and U+2011 as a hyphen. Measured 2026-12-27: `o:"–"` is `o:"—"`'s 3,581, and `next_page` and the
+ * ignored-term warnings spell the folded form. U+2010, U+2012, U+2015, U+2212 and the wide dashes
+ * stay as typed.
+ */
+export function scryfallQueryText(query: string | undefined): string | undefined {
+	const text = truncateScryfallQuery(query);
+	return text === undefined ? undefined : foldTypographicQuotes(text).replaceAll("–", "—").replaceAll("\u2011", "-");
 }
 
 /**

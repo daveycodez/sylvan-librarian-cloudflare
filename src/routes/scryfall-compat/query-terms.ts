@@ -1789,6 +1789,18 @@ function isRegexLiteral(raw: string): boolean {
 }
 
 /**
+ * The sentence for a keyword Scryfall does not have. A `/…/` value makes it the regular-expression
+ * one, minus sign included: `subtype:/^gob/`, `-subtype:/^gob/`, `unknownword=/a/`, `unknownword://`
+ * and `unique=/a/` all answer that way (measured 2026-12-27). A quoted `"/a/"` is no regex, and a
+ * keyword with an underscore never gets that sentence: `color_identity:/w/`, `art_tags:/dragon/`
+ * and `cube_x:/a/` are plain `Unknown keyword` where `coloridentity:/w/` is not.
+ */
+function unknownKeywordReason(negated: boolean, keyword: string, rawValue: string): string {
+	const kind = isRegexLiteral(rawValue) && !keyword.includes("_") ? "regular expression keyword" : "keyword";
+	return `Unknown ${kind} “${negated ? "-" : ""}${keyword}”.`;
+}
+
+/**
  * The `Unknown regular expression keyword` sentence, or null when the term is fine.
  *
  * Two shapes reach here and only one of them is Scryfall's business. A PLAIN-LITERAL pattern on a
@@ -4356,11 +4368,11 @@ function classifyLeaf(term: string, context: TermPolicyContext = {}): LeafVerdic
 	// `as` is the rule just below and for this parser's directive names has to be said here.
 	if (isDisplayKeyword(keyword)) {
 		if (op === ":") return classifyDisplayOption(keyword, rawValue);
-		return { keep: false, reason: `Unknown keyword \u201c${negated ? "-" : ""}${keyword}\u201d.` };
+		return { keep: false, reason: unknownKeywordReason(negated, keyword, rawValue) };
 	}
 
 	if (NOT_SCRYFALL_KEYWORDS.has(keyword) || (!KNOWN_KEYWORDS.has(keyword) && !SCRYFALL_ONLY_KEYWORDS.has(keyword))) {
-		return { keep: false, reason: `Unknown keyword “${negated ? "-" : ""}${keyword}”.` };
+		return { keep: false, reason: unknownKeywordReason(negated, keyword, rawValue) };
 	}
 
 	// `new:` — see NEW_KEYWORDS. Before the regex rule below, whose sentence carries no minus where
@@ -4393,9 +4405,8 @@ function classifyLeaf(term: string, context: TermPolicyContext = {}): LeafVerdic
 		return { keep: true, text: groupTerm(negated, groupValue, groups), include: ["extras"] };
 	}
 
-	// AFTER the unknown-keyword rule, because Scryfall orders them that way: `types:/creature/`
-	// and `subtype:/goblin/` come back `Unknown keyword`, not `Unknown regular expression
-	// keyword`, since neither spelling is a Scryfall keyword at all. See regexKeywordReason.
+	// AFTER the unknown-keyword rule, whose regex sentence carries the minus where this one's does
+	// not. See unknownKeywordReason and regexKeywordReason.
 	const regexReasonForKeyword = regexKeywordReason(keyword, rawValue);
 	if (regexReasonForKeyword !== null) return { keep: false, reason: regexReasonForKeyword };
 

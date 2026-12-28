@@ -74,7 +74,7 @@ import {
 	type ScryfallError,
 	toScryfallCard,
 } from "./objects";
-import { truncateScryfallQuery } from "./query-input";
+import { scryfallQueryText } from "./query-input";
 import { queryShape } from "./query-shape";
 import {
 	exceedsScryfallRegexBudget,
@@ -559,7 +559,7 @@ export async function cardsSearchHandler(
 	params: Record<string, string>,
 ): Promise<Response> {
 	const pretty = asBool(params.pretty);
-	const q = truncateScryfallQuery(params.q);
+	const q = scryfallQueryText(params.q);
 	if (!q?.trim()) return scryfallJson(badRequestError(EMPTY_QUERY_DETAILS, null), pretty, CARDS_CACHE);
 
 	const page = scryfallPage(params.page);
@@ -1161,7 +1161,7 @@ export async function cardsRandomHandler(
 	const format = (params.format ?? "json").toLowerCase();
 	const engine = await ctx.getEngine();
 	const baseUrl = apiBaseUrl(ctx);
-	const q = truncateScryfallQuery(params.q);
+	const q = scryfallQueryText(params.q);
 
 	let filterTreeJson = TRUE_TREE;
 	let tagTerms: ReturnType<ResolvedTags["forEngine"]> = {};

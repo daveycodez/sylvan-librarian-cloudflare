@@ -337,6 +337,26 @@ describe("GET /cards/search", () => {
 		expect(next.searchParams.get("order")).toBe("name");
 	});
 
+	test("next_page spells q as Scryfall does", async () => {
+		// Each read off api.scryfall.com on 2026-12-27.
+		const cases: [string, string][] = [
+			["o:“draw”", "o%3A%22draw%22"],
+			["o:“it’s”", "o%3A%22it%27s%22"],
+			['o:"–"', "o%3A%22%E2%80%94%22"],
+			['o:"\u2011"', "o%3A%22-%22"],
+			['o:"„x"', "o%3A%22%E2%80%9Ex%22"],
+			["o:/(a|b)~.*!/", "o%3A%2F%28a%7Cb%29~.%2A%21%2F"],
+			['o:"%7E"', "o%3A%22%257e%22"],
+		];
+		for (const [q, want] of cases) {
+			const engine = new FakeEngine();
+			engine.totalCards = 1000;
+			const body = await json(await testDispatch(makeCtx({ engine }), `/cards/search?q=${encodeURIComponent(q)}`));
+			const got = /[?&]q=([^&]*)/.exec(body.next_page as string)?.[1];
+			expect([q, got]).toEqual([q, want]);
+		}
+	});
+
 	test("next_page omits dir when it resolves to auto, and spells it out when it does not", async () => {
 		// The ONE parameter Scryfall leaves out of next_page. Verified live 2026-08-16:
 		// `?dir=asc` echoes `dir=asc`; `?dir=auto` and an absent `dir` both echo no `dir` at all.
