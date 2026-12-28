@@ -36,37 +36,40 @@ pub(crate) const CARD_BACK_ID: &str = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 
 /// Image size -> file extension, in Scryfall's own order.
 ///
-/// ELEVEN, not the six this file shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
-/// `display`, `art`, `crop` — and every card object it serves carries all eleven; a six-key
-/// `image_uris` differed from Scryfall on every card object emitted.
+/// The seven keys Scryfall keeps in its October 2026 image change ("New WebP images + JPEG
+/// Deprecations", scryfall.com/blog 237): `small`, `large`, `border_crop` and `art_crop` are gone,
+/// `normal` is `jpeg` (the same `/normal/….jpg` file), and `png` stays available but may not be
+/// hotlinked. The order is api.scryfall.com's with the five taken out (2026-12-27).
 ///
-/// Unconditional, and measured that way: across all 540,484 printings in the 2026-08-16 all_cards
-/// bulk, `image_uris` is either wholly ABSENT (8,444 cards, 7,641 faces — the layouts whose picture
-/// lives on the other level) or carries exactly these eleven keys in exactly this order. No card,
-/// face, layout or `image_status` carries a partial set, so there is no per-key conditionality to
-/// round-trip the way `printed_*` has.
+/// Unconditional: across all 540,484 printings in the 2026-08-16 all_cards bulk, `image_uris` is
+/// either wholly ABSENT (8,444 cards, 7,641 faces, the layouts whose picture lives on the other
+/// level) or carries every key in one order, so there is no per-key conditionality to round-trip.
 ///
-/// Derived, not stored: the same scan confirms all eleven URLs are the same pure function of the id
-/// and the face on every one of the 548,604 objects that has them — `art_crop` and `art` are
-/// different sizes of one path, not a stored pair. These five cost zero archive bytes, which is why
-/// they are a table and not a column.
+/// Derived, not stored: every URL is the same pure function of the id and the face on all 548,604
+/// objects that have them, so a key costs zero archive bytes and this is a table, not a column.
 ///
-/// NOT the `version=` vocabulary of `format=image`, which stays six: measured against
-/// api.scryfall.com, `version=thumb` redirects to the LARGE jpg, the same fallback `version=bogus`
-/// gets, and the same for grid/display/art/crop.
-const IMAGE_EXTENSIONS: [(&str, &str); 11] = [
-    ("small", "jpg"),
-    ("normal", "jpg"),
-    ("large", "jpg"),
+/// The one exception is to the VALUES: a one-image printing with no scan (`image_status: "missing"`)
+/// serves MISSING_IMAGE_URI for every key.
+///
+/// Each key is also a `version=` value of `format=image`; any other value means `display`.
+const IMAGE_EXTENSIONS: [(&str, &str); 7] = [
     ("png", "png"),
-    ("art_crop", "jpg"),
-    ("border_crop", "jpg"),
     ("thumb", "webp"),
     ("grid", "webp"),
     ("display", "webp"),
     ("art", "webp"),
     ("crop", "webp"),
+    ("jpeg", "jpg"),
 ];
+
+/// Scryfall's placeholder for a printing it has no scan of, bare of any cache-buster (trk/91/it,
+/// measured 2026-12-27; the 2026-08-16 bulk had errors.scryfall.com/soon.jpg).
+const MISSING_IMAGE_URI: &str = "https://cards.scryfall.io/soon.webp";
+
+/// The directory a size's files live in: its own name, except `jpeg`, which is `normal`'s file.
+fn image_directory(size: &str) -> &str {
+    if size == "jpeg" { "normal" } else { size }
+}
 
 // ─── row accessors, mirroring the port's str/num/bool/list ───────────────────
 //
@@ -420,10 +423,22 @@ fn write_image_uris(out: &mut Vec<u8>, scryfall_id: &str, updated_at: Option<u64
     let mut first_key = true;
     for (size, ext) in IMAGE_EXTENSIONS {
         write_key(out, &mut first_key, size);
+        let directory = image_directory(size);
         write_json_str(
             out,
-            &format!("https://cards.scryfall.io/{size}/{face}/{first}/{second}/{scryfall_id}.{ext}{suffix}"),
+            &format!("https://cards.scryfall.io/{directory}/{face}/{first}/{second}/{scryfall_id}.{ext}{suffix}"),
         );
+    }
+    out.push(b'}');
+}
+
+/// Every image key, each the placeholder.
+fn write_missing_image_uris(out: &mut Vec<u8>) {
+    out.push(b'{');
+    let mut first_key = true;
+    for (size, _) in IMAGE_EXTENSIONS {
+        write_key(out, &mut first_key, size);
+        write_json_str(out, MISSING_IMAGE_URI);
     }
     out.push(b'}');
 }
@@ -450,6 +465,25 @@ fn write_prices(out: &mut Vec<u8>, row: &Map<String, Value>) {
     out.push(b'}');
 }
 
+/// The translated printings whose Gatherer link says `printed=false` all the same, as inclusive
+/// multiverse id ranges: every exception in the 2026-08-16 all_cards bulk (32 of ~540k printings:
+/// neo 293-302 ja, snc 451-460, sld 63-67 ja, dd2 1★ and 34★ ja, and five ancient-language promos),
+/// each still so on api.scryfall.com 2026-12-27. `GATHERER_UNPRINTED_IDS` in objects.ts is the
+/// same list.
+const GATHERER_UNPRINTED_IDS: [(u64, u64); 7] = [
+    (97052, 97052),
+    (97061, 97064),
+    (227445, 227445),
+    (227476, 227476),
+    (485276, 485280),
+    (553570, 553579),
+    (558107, 558116),
+];
+
+fn gatherer_unprinted(id: u64) -> bool {
+    GATHERER_UNPRINTED_IDS.iter().any(|&(first, last)| (first..=last).contains(&id))
+}
+
 /// `related_uris`, pointing at the destinations directly rather than through Scryfall's affiliate
 /// wrapper — emitting the wrapper from this host would route another service's revenue to them.
 ///
@@ -460,8 +494,7 @@ fn write_prices(out: &mut Vec<u8>, row: &Map<String, Value>) {
 /// measured on api.scryfall.com 2026-09-26, every `lang:ph` and `lang:qya` printing that links to
 /// Gatherer at all says `printed=false` (19 and 3 of them) — the glyph languages have no Gatherer
 /// translation, the same reason `SLUG_PRINTED_IGNORED` keeps their printed names out of the slug.
-/// What is left (dd2's two ja printings) lives on Scryfall's side of the wire and is not derivable
-/// from the row, so it stays a known limit.
+/// The other 32 are GATHERER_UNPRINTED_IDS: nothing on the row predicts them, so they are a list.
 ///
 /// `edhrec` takes `search_name`, which is the front face's on most multi-face layouts — see
 /// JOINED_SEARCH_LAYOUTS. The two tcgplayer searches take the joined name on every layout.
@@ -481,7 +514,8 @@ fn write_related_uris(
     out.push(b'{');
     let mut first = true;
     if let Some(id) = multiverse_first {
-        let printed = if matches!(lang, "en" | "ph" | "qya") { "false" } else { "true" };
+        let unprinted = matches!(lang, "en" | "ph" | "qya") || gatherer_unprinted(id);
+        let printed = if unprinted { "false" } else { "true" };
         write_key(out, &mut first, "gatherer");
         write_json_str(
             out,
@@ -920,9 +954,14 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
     // has one picture and one printed cost, so Scryfall sends both at top level for
     // split/flip/adventure/prepare — and neither for transform/modal_dfc, where each face has its
     // own.
+    let scanned = str_of(row, "image_status") != Some("missing");
     if faces.is_none() || !two_image {
         write_key(out, &mut first, "image_uris");
-        write_image_uris(out, scryfall_id, image_updated_at, "front");
+        if scanned {
+            write_image_uris(out, scryfall_id, image_updated_at, "front");
+        } else {
+            write_missing_image_uris(out);
+        }
     }
     match faces {
         // The faces' costs, joined — see `joined_mana_cost`.
@@ -994,7 +1033,7 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
         // one an art-series card, astx/66s, amh2/65s — both re-checked live 2026-09-26) omit
         // `image_uris` on every face, and no other two-image printing omits them anywhere. The
         // one-image and single-faced "missing" printings (22 there) still send a top-level set.
-        let face_images = two_image && str_of(row, "image_status") != Some("missing");
+        let face_images = two_image && scanned;
         write_faces(
             out,
             faces,
@@ -1021,6 +1060,9 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
     // card, and the engine stores them in the same is-tag set everything else uses.
     write_bool(out, &mut first, "reserved", is_tag("reserved"));
     write_bool(out, &mut first, "game_changer", is_tag("gamechanger"));
+    if let Some(v) = extra("game_changer_category") {
+        write_value(out, &mut first, "game_changer_category", v);
+    }
     // Deprecated by `finishes`, and still on every object api.scryfall.com serves.
     write_bool(out, &mut first, "foil", bool_of(row, "foil"));
     write_bool(out, &mut first, "nonfoil", bool_of(row, "nonfoil"));
@@ -1116,18 +1158,15 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
     write_key(out, &mut first, "related_uris");
     let multiverse_first = list_of(row, "multiverse_ids").and_then(|ids| ids.first()).and_then(Value::as_u64);
     write_related_uris(out, name, search_name, multiverse_first, lang, content_warning);
-    // A printing NO MARKETPLACE SELLS omits the key rather than carrying three dead links, and
-    // the rule is the marketplaces rather than `digital` — measured 2026-08-16: prm/80925
-    // (games ["mtgo"], digital true) HAS purchase_uris, ymid/59 and khm/A-198 (games ["arena"],
-    // digital true) do not. tcgplayer and cardmarket sell cardboard, cardhoarder sells MTGO, and
-    // nothing sells Arena. An ABSENT or empty `games` emits: the omission is a positive statement
-    // ("this printing is sold nowhere"), and a row that never carried the column has made no such
-    // statement. A `content_warning` printing is sold nowhere either, as far as Scryfall's links
-    // go — see `write_related_uris`.
+    // An ARENA-ONLY printing omits the key rather than carrying three dead links: tcgplayer and
+    // cardmarket sell cardboard, cardhoarder sells MTGO, and nothing sells Arena. That is the whole
+    // rule, not "some marketplace sells it": over the 2026-08-16 default_cards bulk, all 3,675
+    // printings whose `games` is ["arena"] lack purchase_uris, and every other printing without a
+    // `content_warning` has it, the 12 ["astral"] and 10 ["sega"] ones included. An absent or empty
+    // `games` emits. A `content_warning` printing is sold nowhere either, as far as Scryfall's
+    // links go; see `write_related_uris`.
     let sold = !content_warning
-        && list_of(row, "games").is_none_or(|gs| {
-            gs.is_empty() || gs.iter().any(|g| matches!(g.as_str(), Some("paper") | Some("mtgo")))
-        });
+        && list_of(row, "games").is_none_or(|gs| gs.is_empty() || gs.iter().any(|g| g.as_str() != Some("arena")));
     if sold {
         write_key(out, &mut first, "purchase_uris");
         write_purchase_uris(out, row, search_name);
@@ -1261,7 +1300,7 @@ mod tests {
         let single = build(base.clone());
         assert_eq!(single["mana_cost"], "{U}");
         assert!(single.get("card_faces").is_none());
-        assert!(single["image_uris"]["small"].as_str().unwrap().contains("/front/"));
+        assert!(single["image_uris"]["grid"].as_str().unwrap().contains("/front/"));
 
         // A TWO-IMAGE layout: each face owns its picture, and the card carries neither the
         // picture nor the values that ride with it.
@@ -1312,33 +1351,29 @@ mod tests {
         assert!(faces[0].get("colors").is_none(), "...and no colours of their own");
     }
 
-    /// All ELEVEN sizes, in Scryfall's order, with the webp five spelled out.
+    /// All SEVEN sizes, in Scryfall's order, with the webp five and `jpeg`'s directory spelled out.
     ///
     /// A key-SET test, not a URL-shape one: the six-key version of this table was wrong on every
     /// card object for as long as it shipped, and neither parity harness could see it because both
     /// reduce `image_uris` before comparing. Pinned to the bytes, so a size added in the middle of
     /// the table fails here rather than reordering every card object silently.
     #[test]
-    fn image_uris_carries_scryfalls_eleven_sizes_in_scryfalls_order() {
-        const EXPECTED: [(&str, &str); 11] = [
-            ("small", "jpg"),
-            ("normal", "jpg"),
-            ("large", "jpg"),
-            ("png", "png"),
-            ("art_crop", "jpg"),
-            ("border_crop", "jpg"),
-            ("thumb", "webp"),
-            ("grid", "webp"),
-            ("display", "webp"),
-            ("art", "webp"),
-            ("crop", "webp"),
+    fn image_uris_carries_scryfalls_seven_sizes_in_scryfalls_order() {
+        const EXPECTED: [(&str, &str, &str); 7] = [
+            ("png", "png", "png"),
+            ("thumb", "thumb", "webp"),
+            ("grid", "grid", "webp"),
+            ("display", "display", "webp"),
+            ("art", "art", "webp"),
+            ("crop", "crop", "webp"),
+            ("jpeg", "normal", "jpg"),
         ];
         let id = "cd000000-0000-0000-0000-000000000002";
         let expected = |face: &str, suffix: &str| {
             let body = EXPECTED
                 .iter()
-                .map(|(size, ext)| {
-                    format!(r#""{size}":"https://cards.scryfall.io/{size}/{face}/c/d/{id}.{ext}{suffix}""#)
+                .map(|(size, directory, ext)| {
+                    format!(r#""{size}":"https://cards.scryfall.io/{directory}/{face}/c/d/{id}.{ext}{suffix}""#)
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -1350,7 +1385,7 @@ mod tests {
         write_image_uris(&mut out, id, Some(1_783_903_008), "front");
         assert_eq!(String::from_utf8(out).expect("utf-8"), expected("front", "?1783903008"));
 
-        // Per-face, back half, no cache-buster — the same eleven keys either way.
+        // Per-face, back half, no cache-buster — the same seven keys either way.
         let mut out = Vec::new();
         write_image_uris(&mut out, id, None, "back");
         assert_eq!(String::from_utf8(out).expect("utf-8"), expected("back", ""));
@@ -1448,7 +1483,7 @@ mod tests {
             assert!(face.get("image_uris").is_none(), "{face}");
         }
         let scanned = art("highres_scan");
-        assert!(scanned["card_faces"][1]["image_uris"]["small"].as_str().is_some_and(|u| u.contains("/back/")));
+        assert!(scanned["card_faces"][1]["image_uris"]["grid"].as_str().is_some_and(|u| u.contains("/back/")));
     }
 
     /// EDHREC files most multi-face cards under the FRONT face and split-likes under both halves.

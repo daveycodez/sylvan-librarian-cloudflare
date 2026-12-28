@@ -74,7 +74,7 @@ import {
 	type ScryfallError,
 	toScryfallCard,
 } from "./objects";
-import { truncateScryfallQuery } from "./query-input";
+import { scryfallQueryText } from "./query-input";
 import { queryShape } from "./query-shape";
 import {
 	exceedsScryfallRegexBudget,
@@ -373,9 +373,12 @@ const IMAGE_CACHE: Record<string, string> = { "Cache-Control": "public, max-age=
  * Scryfall's answers, and the point of this surface is that its answers are the same answers.
  */
 const PATH_MISS_CACHE: Record<string, string> = { "Cache-Control": "max-age=57600" };
-/** Scryfall's wording and tier for `face=back` on a one-faced card: a bare `public`, no max-age. */
+/** Scryfall's wording for `face=back` on a card with one picture. */
 const NO_SECOND_FACE_DETAILS = "This card does not have a second face";
-const SECOND_FACE_CACHE: Record<string, string> = { "Cache-Control": "public" };
+/** Scryfall's wording for `format=image` on a printing it has no scan of (measured 2026-12-27). */
+const NO_IMAGE_DETAILS = "This card does not have an image available on Scryfall yet";
+/** The tier of both refusals: a bare `public`, no max-age. */
+const IMAGE_REFUSED_CACHE: Record<string, string> = { "Cache-Control": "public" };
 const COLLECTION_CACHE: Record<string, string> = { "Cache-Control": "max-age=0, private, must-revalidate" };
 /**
  * A collection request Scryfall REFUSED: `no-cache`, not the route's own tier.
@@ -467,18 +470,25 @@ function renderCard(
 		// takes the image tier. Compared by value rather than by identity so a second `no-cache`
 		// caller cannot appear later and quietly get the wrong lifetime.
 		const imageCache = cache["Cache-Control"] === RANDOM_CACHE["Cache-Control"] ? cache : IMAGE_CACHE;
+		// No scan comes first, for either face: a one-image printing carries an image map even then,
+		// and Scryfall refuses rather than redirect to its placeholder (trk/91/it, measured 2026-12-27).
+		if (card.image_status === "missing") {
+			return scryfallJson(errorObject("validation_error", 422, NO_IMAGE_DETAILS), pretty, IMAGE_REFUSED_CACHE);
+		}
 		// `face=back` on a card that HAS no back is a 422, not a redirect to the front — measured
 		// 2026-08-16 on `/cards/khm/1?format=image&face=back` (Axgard Braggart, layout `normal`):
 		// `422 validation_error "This card does not have a second face"`, at a bare `public` tier.
 		// That is the opposite of an unrecognized face value, which silently means the front
 		// (`&face=sideways` 302s to the front image), so the two cannot share a branch: `back` is a
 		// request Scryfall understands and cannot satisfy, `sideways` is one it does not understand.
-		if (face === "back" && !Array.isArray(card.card_faces)) {
-			return scryfallJson(errorObject("validation_error", 422, NO_SECOND_FACE_DETAILS), pretty, SECOND_FACE_CACHE);
+		// "No back" means one PICTURE, not one face: a split, flip or adventure card is refused the
+		// same way (dis/149, chk/153, clb/781, measured 2026-12-27), and its picture is the card's own.
+		if (face === "back" && card.image_uris !== undefined) {
+			return scryfallJson(errorObject("validation_error", 422, NO_SECOND_FACE_DETAILS), pretty, IMAGE_REFUSED_CACHE);
 		}
 		const location = imageUri(card, version, face);
 		if (!location) {
-			return scryfallJson(notFoundError("No image is available for this card in that version."), pretty, imageCache);
+			return scryfallJson(errorObject("validation_error", 422, NO_IMAGE_DETAILS), pretty, IMAGE_REFUSED_CACHE);
 		}
 		// The redirect carries the tier too: the Location is a pure function of the card's id, so
 		// an uncached 302 would be a Worker invocation per image load. `text/html` on a bodyless
@@ -549,7 +559,7 @@ export async function cardsSearchHandler(
 	params: Record<string, string>,
 ): Promise<Response> {
 	const pretty = asBool(params.pretty);
-	const q = truncateScryfallQuery(params.q);
+	const q = scryfallQueryText(params.q);
 	if (!q?.trim()) return scryfallJson(badRequestError(EMPTY_QUERY_DETAILS, null), pretty, CARDS_CACHE);
 
 	const page = scryfallPage(params.page);
@@ -1151,7 +1161,7 @@ export async function cardsRandomHandler(
 	const format = (params.format ?? "json").toLowerCase();
 	const engine = await ctx.getEngine();
 	const baseUrl = apiBaseUrl(ctx);
-	const q = truncateScryfallQuery(params.q);
+	const q = scryfallQueryText(params.q);
 
 	let filterTreeJson = TRUE_TREE;
 	let tagTerms: ReturnType<ResolvedTags["forEngine"]> = {};

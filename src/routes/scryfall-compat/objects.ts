@@ -19,17 +19,10 @@
 export type EngineRow = Record<string, unknown>;
 
 /**
- * The `version` vocabulary of `format=image` — SIX names, not the eleven `image_uris` carries.
- *
- * The two lists used to be the same list, and are not any more: Scryfall's `image_uris` gained five
- * webp sizes (see IMAGE_EXTENSIONS) that `version=` does not accept. Measured against
- * api.scryfall.com on 2026-08-16 — `?format=image&version=thumb` redirects to the LARGE jpg, byte
- * for byte the same fallback `version=bogus` gets, and the same for grid/display/art/crop. So these
- * five are emitted as URLs and refused as parameters, and widening this tuple to match the other
- * would silently change five 302 targets.
+ * What `format=image` serves for no `version`, or for one that is not a key of the card's
+ * `image_uris` (measured against api.scryfall.com 2026-12-27).
  */
-export const IMAGE_VERSIONS = ["small", "normal", "large", "png", "art_crop", "border_crop"] as const;
-export const DEFAULT_IMAGE_VERSION = "large";
+export const DEFAULT_IMAGE_VERSION = "display";
 
 /**
  * Scryfall pages every card list at 175, and clients page by following `next_page` rather than by
@@ -57,42 +50,48 @@ export const CARD_BACK_ID = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 /**
  * The file extension each `image_uris` size is served as, in Scryfall's own key order.
  *
- * ELEVEN, not the six this port shipped with. Scryfall added five webp sizes — `thumb`, `grid`,
- * `display`, `art`, `crop` — and every card object it serves carries all eleven; a six-key
- * `image_uris` differed from Scryfall on every card object this mirror has ever emitted.
+ * The seven keys Scryfall keeps in its October 2026 image change ("New WebP images + JPEG
+ * Deprecations", scryfall.com/blog 237): `small`, `large`, `border_crop` and `art_crop` are gone,
+ * `normal` is `jpeg` (the same `/normal/….jpg` file), and `png` stays available but may not be
+ * hotlinked. The order is api.scryfall.com's with the five taken out (2026-12-27).
  *
- * Unconditional, and measured that way: across all 540,484 printings in the 2026-08-16 all_cards
- * bulk, `image_uris` is either wholly ABSENT (8,444 cards, 7,641 faces — the layouts whose picture
- * lives on the other level) or carries exactly these eleven keys in exactly this order. Not one
- * card, face, layout or `image_status` carries a partial set, so there is no per-key conditionality
- * to round-trip the way `printed_*` has.
+ * Unconditional and derived, both measured over the 2026-08-16 all_cards bulk: `image_uris` is
+ * either wholly absent (the layouts whose picture lives on the other level) or carries every key,
+ * and every URL is the same pure function of the id and the face. So this is a table, not a column.
  *
- * Derived, not stored: the same scan confirms all eleven URLs are the same pure function of the id
- * and the face on every one of the 548,604 objects that has them — `art_crop` and `art` are
- * different sizes of the same path, not a stored pair. Adding them costs zero archive bytes, which
- * is why this is a table and not a column.
- *
- * The one exception is not an exception to the KEY set: 29 `image_status: "missing"` printings serve
- * `https://errors.scryfall.com/soon.jpg` for all eleven values. That placeholder is a pre-existing
- * divergence of this mirror's derived URLs (it predates these five keys and applies equally to the
- * original six), not something the extra sizes introduce.
+ * The one exception is to the VALUES, not the key set: a one-image printing with no scan
+ * (`image_status: "missing"`) serves MISSING_IMAGE_URI for every key.
  */
 const IMAGE_EXTENSIONS: Record<string, string> = {
-	small: "jpg",
-	normal: "jpg",
-	large: "jpg",
 	png: "png",
-	art_crop: "jpg",
-	border_crop: "jpg",
 	thumb: "webp",
 	grid: "webp",
 	display: "webp",
 	art: "webp",
 	crop: "webp",
+	jpeg: "jpg",
 };
 
-/** The same table pre-entried, because imageUris() walks it once per card and once per face. */
-const IMAGE_EXTENSION_ENTRIES: readonly (readonly [string, string])[] = Object.entries(IMAGE_EXTENSIONS);
+/**
+ * The same table pre-entried as [size, directory, extension], because imageUris() walks it once per
+ * card and once per face. A size's directory is its own name, except `jpeg`, which is `normal`'s file.
+ */
+const IMAGE_EXTENSION_ENTRIES: readonly (readonly [string, string, string])[] = Object.entries(IMAGE_EXTENSIONS).map(
+	([size, ext]) => [size, size === "jpeg" ? "normal" : size, ext] as const,
+);
+
+/**
+ * Scryfall's placeholder for a printing it has no scan of, bare of any cache-buster (trk/91/it,
+ * measured 2026-12-27; the 2026-08-16 bulk had errors.scryfall.com/soon.jpg).
+ */
+export const MISSING_IMAGE_URI = "https://cards.scryfall.io/soon.webp";
+
+/** Every image key, each the placeholder. */
+function missingImageUris(): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [size] of IMAGE_EXTENSION_ENTRIES) out[size] = MISSING_IMAGE_URI;
+	return out;
+}
 
 /**
  * Every field the engine must return for a card object to be assembled. Passed as `fields=` on
@@ -103,14 +102,15 @@ const IMAGE_EXTENSION_ENTRIES: readonly (readonly [string, string])[] = Object.e
  * no `frame` at all — see the FIELD_TABLE note in card_engine's lib.rs.
  */
 /**
- * Whether SOME marketplace sells this printing — the condition `purchase_uris` is emitted under.
+ * Whether the printing carries `purchase_uris`: every one does but those whose only game is Arena.
  *
- * `paper` covers tcgplayer and cardmarket, `mtgo` covers cardhoarder, and nothing sells Arena.
- * An absent `games` list emits, because the omission is a positive claim about the printing.
+ * Over the 2026-08-16 default_cards bulk, all 3,675 `["arena"]` printings lack the key and every
+ * other printing without a `content_warning` has it, the `["astral"]` and `["sega"]` ones included.
+ * An absent `games` list emits.
  */
 function soldSomewhere(row: EngineRow): boolean {
 	const games = list(row, "games");
-	return games.length === 0 || games.some((g) => g === "paper" || g === "mtgo");
+	return games.length === 0 || games.some((g) => g !== "arena");
 }
 
 export const CARD_OBJECT_FIELDS: readonly string[] = [
@@ -189,11 +189,12 @@ export const CARD_OBJECT_FIELDS: readonly string[] = [
 	"all_parts",
 	"produced_mana",
 	"color_indicator",
-	// The x27 residue: `artist_ids` off the collection vocab, and the six rare keys a printing's
+	// The x27 residue: `artist_ids` off the collection vocab, and the seven rare keys a printing's
 	// `extras_id` string holds (see core_api.rs's PRINTING_EXTRA_KEYS). Engine-only names — none
 	// is in /search's RESULT_FIELD_NAMES, so upstream's `fields=` surface does not change.
 	"artist_ids",
 	"resource_id",
+	"game_changer_category",
 	"variation_of",
 	"attraction_lights",
 	"card_back_id",
@@ -443,10 +444,10 @@ export function imageUris(
 	const [first, second] = [scryfallId[0], scryfallId[1]];
 	const out: Record<string, string> = {};
 	// IMAGE_EXTENSION_ENTRIES, not Object.entries(IMAGE_EXTENSIONS): this runs once per card and
-	// again per face, so a /cards/search page called it 175+ times and allocated the same eleven
+	// again per face, so a /cards/search page called it 175+ times and allocated the same twelve
 	// pairs every time.
-	for (const [size, ext] of IMAGE_EXTENSION_ENTRIES) {
-		out[size] = `https://cards.scryfall.io/${size}/${face}/${first}/${second}/${scryfallId}.${ext}${suffix}`;
+	for (const [size, directory, ext] of IMAGE_EXTENSION_ENTRIES) {
+		out[size] = `https://cards.scryfall.io/${directory}/${face}/${first}/${second}/${scryfallId}.${ext}${suffix}`;
 	}
 	return out;
 }
@@ -557,7 +558,7 @@ function scryfallUri(row: EngineRow, name: string, setCode: string, number: stri
  * `printed=true` for every translated printing and `printed=false` for English — and for the
  * Phyrexian and Quenya glyph printings, which were most of the 54 bulk-corpus exceptions and are a
  * rule: every live `lang:ph` and `lang:qya` printing that links Gatherer says `printed=false`
- * (measured 2026-09-26). What remains (dd2's two ja printings) is not derivable from the row.
+ * (measured 2026-09-26). The other 32 are GATHERER_UNPRINTED_IDS: nothing on the row predicts them.
  *
  * A `content_warning` printing keeps the gatherer link and nothing else (leg/62, live) — the
  * marketplace links are what the warning withdraws, `purchase_uris` included.
@@ -568,6 +569,20 @@ function quotePlus(value: string): string {
 		.replace(/%20/g, "+")
 		.replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
+
+/**
+ * The translated printings whose Gatherer link says `printed=false` all the same, as inclusive
+ * multiverse id ranges. The same list, with its measurements, is in card_object.rs.
+ */
+const GATHERER_UNPRINTED_IDS: readonly (readonly [number, number])[] = [
+	[97052, 97052],
+	[97061, 97064],
+	[227445, 227445],
+	[227476, 227476],
+	[485276, 485280],
+	[553570, 553579],
+	[558107, 558116],
+];
 
 /**
  * `edhrec` takes `searchName`, which is the front face's on most multi-face layouts — see
@@ -583,7 +598,12 @@ function relatedUris(
 	const out: Record<string, string> = {};
 	const firstId = multiverseIds[0];
 	if (typeof firstId === "number") {
-		const printed = lang === "en" || lang === "ph" || lang === "qya" ? "false" : "true";
+		const unprinted =
+			lang === "en" ||
+			lang === "ph" ||
+			lang === "qya" ||
+			GATHERER_UNPRINTED_IDS.some(([first, last]) => firstId >= first && firstId <= last);
+		const printed = unprinted ? "false" : "true";
 		out.gatherer = `https://gatherer.wizards.com/Pages/Card/Details.aspx?multiverseid=${firstId}&printed=${printed}`;
 	}
 	if (contentWarning) return out;
@@ -836,7 +856,8 @@ export function toScryfallCard(row: EngineRow, baseUrl = "https://api.scryfall.c
 	// two the multi-face branch keeps, on the one-image layouts only: one piece of cardboard has one
 	// picture and one printed cost, so Scryfall sends both at top level for split/flip/adventure/
 	// prepare — and neither for transform/modal_dfc, where each face has its own.
-	if (!twoImage) card.image_uris = imageUris(scryfallId, imageUpdatedAt);
+	const scanned = str(row, "image_status") !== "missing";
+	if (!twoImage) card.image_uris = scanned ? imageUris(scryfallId, imageUpdatedAt) : missingImageUris();
 	if (!hasFaces) {
 		// An empty string is a VALUE — every basic land carries `"mana_cost": ""` — so it reads
 		// through `strPresent` rather than the empty-is-absent `str`.
@@ -887,7 +908,7 @@ export function toScryfallCard(row: EngineRow, baseUrl = "https://api.scryfall.c
 			// one an art-series card, astx/66s, amh2/65s — both re-checked live 2026-09-26) omit
 			// `image_uris` on every face, and no other two-image printing omits them anywhere. The
 			// one-image and single-faced "missing" printings (22 there) still send a top-level set.
-			twoImage && str(row, "image_status") !== "missing",
+			twoImage && scanned,
 			reversible ? { oracle_id: oracleId, cmc: num(row, "cmc") ?? null } : undefined,
 		);
 	}
@@ -904,6 +925,7 @@ export function toScryfallCard(row: EngineRow, baseUrl = "https://api.scryfall.c
 	// and the engine stores them in the same is-tag set everything else uses.
 	card.reserved = isTags.includes("reserved");
 	card.game_changer = isTags.includes("gamechanger");
+	set("game_changer_category", extra("game_changer_category"));
 	// Deprecated by `finishes`, and still on every object api.scryfall.com serves.
 	card.foil = bool(row, "foil");
 	card.nonfoil = bool(row, "nonfoil");
@@ -1093,12 +1115,16 @@ export function catalogObject(values: string[], uri?: string): Record<string, un
  * Scryfall spells every EFFECTIVE parameter into `next_page` rather than echoing only what the
  * client sent, and clients follow the URL verbatim, so the query string is rebuilt from the
  * resolved values.
+ *
+ * Scryfall leaves `~` bare and escapes `*`, the two characters the form encoding has the other way
+ * round (measured 2026-12-27 on every ASCII mark). `%7E` can only be an encoded `~`: a typed one is
+ * `%257E`.
  */
 export function buildPageUrl(baseUrl: string, params: Record<string, string>, page: number): string {
 	const pairs: [string, string][] = [...Object.entries(params), ["page", String(page)]];
 	pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 	const query = new URLSearchParams(pairs);
-	return `${baseUrl}?${query.toString()}`;
+	return `${baseUrl}?${query.toString().replaceAll("%7E", "~").replaceAll("*", "%2A")}`;
 }
 
 /**
@@ -1125,30 +1151,20 @@ export function withResolvedMultilingual(url: string | undefined, widened: boole
 
 // ─── format=text and format=image ────────────────────────────────────────────
 
-/** The requested face of a card, falling back to the card itself. */
-function faceOf(card: Record<string, unknown>, face: string): Record<string, unknown> {
-	const list_ = (card.card_faces as Record<string, unknown>[] | undefined) ?? [];
-	const back = list_[1];
-	if (face === "back" && back !== undefined) return back;
-	return card;
-}
-
 /**
  * The image URL for a card at a given size and face, or undefined when it has none.
  *
- * An UNRECOGNIZED `version` falls back to the default size rather than missing: measured
- * 2026-08-16, `?format=image&version=bogus` 302s to the same `large` front image `?format=image`
- * alone does, and `&face=sideways` likewise redirects to the front. This port answered
- * `404 "No image is available for this card in that version."` to the first of those — a sentence
- * about the CARD, for a mistake in the URL, on a card whose image is right there. `faceOf` already
- * had the face half of the rule; only the version half was missing.
+ * A two-image layout has no `image_uris` of its own: its pictures are on its faces, so the front is
+ * face 0's map. Reading only the card answered 404 for every such card unless `face=back` was sent.
  *
- * The 404 stays for the case it was written for: a card that genuinely carries no image map, where
- * even the default size has nothing to point at.
+ * An UNRECOGNIZED `version` falls back to the default size rather than missing, and an unrecognized
+ * `face` to the front (`version=bogus` and `face=sideways`, measured 2026-08-16 and 2026-12-27).
+ *
+ * Undefined is a card that carries no image map at all: a printing Scryfall has not scanned.
  */
 export function imageUri(card: Record<string, unknown>, version: string, face: string): string | undefined {
-	const selected = faceOf(card, face);
-	const uris = (selected.image_uris ?? card.image_uris ?? {}) as Record<string, string>;
+	const faces = (card.card_faces as Record<string, unknown>[] | undefined) ?? [];
+	const uris = (card.image_uris ?? faces[face === "back" ? 1 : 0]?.image_uris ?? {}) as Record<string, string>;
 	// OWN properties only: the map is a plain object, and indexing it walks Object.prototype —
 	// `version=constructor` redirected to `function Object() { [native code] }`, cached 48h. The
 	// same trap resolveAction documents for route names.

@@ -337,6 +337,26 @@ describe("GET /cards/search", () => {
 		expect(next.searchParams.get("order")).toBe("name");
 	});
 
+	test("next_page spells q as Scryfall does", async () => {
+		// Each read off api.scryfall.com on 2026-12-27.
+		const cases: [string, string][] = [
+			["o:“draw”", "o%3A%22draw%22"],
+			["o:“it’s”", "o%3A%22it%27s%22"],
+			['o:"–"', "o%3A%22%E2%80%94%22"],
+			['o:"\u2011"', "o%3A%22-%22"],
+			['o:"„x"', "o%3A%22%E2%80%9Ex%22"],
+			["o:/(a|b)~.*!/", "o%3A%2F%28a%7Cb%29~.%2A%21%2F"],
+			['o:"%7E"', "o%3A%22%257e%22"],
+		];
+		for (const [q, want] of cases) {
+			const engine = new FakeEngine();
+			engine.totalCards = 1000;
+			const body = await json(await testDispatch(makeCtx({ engine }), `/cards/search?q=${encodeURIComponent(q)}`));
+			const got = /[?&]q=([^&]*)/.exec(body.next_page as string)?.[1];
+			expect([q, got]).toEqual([q, want]);
+		}
+	});
+
 	test("next_page omits dir when it resolves to auto, and spells it out when it does not", async () => {
 		// The ONE parameter Scryfall leaves out of next_page. Verified live 2026-08-16:
 		// `?dir=asc` echoes `dir=asc`; `?dir=auto` and an absent `dir` both echo no `dir` at all.
@@ -1038,18 +1058,71 @@ describe("GET /cards/named", () => {
 	test("format=image redirects to the CDN", async () => {
 		const res = await testDispatch(ctx, "/cards/named?exact=Llanowar%20Elves&format=image");
 		expect(res.status).toBe(302);
-		expect(res.headers.get("Location")).toContain("cards.scryfall.io");
+		expect(res.headers.get("Location")).toMatch(/^https:\/\/cards\.scryfall\.io\/display\/front\/.*\.webp/);
 	});
 
-	test("a version named after an Object.prototype member falls back to large like any unknown version", async () => {
+	// Every row below was read off api.scryfall.com on 2026-12-27: isd/51, dis/149, lea/161 and the
+	// unscanned astx/66s (art series) and trk/91/it (one image).
+	test("format=image picks the face, the size and the refusal Scryfall does", async () => {
+		const id = "11bf83bb-c95b-4b4f-9a56-ce7a1816307a";
+		const faces = [{ name: "A" }, { name: "B" }];
+		const at = (path: string, ext: string) => `https://cards.scryfall.io/${path}/1/1/${id}.${ext}`;
+		const noBack = "This card does not have a second face";
+		const noImage = "This card does not have an image available on Scryfall yet";
+		const transform = { layout: "transform", card_faces: faces };
+		const split = { layout: "split", card_faces: faces };
+		const unscanned = { layout: "art_series", image_status: "missing", card_faces: faces };
+		const cases: [Record<string, unknown>, string, string][] = [
+			[transform, "", at("display/front", "webp")],
+			[transform, "&face=front", at("display/front", "webp")],
+			[transform, "&face=back", at("display/back", "webp")],
+			[transform, "&face=sideways", at("display/front", "webp")],
+			[transform, "&version=bogus", at("display/front", "webp")],
+			[transform, "&version=png&face=back", at("png/back", "png")],
+			[transform, "&version=jpeg", at("normal/front", "jpg")],
+			// The retired names are not versions any more, so each is the default like `bogus`.
+			...["small", "normal", "large", "art_crop", "border_crop"].map(
+				(version): [Record<string, unknown>, string, string] => [
+					transform,
+					`&version=${version}`,
+					at("display/front", "webp"),
+				],
+			),
+			[split, "", at("display/front", "webp")],
+			[split, "&face=back", noBack],
+			[{ layout: "normal" }, "", at("display/front", "webp")],
+			[{ layout: "normal" }, "&face=back", noBack],
+			[unscanned, "", noImage],
+			[unscanned, "&face=back", noImage],
+			[{ layout: "normal", image_status: "missing" }, "", noImage],
+			[{ layout: "normal", image_status: "missing" }, "&face=back", noImage],
+			[{ layout: "normal", image_status: "missing" }, "&version=png", noImage],
+		];
+		for (const [row, params, want] of cases) {
+			const engine = new FakeEngine();
+			const card = toScryfallCard({ name: "A // B", scryfall_id: id, set_code: "isd", collector_number: "51", ...row });
+			(engine as Engine).scryfallExactName = async () => card as never;
+			const res = await testDispatch(makeCtx({ engine }), `/cards/named?exact=a&format=image${params}`);
+			const label = `${row.layout}${params}`;
+			if (want.startsWith("https:")) {
+				expect([label, res.status, res.headers.get("Location")]).toEqual([label, 302, want]);
+			} else {
+				const body = await json(res);
+				expect([label, res.status, body.code, body.details]).toEqual([label, 422, "validation_error", want]);
+				expect(res.headers.get("Cache-Control")).toBe("public");
+			}
+		}
+	});
+
+	test("a version named after an Object.prototype member falls back to the default like any unknown version", async () => {
 		// `uris[version]` on a plain object found `constructor`, `__proto__` and friends, and
 		// answered a 302 to `function Object() { [native code] }` — cached 48 hours.
 		const plain = await testDispatch(ctx, "/cards/named?exact=Llanowar%20Elves&format=image");
-		const large = plain.headers.get("Location");
+		const fallback = plain.headers.get("Location");
 		for (const version of ["constructor", "__proto__", "hasOwnProperty", "toString", "valueOf"]) {
 			const res = await testDispatch(ctx, `/cards/named?exact=Llanowar%20Elves&format=image&version=${version}`);
 			expect(res.status).toBe(302);
-			expect(res.headers.get("Location")).toBe(large);
+			expect(res.headers.get("Location")).toBe(fallback);
 		}
 	});
 });
@@ -3108,7 +3181,7 @@ describe("the card object", () => {
 		// This port sources images from Scryfall's CDN rather than upstream's CloudFront mirror,
 		// and the card object has to agree with the pages that already do.
 		const images = card.image_uris as Record<string, string>;
-		expect(images.normal).toBe("https://cards.scryfall.io/normal/front/a/a/aaaaaaaa-0000-4000-8000-000000000001.jpg");
+		expect(images.jpeg).toBe("https://cards.scryfall.io/normal/front/a/a/aaaaaaaa-0000-4000-8000-000000000001.jpg");
 	});
 
 	test("prices are Scryfall's two-decimal strings, with null for the ones it has no value for", () => {
@@ -3193,7 +3266,7 @@ describe("the card object", () => {
 		const [front, back] = faces as [Record<string, unknown>, Record<string, unknown>];
 		expect(front.object).toBe("card_face");
 		// Each face gets its own front/back image, which the engine deliberately does not store.
-		expect((back.image_uris as Record<string, string>).normal).toContain("/back/");
+		expect((back.image_uris as Record<string, string>).jpeg).toContain("/back/");
 		// A face's absent key stays absent, exactly like the card's — `null` here, not `""`, which
 		// on `mana_cost` would be the costless back face Scryfall does send.
 		expect("mana_cost" in back).toBe(false);
@@ -3212,7 +3285,7 @@ describe("the card object", () => {
 		// Scryfall serves ONE image for a split card and joins the faces' costs; the faces carry
 		// neither a picture nor a colour list of their own.
 		expect(card.mana_cost).toBe("{1}{R} // {1}{U}");
-		expect((card.image_uris as Record<string, string>).normal).toContain("/front/");
+		expect((card.image_uris as Record<string, string>).jpeg).toContain("/front/");
 		const faces = card.card_faces as Record<string, unknown>[];
 		expect("image_uris" in (faces[0] as Record<string, unknown>)).toBe(false);
 		expect("colors" in (faces[0] as Record<string, unknown>)).toBe(false);

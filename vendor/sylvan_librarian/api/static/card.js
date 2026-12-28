@@ -22,13 +22,12 @@ function escapeHtml(str) {
 }
 
 // LOCAL PATCH (Cloudflare port): Scryfall's CDN, not upstream's CloudFront mirror.
-// See the same function in app.js for why. `version` is a Scryfall name, not a
-// pixel width: normal = 488w, large = 672w, png = 745w and lossless.
+// See the same function in app.js for why. `version` is one of Scryfall's WebP
+// names, not a pixel width: grid = 488w, display = 672w.
 function buildImageUrl(card, version, face) {
   if (!card.scryfall_id) return '';
   const side = Number(face) === 2 ? 'back' : 'front';
-  const ext = version === 'png' ? 'png' : 'jpg';
-  return `https://cards.scryfall.io/${version}/${side}/${card.scryfall_id[0]}/${card.scryfall_id[1]}/${card.scryfall_id}.${ext}`;
+  return `https://cards.scryfall.io/${version}/${side}/${card.scryfall_id[0]}/${card.scryfall_id[1]}/${card.scryfall_id}.webp`;
 }
 // LOCAL PATCH (Cloudflare port): buildImageUrl builds from scryfall_id, so the card page's
 // lookup has to ask for it.
@@ -79,13 +78,13 @@ function attachFlipButton(container, card) {
       button.setAttribute('aria-pressed', nextFace === 2 ? 'true' : 'false');
       img.classList.add('card-image-flipping');
       setTimeout(() => {
-        img.src = buildImageUrl(card, 'png', nextFace);
+        img.src = buildImageUrl(card, 'display', nextFace);
         img.classList.remove('card-image-flipping');
       }, 150);
     });
     frame.appendChild(button);
   };
-  probe.src = buildImageUrl(card, 'normal', 2);
+  probe.src = buildImageUrl(card, 'grid', 2);
 }
 
 const MANA_SYMBOLS = new Map([
@@ -180,8 +179,8 @@ function formatOracleText(text, isModal = true) {
 }
 
 function renderCardFace(card) {
-  const imageLarge = buildImageUrl(card, 'png');
-  const imgTag = `<img class="modal-image" src="${escapeHtml(imageLarge)}" width="745" height="1040" alt="${escapeHtml(card.name || '')}" />`;
+  const imageLarge = buildImageUrl(card, 'display');
+  const imgTag = `<img class="modal-image" src="${escapeHtml(imageLarge)}" width="672" height="936" alt="${escapeHtml(card.name || '')}" />`;
   let imageHtml;
   if (card.set_code && card.collector_number) {
     // Build manapool.com referral URL — set codes and collector numbers from our database are safe for URLs
@@ -252,7 +251,7 @@ function groupPrintingsByArt(cards) {
 function renderPrintingsStrip(groups) {
   return groups
     .map(({ representative: card, count }) => {
-      const thumb = buildImageUrl(card, 'normal');
+      const thumb = buildImageUrl(card, 'grid');
       const url = `/card/${card.set_code}/${card.collector_number}`;
       const label = escapeHtml(`${card.set_name || card.set_code || ''}${formatUsd(card.price_usd)}`);
       const badge = count > 1 ? `<span class="printing-thumb-count">+${count - 1}</span>` : '';

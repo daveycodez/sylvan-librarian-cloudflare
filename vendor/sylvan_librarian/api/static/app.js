@@ -1043,22 +1043,22 @@ class CardSearch {
   // object is the BACK face's art, and no face-2 object exists. Scryfall's path is a pure
   // function of the card's id, so face 2 needs nothing stored and nothing uploaded.
   //
-  // `version` is a Scryfall name, not a pixel width: normal = 488w, large = 672w,
-  // png = 745w and lossless. Face is a side, not an index — Scryfall has exactly two.
+  // `version` is a Scryfall name, not a pixel width: grid = 488w, display = 672w. Only
+  // Scryfall's WebP names work here (thumb, grid, display, crop, art): it retires most of
+  // the JPEGs, and hotlinking the PNG, on 2027-01-01.
+  // Face is a side, not an index — Scryfall has exactly two.
   buildImageUrl(card, version, face) {
     if (!card.scryfall_id) return '';
     const side = Number(face) === 2 ? 'back' : 'front';
-    const ext = version === 'png' ? 'png' : 'jpg';
-    return `https://cards.scryfall.io/${version}/${side}/${card.scryfall_id[0]}/${card.scryfall_id[1]}/${card.scryfall_id}.${ext}`;
+    return `https://cards.scryfall.io/${version}/${side}/${card.scryfall_id[0]}/${card.scryfall_id[1]}/${card.scryfall_id}.webp`;
   }
 
   buildSrcset(card, face) {
-    // The three widths Scryfall actually publishes, rather than four names for the
-    // same bytes. `sizes` is unchanged: it describes the layout, not the sources.
+    // The full-card widths Scryfall actually publishes as WebP, rather than four names for
+    // the same bytes. `sizes` is unchanged: it describes the layout, not the sources.
     return [
-      ['normal', 488],
-      ['large', 672],
-      ['png', 745],
+      ['grid', 488],
+      ['display', 672],
     ]
       .map(([version, width]) => `${this.buildImageUrl(card, version, face)} ${width}w`)
       .join(', ');
@@ -1090,7 +1090,7 @@ class CardSearch {
       onExists();
     };
     probe.onerror = () => this.backFaceKeys.set(key, false);
-    probe.src = this.buildImageUrl(card, 'normal', 2);
+    probe.src = this.buildImageUrl(card, 'grid', 2);
   }
 
   enhanceDoubleFacedCards() {
@@ -1157,7 +1157,7 @@ class CardSearch {
       return;
     }
     frame.appendChild(
-      this.createFlipButton(() => this.flipCardImage(item.querySelector('.card-image'), card, frame, 'normal', true))
+      this.createFlipButton(() => this.flipCardImage(item.querySelector('.card-image'), card, frame, 'grid', true))
     );
   }
 
@@ -1189,9 +1189,9 @@ class CardSearch {
   createCardHTML(card, index, isFirstRow = false) {
     const cardId = index.toString();
 
-    // LOCAL PATCH (Cloudflare port): Scryfall's three published widths, not
+    // LOCAL PATCH (Cloudflare port): Scryfall's two full-card WebP widths, not
     // upstream's four CloudFront renditions. See buildImageUrl.
-    const imageNormal = this.buildImageUrl(card, 'normal');
+    const imageGrid = this.buildImageUrl(card, 'grid');
     const imageSrcset = this.buildSrcset(card);
 
     // Debug logging
@@ -1234,12 +1234,12 @@ class CardSearch {
     const sizes =
       '(max-width: 409px) calc(100vw - 3.6em), (max-width: 749px) calc(50vw - 2.6em - 7.5px), (max-width: 1369px) calc(33.33vw - 2.27em - 10px), (max-width: 2499px) calc(25vw - 2.1em - 11.25px), calc(20vw - 2em - 12px)';
 
-    // Use 388px as default src (good middle ground for initial load)
+    // Use the 488px grid image as default src (good middle ground for initial load)
     // Add fetchpriority="high" for first row cards to improve LCP
     // Add loading="lazy" for non-first-row images to improve initial load
     const fetchPriorityAttr = isFirstRow ? ' fetchpriority="high"' : '';
     const loadingAttr = isFirstRow ? '' : ' loading="lazy"';
-    const imgTag = `<img class="card-image" src="${this.escapeHtml(imageNormal)}" srcset="${srcset}" sizes="${sizes}" alt="${altText}" title="${altText}"${fetchPriorityAttr}${loadingAttr} />`;
+    const imgTag = `<img class="card-image" src="${this.escapeHtml(imageGrid)}" srcset="${srcset}" sizes="${sizes}" alt="${altText}" title="${altText}"${fetchPriorityAttr}${loadingAttr} />`;
     const imageHtml =
       card.set_code && card.collector_number
         ? `<a href="/card/${this.escapeHtml(card.set_code)}/${this.escapeHtml(card.collector_number)}" class="card-page-link">${imgTag}</a>`
@@ -1314,11 +1314,11 @@ class CardSearch {
     const modalContent = document.getElementById('modalContent');
 
     // Create modal content
-    const imageLarge = this.buildImageUrl(card, 'png');
+    const imageLarge = this.buildImageUrl(card, 'display');
     // Build image element
     let imageHtml = '';
     if (imageLarge) {
-      const imgTag = `<img class="modal-image" src="${this.escapeHtml(imageLarge)}" width="745" height="1040" alt="${this.escapeHtml(card.name || 'Card Image')}" />`;
+      const imgTag = `<img class="modal-image" src="${this.escapeHtml(imageLarge)}" width="672" height="936" alt="${this.escapeHtml(card.name || 'Card Image')}" />`;
       if (card.set_code && card.collector_number) {
         // Build manapool.com referral URL
         // Set codes and collector numbers from our database are safe for URLs
@@ -1366,7 +1366,7 @@ class CardSearch {
       }
       frame.appendChild(
         this.createFlipButton(() =>
-          this.flipCardImage(wrapper.querySelector('.modal-image'), card, frame, 'png', false)
+          this.flipCardImage(wrapper.querySelector('.modal-image'), card, frame, 'display', false)
         )
       );
     });

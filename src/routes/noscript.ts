@@ -231,17 +231,16 @@ export function formatOracleText(oracleText: string, isModal = false): string {
  * nothing extra needs storing — which is also why upstream's own
  * `to_scryfall_card` re-emits `image_uris` rather than keeping them.
  *
- * `version` is one of Scryfall's names, not a pixel width: `normal` is 488px
- * wide, `large` 672, and `png` 745 (the only lossless one, and the only one with
- * a transparent rounded corner).
+ * `version` is one of Scryfall's names, not a pixel width: `grid` is 488px wide
+ * and `display` 672. Only the WebP names work here (`thumb`, `grid`, `display`,
+ * `crop`, `art`): Scryfall retires the `small`, `large`, `border_crop` and
+ * `art_crop` JPEGs, and hotlinking the PNG, on 2027-01-01.
  */
 const SCRYFALL_IMAGE_HOST = "https://cards.scryfall.io";
 
 export function scryfallImageUrl(scryfallId: string, version: string, back = false): string {
 	// Scryfall shards on the first two hex characters of the id.
-	return `${SCRYFALL_IMAGE_HOST}/${version}/${back ? "back" : "front"}/${scryfallId[0]}/${scryfallId[1]}/${scryfallId}.${
-		version === "png" ? "png" : "jpg"
-	}`;
+	return `${SCRYFALL_IMAGE_HOST}/${version}/${back ? "back" : "front"}/${scryfallId[0]}/${scryfallId[1]}/${scryfallId}.webp`;
 }
 
 /** Build the image URL for a card row (front face; the no-JS render never flips). */
@@ -278,20 +277,18 @@ function buildAltText(card: CardRow): string {
 export function createCardHtml(card: CardRow, index: number): string {
 	const cardId = String(index);
 
-	// Scryfall publishes three widths rather than upstream's four, so the srcset
-	// carries the widths that actually exist instead of four names for the same
-	// bytes. The default src stays the middle one, as it was at 388.
-	const imageNormal = buildImageUrl(card, "normal"); // 488w jpg
-	const imageLarge = buildImageUrl(card, "large"); // 672w jpg
-	const imagePng = buildImageUrl(card, "png"); // 745w png, lossless
+	// Scryfall publishes two full-card WebP widths this layout can use, rather than
+	// upstream's four, so the srcset carries the widths that actually exist instead
+	// of four names for the same bytes.
+	const imageGrid = buildImageUrl(card, "grid"); // 488w
+	const imageDisplay = buildImageUrl(card, "display"); // 672w
 
 	const altText = buildAltText(card);
 
 	// sizes breakpoints are one below the CSS grid min-width thresholds
 	// (see upstream comment) and are unchanged: they describe the LAYOUT, not
 	// the image sources, so they stay correct across a different set of widths.
-	const srcset =
-		`${escapeHtml(imageNormal)} 488w, ` + `${escapeHtml(imageLarge)} 672w, ` + `${escapeHtml(imagePng)} 745w`;
+	const srcset = `${escapeHtml(imageGrid)} 488w, ${escapeHtml(imageDisplay)} 672w`;
 	const sizes =
 		"(max-width: 409px) calc(100vw - 3.6em), " +
 		"(max-width: 749px) calc(50vw - 2.6em - 7.5px), " +
@@ -299,12 +296,12 @@ export function createCardHtml(card: CardRow, index: number): string {
 		"(max-width: 2499px) calc(25vw - 2.1em - 11.25px), " +
 		"calc(20vw - 2em - 12px)";
 
-	// Create image HTML with srcset; 388px as default src.
+	// Create image HTML with srcset; the 488px one is the default src.
 	const priorityAttr = index === 0 ? ' fetchpriority="high"' : "";
 	const lazyAttr = index < EAGER_LOAD_COUNT ? "" : ' loading="lazy"';
 	const imgTag =
 		`<img class="card-image" ` +
-		`src="${escapeHtml(imageNormal)}" ` +
+		`src="${escapeHtml(imageGrid)}" ` +
 		`srcset="${srcset}" ` +
 		`sizes="${sizes}" ` +
 		`alt="${altText}" title="${altText}"${priorityAttr}${lazyAttr} />`;

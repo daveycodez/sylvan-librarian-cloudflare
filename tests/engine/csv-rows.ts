@@ -86,13 +86,15 @@ export const CSV_TEST_ROWS: Row[] = [
 		mana_cost: "",
 		card_faces: [face("Barkchannel Pathway", ""), face("Tidechannel Pathway", "")],
 	}),
-	// No scan: a two-image printing then has no face images either, so the image cell is empty.
+	// No scan: a two-image printing then has no face images either. The cell is Scryfall's placeholder.
 	row({
 		name: "Art // Art",
 		layout: "art_series",
 		image_status: "missing",
 		card_faces: [face("Art", ""), face("Art", "")],
 	}),
+	// No scan of a one-image printing: the same placeholder, though the card has an image map.
+	row({ name: "Unscanned", image_status: "missing" }),
 	// A reversible card carries neither cmc nor type_line at top level.
 	row({
 		name: "Temple Garden // Temple Garden",

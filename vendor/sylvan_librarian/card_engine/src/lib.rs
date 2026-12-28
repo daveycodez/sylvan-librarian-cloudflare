@@ -1322,11 +1322,12 @@ struct Printing {
     /// The RARE printing-level residue a Scryfall card object carries, as one interned string
     /// (NONE_STR = the printing carries none of it): a JSON object holding whichever of
     /// `resource_id`, `variation_of`, `attraction_lights`, `card_back_id` (only when it is not
-    /// Scryfall's shared back), `preview` and `content_warning` Scryfall sent, verbatim. Read back
-    /// by the JSON_FIELD_TABLE arms of the same names (`printing_extra` in core_api.rs).
+    /// Scryfall's shared back), `preview`, `content_warning` and `game_changer_category` Scryfall
+    /// sent, verbatim. Read back by the JSON_FIELD_TABLE arms of the same names (`printing_extra`
+    /// in core_api.rs).
     ///
-    /// One string rather than six fields because none of these is common and the row had one u32
-    /// to spare (see `artwork_group_id`, which moved to free it): six columns would have rounded
+    /// One string rather than seven fields because none of these is common and the row had one u32
+    /// to spare (see `artwork_group_id`, which moved to free it): a column each would have rounded
     /// the row to 320 bytes, ~8.6 MB over the ~540k all_cards rows, for values most printings do
     /// not have. Interning dedupes the common shapes — a set's printings previewed together share
     /// one `preview` string — and an absent residue costs the row nothing but the id.

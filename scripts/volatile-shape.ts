@@ -73,6 +73,14 @@ export const RANK_KEYS = ["edhrec_rank", "penny_rank"] as const;
 /** The flat scalar maps the harnesses blank the values of. Their KEY SETS are check 1's subject. */
 const KEY_SET_FIELDS = new Set(["prices", "image_uris"]);
 
+/**
+ * The `image_uris` keys Scryfall is retiring and this mirror no longer serves (IMAGE_EXTENSIONS in
+ * objects.ts). Ignored on SCRYFALL'S side only, so check 1 agrees before and after Scryfall drops
+ * them, and one coming back here is still reported. `scryfall_only_keys` in live-parity-cases.json
+ * names the same five for the byte comparison.
+ */
+const RETIRED_IMAGE_KEYS = new Set(["small", "normal", "large", "art_crop", "border_crop"]);
+
 /** What a price on the wire looks like — Python's `f"{v:.2f}"`, which is what this port emits too. */
 const DECIMAL_PRICE = /^\d+\.\d{2}$/;
 
@@ -235,7 +243,8 @@ export function checkVolatileShape(oursBody: unknown, scryfallBody: unknown, tal
 	// 1. The KEY SET of every map whose values the harnesses blank. The whole point of the file:
 	//    the reduction erases the values, so this is the only thing left that can say the object
 	//    still has Scryfall's shape.
-	for (const [path, theirKeys] of theirs.keySets) {
+	for (const [path, servedKeys] of theirs.keySets) {
+		const theirKeys = path.endsWith("image_uris") ? servedKeys.filter((k) => !RETIRED_IMAGE_KEYS.has(k)) : servedKeys;
 		const ourKeys = ours.keySets.get(path);
 		// No map at that path at all — a missing or extra `image_uris` is a difference the byte
 		// comparison can still see, because only the map's CONTENTS are reduced, not the map.

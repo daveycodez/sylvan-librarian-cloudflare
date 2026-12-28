@@ -1,6 +1,18 @@
 {
-	"scryfall_only_keys": [],
-	"scryfall_only_key_notes": {},
+	"scryfall_only_keys": [
+		"**.image_uris.small",
+		"**.image_uris.normal",
+		"**.image_uris.large",
+		"**.image_uris.art_crop",
+		"**.image_uris.border_crop"
+	],
+	"scryfall_only_key_notes": {
+		"**.image_uris.small": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.normal": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.large": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.art_crop": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it.",
+		"**.image_uris.border_crop": "Scryfall is retiring this image key (scryfall.com/blog 237) and this port has already dropped it. Remove the entry once api.scryfall.com stops sending it; RETIRED_IMAGE_KEYS in volatile-shape.ts goes with it."
+	},
 	"field_deviations": [
 		{
 			"name": "printing-preference-on-name-hits",
@@ -157,18 +169,18 @@
 			"method": "GET",
 			"path": "/cards/autocomplete?q=ser",
 			"known_deviation": {
-				"reason": "THE ONE PREFIX THAT SEPARATES pg_trgm SIMILARITY FROM EVERY LENGTH METRIC IN BOTH DIRECTIONS, which is why it is pinned and `q=lig`, `q=ang`, `q=gob` and `q=sh` are not. 10fc323 (upstream #927 9df17a3) replaced upstream's `ORDER BY rank, length(card_name), card_name` with Postgres `pg_trgm` similarity — |A ∩ B| / |A ∪ B| over the 3-character windows of `\"  \" + s + \" \"`, computed on the COLLATED name. Length looked like the rule because with separators gone and no repeated window the denominator IS the collated length, so a prefix where the two agree proves nothing. This one disagrees twice, opposite ways:\n  LONG BEATS SHORT. `Serra Avenger` is 12 collated characters and scores 4/13 = 0.3077; `Serenity` is 8 and scores 3/10 = 0.3000. Both sides put Avenger at data.4 and Serenity at data.5. `Serenity` is shorter by four characters and still loses, because a name ending in the query's tail shares the closing `er ` window and `Serenity` (…`ty `) does not — the intersection is 4 against 3.\n  AND SHORT BEATS LONG AT THE SAME SCORE. `Serendib Sorcerer` is 16 collated characters and scores 4/16 = 0.2500, tying the 10-character `Serum Snare`, `Serpentine`, `Serra's Boon`, `Serra's Hymn` and `Serra Angel` at 3/12. A length key of any kind sorts a 16 against five 10s; similarity does not distinguish them at all.\nSo a silent regression to a length sort cannot pass this case in either direction, and that is the whole reason it exists.\n\nTHE SIMILARITY BLOCKS THEMSELVES AGREE EXACTLY, which is the assertion, and the residual is the same undecidable ordinal 10fc323 recorded. Measured against api.scryfall.com 2026-08-17: both sides return the SAME 20 names, and both partition them into the same eight score blocks in the same order — 0.3750 Seraph; 0.3636 Serum Raker; 0.3333 Serum Powder; 0.3077 {Serene Master, Serra Avenger}; 0.3000 Serenity; 0.2857 Serra Redeemer; 0.2727 Serum Tank; 0.2500 six names; 0.2308 six names. Every position through data.7 is a block of one and both sides agree on all eight of them. From data.8 the blocks have six members each and the order WITHIN a block differs: this port sorts a tie by printed name ascending, and Scryfall's order inside a tie is a fixed internal ordinal that 10fc323 proved underivable — over 1,121 tie-ordered pairs from 30 measured prefixes, 28 card features in both directions separate none of them and the lexicographic fixpoint over all 56 candidates returns the EMPTY KEY. data.9 agreeing on `Serpentine` is coincidence inside a tie and is not recorded.\n\nWHAT EACH SIDE IS HELD TO. data.0/4/5/7 are recorded on BOTH sides and are the ordering statement — a length sort moves data.4 and data.5 past each other, a missing rank split or a collation change moves data.0. data.8/13/14 are recorded per side: 8 is the first divergence, 13 is the last member of the 0.2500 block and 14 the first member of the 0.2308 block, so a change that leaked a name ACROSS a block boundary reports as drift on both sides even though the within-block order is free. If Scryfall's data.8/13/14 move while the blocks hold, their internal ordinal moved and this recording is what says so.",
+				"reason": "THE ONE PREFIX THAT SEPARATES pg_trgm SIMILARITY FROM EVERY LENGTH METRIC IN BOTH DIRECTIONS, which is why it is pinned and `q=lig`, `q=ang`, `q=gob` and `q=sh` are not. 10fc323 (upstream #927 9df17a3) replaced upstream's `ORDER BY rank, length(card_name), card_name` with Postgres `pg_trgm` similarity — |A ∩ B| / |A ∪ B| over the 3-character windows of `\"  \" + s + \" \"`, computed on the COLLATED name. Length looked like the rule because with separators gone and no repeated window the denominator IS the collated length, so a prefix where the two agree proves nothing. This one disagrees twice, opposite ways:\n  LONG BEATS SHORT. `Serra Avenger` is 12 collated characters and scores 4/13 = 0.3077; `Serenity` is 8 and scores 3/10 = 0.3000. Both sides put Avenger at data.4 and Serenity at data.5. `Serenity` is shorter by four characters and still loses, because a name ending in the query's tail shares the closing `er ` window and `Serenity` (…`ty `) does not — the intersection is 4 against 3.\n  AND SHORT BEATS LONG AT THE SAME SCORE. `Serendib Sorcerer` is 16 collated characters and scores 4/16 = 0.2500, tying the 10-character `Serum Snare`, `Serpentine`, `Serra's Boon`, `Serra's Hymn` and `Serra Angel` at 3/12. A length key of any kind sorts a 16 against five 10s; similarity does not distinguish them at all.\nSo a silent regression to a length sort cannot pass this case in either direction, and that is the whole reason it exists.\n\nTHE SIMILARITY BLOCKS THEMSELVES AGREE EXACTLY, which is the assertion, and the residual is the same undecidable ordinal 10fc323 recorded. Measured against api.scryfall.com 2026-08-17: both sides return the SAME 20 names, and both partition them into the same eight score blocks in the same order — 0.3750 Seraph; 0.3636 Serum Raker; 0.3333 Serum Powder; 0.3077 {Serene Master, Serra Avenger}; 0.3000 Serenity; 0.2857 Serra Redeemer; 0.2727 Serum Tank; 0.2500 six names; 0.2308 six names. Every position through data.7 is a block of one and both sides agree on all eight of them. From data.8 the blocks have six members each and the order WITHIN a block differs: this port sorts a tie by printed name ascending, and Scryfall's order inside a tie is a fixed internal ordinal that 10fc323 proved underivable — over 1,121 tie-ordered pairs from 30 measured prefixes, 28 card features in both directions separate none of them and the lexicographic fixpoint over all 56 candidates returns the EMPTY KEY. data.9 agreeing on `Serpentine` is coincidence inside a tie and is not recorded.\n\nWHAT EACH SIDE IS HELD TO. data.0/4/5/7 are recorded on BOTH sides and are the ordering statement — a length sort moves data.4 and data.5 past each other, a missing rank split or a collation change moves data.0. data.8/13/14 are recorded per side: 8 is the first divergence, 13 is the last member of the 0.2500 block and 14 the first member of the 0.2308 block, so a change that leaked a name ACROSS a block boundary reports as drift on both sides even though the within-block order is free. If Scryfall's data.8/13/14 move while the blocks hold, their internal ordinal moved and this recording is what says so.\n\nRE-RECORDED 2026-12-27: Scryfall's data.4 and data.13 moved to Serene Master and Serpentine, each a swap inside a tied block (Serene Master and Serra Avenger both score 4/13). The blocks and the 20 names are unchanged.",
 				"scryfall": {
 					"status": 200,
 					"expect": {
 						"object": "catalog",
 						"total_values": 20,
 						"data.0": "Seraph",
-						"data.4": "Serra Avenger",
+						"data.4": "Serene Master",
 						"data.5": "Serenity",
 						"data.7": "Serum Tank",
 						"data.8": "Serum Snare",
-						"data.13": "Serra Angel",
+						"data.13": "Serpentine",
 						"data.14": "Serra Avatar"
 					}
 				},
@@ -399,53 +411,13 @@
 			"name": "search-include-multilingual-khm-page-1",
 			"method": "GET",
 			"path": "/cards/search?include_multilingual=true&order=set&q=e%3Akhm&unique=prints",
-			"known_deviation": {
-				"reason": "ONE cause left, and it is not an ordering one. Re-measured 2026-08-16 after the sort-key work: total_cards is 4035 on BOTH sides (the 18 Arena-rebalanced A-* rows are imported now that the paper-only filter came off), page 1 leads with khm/1 en Axgard Braggart on both, and page 2 leads with khm/16 zht Invoke the Divine on both — so the collector-number key, the name/tiebreak chain and the annex's language order all agree end to end.\nWHAT REMAINS: `purchase_uris` on the A-* rows. Those printings are Arena-only, and Scryfall omits the key entirely for a digital-only printing while this port still derives tcgplayer/cardmarket search links from the card name. It rides in with the import-filter change that added the rows, not with the ordering work, and it fires on every page that contains an A-* row.",
-				"scryfall": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 4035,
-						"data.0.collector_number": "1",
-						"data.0.lang": "en"
-					}
-				},
-				"ours": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 4035,
-						"data.0.collector_number": "1",
-						"data.0.lang": "en"
-					}
-				}
-			}
+			"note": "Byte-compared since 2026-12-27, when page 1 (khm/1 en first) held the same 175 rows on both sides, 4,017 in all. It was a KNOWN_DEVIATION over `purchase_uris` on the 18 Arena-only A-* rows; those rows have since left both sides."
 		},
 		{
 			"name": "search-include-multilingual-khm-page-2",
 			"method": "GET",
 			"path": "/cards/search?include_multilingual=true&order=set&page=2&q=e%3Akhm&unique=prints",
-			"known_deviation": {
-				"reason": "ONE cause left, and it is not an ordering one. Re-measured 2026-08-16 after the sort-key work: total_cards is 4035 on BOTH sides (the 18 Arena-rebalanced A-* rows are imported now that the paper-only filter came off), page 1 leads with khm/1 en Axgard Braggart on both, and page 2 leads with khm/16 zht Invoke the Divine on both — so the collector-number key, the name/tiebreak chain and the annex's language order all agree end to end.\nWHAT REMAINS: `purchase_uris` on the A-* rows. Those printings are Arena-only, and Scryfall omits the key entirely for a digital-only printing while this port still derives tcgplayer/cardmarket search links from the card name. It rides in with the import-filter change that added the rows, not with the ordering work, and it fires on every page that contains an A-* row.",
-				"scryfall": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 4035,
-						"data.0.collector_number": "16",
-						"data.0.lang": "zht"
-					}
-				},
-				"ours": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 4035,
-						"data.0.collector_number": "16",
-						"data.0.lang": "zht"
-					}
-				}
-			}
+			"note": "Byte-compared since 2026-12-27, when page 2 (khm/16 zht first) held the same 175 rows on both sides, 4,017 in all. It was a KNOWN_DEVIATION over `purchase_uris` on the 18 Arena-only A-* rows; those rows have since left both sides."
 		},
 		{
 			"name": "multiverse-es-mom-230",
@@ -815,21 +787,21 @@
 			"method": "GET",
 			"path": "/cards/search?order=cubecobra&q=e%3Akhm&unique=prints",
 			"known_deviation": {
-				"reason": "NOT AN ORDERING DEFECT, AND NOT A PARAMETER SCRYFALL IMPLEMENTS. Four sweep findings traced here; this entry closes them so nobody reinvestigates it as a sort bug.\n\nTHE EVIDENCE, measured 2026-08-17 in six serial requests to api.scryfall.com over `e:khm unique=prints` (425 rows). `order=cubecobra` is BYTE-IDENTICAL to `order=name` in BOTH directions — raw bodies equal, same 425 ids in the same sequence, and `next_page` on the cubecobra response carries `order=name`, not `order=cubecobra`.\n\nAND THE FALLBACK IS NOT SPECIFIC TO `cubecobra`, which is the measurement that settles what to do about it. `order=elo` — a value invented for this test that no one documents — comes back byte-identical to both of them, 425 rows, `next_page` order=name, no warning. Meanwhile `order=review`, which Scryfall DOES document, answers a genuinely different order (Battlefield Raptor, Codespell Cleric, Usher of the Fallen) and echoes `order=review`. So api.scryfall.com does not accept `cubecobra` and decline to implement it: it does not RECOGNISE it, and silently coerces every unrecognised order to `name`, exactly as it does a typo.\n\nTHE DECISION IS TO KEEP OUR IMPLEMENTATION, deliberately, and the byte-identity above is why rather than why not.\n  1. Matching the fallback would not be matching a documented Scryfall behaviour. It would be matching Scryfall's UNKNOWN-PARAMETER COERCION, which the `elo` probe shows is all this is.\n  2. This route already implements that coercion. `order=elo` here answers 200 sorted by name, same as Scryfall. `cubecobra` diverges only because this project RECOGNISES the word. To match, the vocabulary would have to be made smaller on purpose — to forget a word it knows — and no rule in this repo asks for that.\n  3. Parity's purpose is that a client written against api.scryfall.com gets the same answer here. No such client sends `order=cubecobra`: Scryfall neither documents it nor treats it as anything but a typo, so there is no reason for one to exist. The only caller who sends it is written against THIS project, and that caller wants the ordering.\n  4. The cost is not zero. `cubecobra_score` is a corpus-global PERCENT_RANK over the distinct card names of the whole corpus (engine/wasm-import/src/lib.rs), stored as a column and sorted on. Matching the fallback would strand that pipeline to win byte-parity on a query nobody makes.\n  5. And the asymmetry runs one way. A caller who wanted name order can ask for `order=name` and get byte-identical answers from both sides; a caller who wanted cubecobra order has no other way to ask.\n\n`next_page` ECHOING `cubecobra` IS PART OF THE SAME DECISION, not a second one: page 1 comes back in cubecobra order, so a `next_page` that said `order=name` would page 2 by name and split one result set across two orderings. scripts/parity-sweep.ts classifies this UNSUPPORTED for the same reason.\n\nONE ADJACENT DIVERGENCE, RECORDED HERE AND NOT CHASED: on an order it does not recognise this route emits a `warnings` array (\"Unrecognized order 'elo'; sorted by name instead.\") where api.scryfall.com emits none. That is about UNKNOWN orders, not about `cubecobra`, and it is not what these four findings were.\n\nWHAT EACH SIDE IS HELD TO. Scryfall's recording is its name-order answer, which is fully determined and cannot drift; if it ever stops matching `order=name`, Scryfall has started implementing something. Ours records that data.0 is NOT the name-order row. A change to `Village Rites` there is DRIFT, not a failure, and means the nightly cubecobra table moved — re-measure and re-record.",
+				"reason": "NOT AN ORDERING DEFECT, AND NOT A PARAMETER SCRYFALL IMPLEMENTS. Four sweep findings traced here; this entry closes them so nobody reinvestigates it as a sort bug.\n\nTHE EVIDENCE, measured 2026-08-17 in six serial requests to api.scryfall.com over `e:khm unique=prints` (425 rows). `order=cubecobra` is BYTE-IDENTICAL to `order=name` in BOTH directions — raw bodies equal, same 425 ids in the same sequence, and `next_page` on the cubecobra response carries `order=name`, not `order=cubecobra`.\n\nAND THE FALLBACK IS NOT SPECIFIC TO `cubecobra`, which is the measurement that settles what to do about it. `order=elo` — a value invented for this test that no one documents — comes back byte-identical to both of them, 425 rows, `next_page` order=name, no warning. Meanwhile `order=review`, which Scryfall DOES document, answers a genuinely different order (Battlefield Raptor, Codespell Cleric, Usher of the Fallen) and echoes `order=review`. So api.scryfall.com does not accept `cubecobra` and decline to implement it: it does not RECOGNISE it, and silently coerces every unrecognised order to `name`, exactly as it does a typo.\n\nTHE DECISION IS TO KEEP OUR IMPLEMENTATION, deliberately, and the byte-identity above is why rather than why not.\n  1. Matching the fallback would not be matching a documented Scryfall behaviour. It would be matching Scryfall's UNKNOWN-PARAMETER COERCION, which the `elo` probe shows is all this is.\n  2. This route already implements that coercion. `order=elo` here answers 200 sorted by name, same as Scryfall. `cubecobra` diverges only because this project RECOGNISES the word. To match, the vocabulary would have to be made smaller on purpose — to forget a word it knows — and no rule in this repo asks for that.\n  3. Parity's purpose is that a client written against api.scryfall.com gets the same answer here. No such client sends `order=cubecobra`: Scryfall neither documents it nor treats it as anything but a typo, so there is no reason for one to exist. The only caller who sends it is written against THIS project, and that caller wants the ordering.\n  4. The cost is not zero. `cubecobra_score` is a corpus-global PERCENT_RANK over the distinct card names of the whole corpus (engine/wasm-import/src/lib.rs), stored as a column and sorted on. Matching the fallback would strand that pipeline to win byte-parity on a query nobody makes.\n  5. And the asymmetry runs one way. A caller who wanted name order can ask for `order=name` and get byte-identical answers from both sides; a caller who wanted cubecobra order has no other way to ask.\n\n`next_page` ECHOING `cubecobra` IS PART OF THE SAME DECISION, not a second one: page 1 comes back in cubecobra order, so a `next_page` that said `order=name` would page 2 by name and split one result set across two orderings. scripts/parity-sweep.ts classifies this UNSUPPORTED for the same reason.\n\nONE ADJACENT DIVERGENCE, RECORDED HERE AND NOT CHASED: on an order it does not recognise this route emits a `warnings` array (\"Unrecognized order 'elo'; sorted by name instead.\") where api.scryfall.com emits none. That is about UNKNOWN orders, not about `cubecobra`, and it is not what these four findings were.\n\nWHAT EACH SIDE IS HELD TO. Scryfall's recording is its name-order answer, which is fully determined and cannot drift; if it ever stops matching `order=name`, Scryfall has started implementing something. Ours records that data.0 is NOT the name-order row. A change to `Village Rites` there is DRIFT, not a failure, and means the nightly cubecobra table moved — re-measure and re-record.\n\nRE-RECORDED 2026-12-27: 407 rows on both sides, since the 18 A-* rows left both, so name order now starts with Absorb Identity.",
 				"scryfall": {
 					"status": 200,
 					"expect": {
 						"object": "list",
-						"total_cards": 425,
-						"data.0.name": "A-Alrund, God of the Cosmos // A-Hakka, Whispering Raven",
-						"data.0.collector_number": "A-40"
+						"total_cards": 407,
+						"data.0.name": "Absorb Identity",
+						"data.0.collector_number": "383"
 					}
 				},
 				"ours": {
 					"status": 200,
 					"expect": {
 						"object": "list",
-						"total_cards": 425,
+						"total_cards": 407,
 						"data.0.name": "Village Rites",
 						"data.0.collector_number": "117"
 					}
@@ -990,70 +962,25 @@
 			"name": "search-unique-cards-khm-gods",
 			"method": "GET",
 			"path": "/cards/search?order=set&q=e%3Akhm+t%3Agod&unique=cards",
-			"note": "`e:khm t:god` asked under all three uniques on 2026-08-17, and the PAIRING is the point rather than any one count: without it a future reader cannot tell which mechanism moved a changed `unique=art` number. `unique=cards` is 13 -- the twelve paper gods plus `khm/A-40` A-Alrund, which is a different CARD and so a row of its own -- and it byte-compares clean, A-* row included."
+			"note": "`e:khm t:god` asked under all three uniques, and the PAIRING is the point rather than any one count: without it a future reader cannot tell which mechanism moved a changed `unique=art` number. `unique=cards` is 12, the twelve paper gods (it was 13 while `khm/A-40` was in both corpora)."
 		},
 		{
 			"name": "search-unique-prints-khm-gods",
 			"method": "GET",
 			"path": "/cards/search?order=set&q=e%3Akhm+t%3Agod&unique=prints",
-			"note": "The second half of that pairing: `unique=prints` is 26, those 13 cards' printings, byte-clean in the same order. So the corpus, the collector-number sort key and the Alchemy A-* rows all agree with api.scryfall.com under both uniques, and the ONLY thing that can move `unique=art` off 26 is the artwork dedupe itself -- which is what makes search-unique-art-khm-gods a statement about SCOPE and not about the store. Both counts are unmoved by 5d86e76's key change (`unique=printing` and `unique=card` do not move in either space)."
+			"note": "The second half of that pairing: `unique=prints` is 25, those 12 cards' printings, byte-clean in the same order (26 while `khm/A-40` was in both corpora). With both uniques matching, a mismatch in `unique=art` alone is the artwork dedupe itself."
 		},
 		{
 			"name": "search-unique-art-khm-gods",
 			"method": "GET",
 			"path": "/cards/search?order=set&q=e%3Akhm+t%3Agod&unique=art",
-			"known_deviation": {
-				"reason": "The one unique of the three that moves, and it moves by exactly one row: `khm/A-40`. Scryfall dedupes an artwork ACROSS cards, and A-Alrund carries Alrund's front and back illustrations unchanged, so its 26 printings collapse to 25 with the A-* row as the one that goes. This port's scope is PER-CARD — 5d86e76 made the key the whole face tuple, c7d8cf3 measured that dropping oracle_id from the scope reproduces both of Scryfall's numbers exactly (26 -> 25 here, 187 -> 174 on znr), and 5440875 deferred the change on purpose — so A-Alrund keeps an artwork of its own and this answers 26.\nWHY THIS IS RECORDED RATHER THAN FIXED: closing the scope needs a corpus-wide dense artwork id in place of `artwork_base[card] + gid`, a cross-partition dedupe in the gather (cross-card groups must be co-located in one partition to keep `unique=art` a per-partition row predicate, and today's partitioning is `fnv1a64/oracle_id/v1`), a deterministic tie-break on row identity that the per-card scope provably never needed, and a representative rule that search-unique-art-znr-creatures proves is not derivable at all. Sized on the served store it buys 102 cross-oracle groups over 417 rows.\nWHAT EACH SIDE STILL PROVES: both sides lead with khm/15 in the same order and differ only from data.3 on, where Scryfall has already dropped A-40 and moved khm/50 up. The sibling cases pin `unique=cards` 13 and `unique=prints` 26 byte-clean, so a change in the 25 or the 26 here is the artwork rule and nothing else.\nNOTE FOR A RUN AGAINST PRODUCTION: the deployed store has the Alchemy A-* rows missing from its search space entirely, and therefore answers 25 for a reason that has nothing to do with artwork. This case is written against the LOCAL corpus, the one the rest of this file already assumes (see search-include-multilingual-khm-page-1's 4035).",
-				"scryfall": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 25,
-						"data.0.collector_number": "15",
-						"data.3.collector_number": "50",
-						"data.3.name": "Cosima, God of the Voyage // The Omenkeel"
-					}
-				},
-				"ours": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 26,
-						"data.0.collector_number": "15",
-						"data.3.collector_number": "A-40",
-						"data.3.name": "A-Alrund, God of the Cosmos // A-Hakka, Whispering Raven"
-					}
-				}
-			}
+			"note": "Byte-compared since 2026-12-27: 25 rows, the same ids in the same order. It was a KNOWN_DEVIATION (26 here against 25) because artwork was deduplicated per card and `khm/A-40` kept one of its own. Artwork is deduplicated across cards now, and A-40 has left both sides."
 		},
 		{
 			"name": "search-unique-art-znr-creatures",
 			"method": "GET",
 			"path": "/cards/search?order=set&q=e%3Aznr+t%3Acreature&unique=art",
-			"known_deviation": {
-				"reason": "TWO mechanisms in one total, and only one of them is closable. 187 here against 174 on api.scryfall.com, a difference of exactly the 13 Alchemy rows znr/A-68, A-105, A-126, A-141, A-145, A-154, A-185, A-187, A-198, A-224, A-228, A-234 and A-238, which Scryfall folds into their paper originals by the same CROSS-CARD dedupe as search-unique-art-khm-gods.\nTHE OTHER FIVE ROWS ARE A PER-CARD REPRESENTATIVE CHOICE, AND IT IS NOT DERIVABLE — this is the half no scope change can reach. On five artworks the two sides keep different survivors: this engine answers znr/4, znr/23, znr/198, znr/220 and znr/225 where Scryfall answers znr/315, znr/318, znr/361, znr/365 and znr/367. Measured on 2026-08-17 by asking `e:znr t:creature` twice — `unique=prints` 230 rows against `unique=art` 174 — and labelling every merge. 39 of them are ONE shape: a base printing against its extended-art twin, agreeing on oracle_id, illustration_id, set, `released_at`, artist, rarity and frame effects, differing only in `extendedart`/`boosterfun` and the collector number. 35 resolve to the base printing and 4 to the extended-art one. znr/198 loses to znr/361 as well, in a three-row group that is not one of the 39, which is why the result differs on 5 rows and not 4. znr/5 against znr/316 is byte-for-byte the same comparison as znr/4 against znr/315 and goes the OTHER way.\nAn exhaustive sweep over every key api.scryfall.com puts on the card object finds no field whose ordering picks the winner and — the stronger statement — no field whose base-vs-extended delta even SEPARATES the 4 from the 35. Narrowed to a single pair the answer does not move: `e:znr (cn:4 or cn:315) unique=art` is still znr/315, `(cn:2 or cn:314)` is znr/2, `(cn:198 or cn:361)` is znr/361. So it is a fixed internal ordinal on Scryfall's side — `DISTINCT ON` over the filtered set against row identity in their own table — and not query noise, and nothing they publish exposes it. `prefer_score` DESC, what `group_representative` already uses, agrees with 58 of the 65 live-labelled decisions and no available alternative does better, so it stays. DO NOT re-derive this: the dead end has been walked to its end twice (c7d8cf3 over the bulk, 5440875 over the API), and it is here so nobody walks it a third time.\nThe recorded rows are the FIRST divergence on each side (data.2, the znr/4-against-znr/315 merge) plus the block Scryfall's five winners occupy, so a change in either the scope or the representative rule reports as drift.",
-				"scryfall": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 174,
-						"data.0.collector_number": "2",
-						"data.2.collector_number": "5",
-						"data.167.collector_number": "315",
-						"data.171.collector_number": "367"
-					}
-				},
-				"ours": {
-					"status": 200,
-					"expect": {
-						"object": "list",
-						"total_cards": 187,
-						"data.0.collector_number": "2",
-						"data.2.collector_number": "4",
-						"data.15.collector_number": "23"
-					}
-				}
-			}
+			"note": "Byte-compared since 2026-12-27: 174 rows, the same ids in the same order. It was a KNOWN_DEVIATION (187 here against 174) over the 13 Alchemy rows and over which of two printings represents a shared artwork. The rows have left both sides, and the representative comes from the measured table, not from a rule: no field on the card object predicts it."
 		},
 		{
 			"name": "search-unique-art-null-back-keeps-both-itlimoc",
@@ -1623,22 +1550,7 @@
 			"name": "search-pow-plus-tou-arithmetic-is-not-scryfalls",
 			"method": "GET",
 			"path": "/cards/search?q=pow%2Btou%3C6+ci%3C%3Dbr+-ci%3Dc+t%3Acreature",
-			"known_deviation": {
-				"reason": "ARITHMETIC IN A NUMERIC TERM IS UPSTREAM'S EXTENSION, NOT SCRYFALL SYNTAX, and this is its recorded witness on the compat surface. Measured 2026-10-03: api.scryfall.com answers `pow+tou<6`, `pow+tou=4`, `cmc+1<pow`, `tou*2<pow` and this query with a plain 404 `not_found` and no `warnings` key — the expression is not an error there, it simply matches nothing — while this port evaluates it (3,548 cards that day; the count is not recorded here because it moves with the corpus). It is kept for the reason the regexes on extra columns are kept: answering where Scryfall answers nothing costs a searcher nothing, and `/search` shares the parser.\nIT IS NOT A SYNONYM FOR `pt`. Scryfall's own keyword for the sum is `pt`/`powtou` (the four cases above), and the two differ on multi-face cards: `pt` is the FRONT face's power plus toughness, `pow+tou` the existential cross product `pow` and `tou` are each compared over. On Delver of Secrets // Insectile Aberration (1/1 // 3/2) `pt=2` is 1 and `pt=5`, `pt=3`, `pt=4` are 404 on Scryfall; `pow+tou` here answers all four. A client that wants Scryfall's answer writes `pt`.\nWHAT EACH SIDE IS HELD TO: the status and the envelope's object only. If api.scryfall.com ever answers 200 here it has grown arithmetic, and this case should be re-measured against it rather than re-recorded.",
-				"scryfall": {
-					"status": 404,
-					"expect": {
-						"object": "error",
-						"code": "not_found"
-					}
-				},
-				"ours": {
-					"status": 200,
-					"expect": {
-						"object": "list"
-					}
-				}
-			}
+			"note": "Arithmetic in a numeric term is upstream's extension, not Scryfall syntax. api.scryfall.com answers `pow+tou<6` with a plain 404 `not_found` and no `warnings` key, and since the compat route stopped evaluating it this side does too (byte-compared since 2026-12-27; before that it was a KNOWN_DEVIATION, 200 here). Scryfall's own keyword for the sum is `pt`/`powtou`, the four cases above."
 		},
 		{
 			"name": "search-pt-is-the-front-face-delver",
@@ -1955,9 +1867,9 @@
 		{
 			"name": "search-report-r35-backslash-does-not-escape-a-quote-on-scryfall",
 			"method": "GET",
-			"path": "/cards/search?q=%21%22Kami+of+Mourning%22+o%3A%22perpetually+gains+%5C%22Whenever%22",
+			"path": "/cards/search?q=%21%22Kami+of+Mourning%22+o%3A%22perpetually+gains+%5C%22When%22",
 			"known_deviation": {
-				"reason": "mtg-seeker report R35 (2026-10-04), NOT FIXED — recorded. The report's query ends `o:\"perpetually gains \\\"Whenever\" o:\"return this card from your graveyard\"`: Scryfall 3 cards, this port 5 (Forgeborn Phoenix and Kami of Mourning extra, both through that last pair of terms). The cause is not which text is searched. api.scryfall.com has NO backslash escape inside a quoted string: the phrase ends at the next quote character, so the first term is the phrase `perpetually gains \\` — a literal backslash no oracle text holds — and what follows (`Whenever`, then a quoted ` o:`, then bare words) are name terms that match nothing. This port's lexer follows upstream #905, where `\\\"` is an escaped quote inside the phrase, so the same text is the phrase `perpetually gains \"whenever` and matches. Measured 2026-10-04 scoped to Kami of Mourning (\"…perpetually gains \\\"Whenever a creature you control…\\\"\"): this case, the backslash form, is 404 on Scryfall and 1 here; the single-quoted spelling `o:'perpetually gains \"Whenever'` is 1 on both; `o:\"gains \\\"\"` is 404 there; an unclosed `o:\"whenever` is 1 there (not measured here). Left alone because the fix is the shared lexer's quote rule (src/parser/tokenizer.ts and vendor hand_parser.py, pinned to agree by fixtures, and upstream-compatible on `/search`), which is outside x65's text-semantics scope: it needs a Scryfall-route-only reading of quotes, and a decision about unclosed quotes with it.",
+				"reason": "mtg-seeker report R35 (2026-10-04), NOT FIXED — recorded. The report's query ends `o:\"perpetually gains \\\"Whenever\" o:\"return this card from your graveyard\"`: Scryfall 3 cards, this port 5 (Forgeborn Phoenix and Kami of Mourning extra, both through that last pair of terms). The cause is not which text is searched. api.scryfall.com has NO backslash escape inside a quoted string: the phrase ends at the next quote character, so the first term is the phrase `perpetually gains \\` — a literal backslash no oracle text holds — and what follows (`Whenever`, then a quoted ` o:`, then bare words) are name terms that match nothing. This port's lexer follows upstream #905, where `\\\"` is an escaped quote inside the phrase, so the same text is the phrase `perpetually gains \"whenever` and matches. Measured 2026-10-04 scoped to Kami of Mourning (\"…perpetually gains \\\"Whenever a creature you control…\\\"\"): this case, the backslash form, is 404 on Scryfall and 1 here; the single-quoted spelling `o:'perpetually gains \"Whenever'` is 1 on both; `o:\"gains \\\"\"` is 404 there; an unclosed `o:\"whenever` is 1 there (not measured here). Left alone because the fix is the shared lexer's quote rule (src/parser/tokenizer.ts and vendor hand_parser.py, pinned to agree by fixtures, and upstream-compatible on `/search`), which is outside x65's text-semantics scope: it needs a Scryfall-route-only reading of quotes, and a decision about unclosed quotes with it. The witness was `Whenever` until 2026-12-27: Kami of Mourning's text now reads \"When …\", which made the old query 404 on both sides and left the case proving nothing.",
 				"scryfall": {
 					"status": 404,
 					"expect": {
@@ -2094,12 +2006,12 @@
 			"method": "GET",
 			"path": "/cards/search?q=t%3Ainstant+o%3A%2F%28%3F%3Dd%29%28%3F%3Dde%29%28%3F%3Ddes%29%28%3F%3Ddest%29%28%3F%3Ddestr%29destroy+target+creature%2F",
 			"known_deviation": {
-				"reason": "THE RESIDUE OF x66's \"too complex\" rule: a pattern Scryfall runs and this engine's own static budget (parser/regex-budget.ts, upstream #1047) does not. Five lookarounds cost 15 of Scryfall's 90 and run there — 152 instants on api.scryfall.com 2026-10-03 — while the engine admits four. The port used to answer `400 Search query contains an unsupported regular expression.` for the whole query; it now drops the one term with Scryfall's own sentence and answers the rest, so the FAILURE MODE is Scryfall's even though the threshold is not. The same holds for more than 64 constructs (Scryfall runs 89 dots or 82 `\\w`), an open-ended `{m,}` with m over 1, and a pattern over 256 UTF-8 bytes that is under 248 characters. It is the safe direction for a client that validates here and ships to Scryfall: the port refuses loudly what Scryfall would have run, never the reverse. Raising the engine's bound is a cost decision — every lookaround pattern scans the corpus on the backtracking engine.",
+				"reason": "THE RESIDUE OF x66's \"too complex\" rule: a pattern Scryfall runs and this engine's own static budget (parser/regex-budget.ts, upstream #1047) does not. Five lookarounds cost 15 of Scryfall's 90 and run there — 153 instants on api.scryfall.com 2026-12-27 — while the engine admits four. The port used to answer `400 Search query contains an unsupported regular expression.` for the whole query; it now drops the one term with Scryfall's own sentence and answers the rest, so the FAILURE MODE is Scryfall's even though the threshold is not. The same holds for more than 64 constructs (Scryfall runs 89 dots or 82 `\\w`), an open-ended `{m,}` with m over 1, and a pattern over 256 UTF-8 bytes that is under 248 characters. It is the safe direction for a client that validates here and ships to Scryfall: the port refuses loudly what Scryfall would have run, never the reverse. Raising the engine's bound is a cost decision — every lookaround pattern scans the corpus on the backtracking engine.",
 				"scryfall": {
 					"status": 200,
 					"expect": {
 						"object": "list",
-						"total_cards": 152
+						"total_cards": 153
 					}
 				},
 				"ours": {

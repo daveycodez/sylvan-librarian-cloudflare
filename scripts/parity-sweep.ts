@@ -2048,6 +2048,11 @@ interface PeripheralCase {
 	 * that does not say why is indistinguishable from a bug someone got tired of.
 	 */
 	ledger?: string;
+	/**
+	 * The same, for one `Cache-Control` pair alone: Scryfall's 48 hours (IMAGE_TIER_CACHE_CONTROL)
+	 * against the card tier here (CARD_TIER_CACHE_CONTROL). Any other difference stays NEW.
+	 */
+	cacheLedger?: string;
 }
 
 const peripheral: PeripheralCase[] = [];
@@ -2058,7 +2063,7 @@ function addPeripheral(
 	group: PeripheralCase["group"],
 	path: string,
 	covers: string[],
-	extra: { method?: string; body?: string; ledger?: string } = {},
+	extra: { method?: string; body?: string; ledger?: string; cacheLedger?: string } = {},
 ): void {
 	const key = `${extra.method ?? "GET"} ${path} ${extra.body ?? ""}`;
 	if (seenPeripheral.has(key)) return;
@@ -2081,6 +2086,23 @@ const FORMAT_ROUTES: [string, string, string][] = [
 	["setnum", "/cards/khm/1", "?"],
 	["setnumlang", "/cards/khm/1/ja", "?"],
 ];
+/**
+ * The requests that answer from the reference mirror, the only ones MIRRORED_CACHE_CONTROL is
+ * excused on: GET or HEAD of `/sets` and one set (by code, id or TCGplayer id, misses included), a
+ * catalog this port publishes, and `/symbology`. By request and not by group, because the `http`
+ * family probes them too. A longer path, an unknown catalog, another method and the computed
+ * `/symbology/parse-mana` never serve mirrored data, so the header would be a bug on them.
+ */
+const MIRRORED_PATH_RE = new RegExp(
+	`^/(?:sets(?:/(?:tcgplayer/)?[^/?]+)?|catalog/(?:${CATALOG_NAMES.join("|")})|symbology)/?(?:\\?|$)`,
+);
+const servesMirror = (method: string, path: string): boolean =>
+	(method === "GET" || method === "HEAD") && MIRRORED_PATH_RE.test(path);
+
+/** Scryfall's 48-hour tier, and this port's card tier (`CARDS_CACHE` in routes.ts). */
+const IMAGE_TIER_CACHE_CONTROL = "public, max-age=172800";
+const CARD_TIER_CACHE_CONTROL = "public, max-age=57600, stale-while-revalidate=86400";
+
 /**
  * `/cards/named` is the ONE route whose cache tier this port declines to copy: Scryfall sends 48
  * hours there and 16 everywhere else. See the README's deviations list and the block above
@@ -2105,18 +2127,21 @@ const SEARCH_IMAGE_TIER_LEDGER =
 	"ignored and a List of card objects comes back. This port ties the image tier to serving an image.";
 
 for (const [route, base, sep] of FORMAT_ROUTES) {
+	// An image redirect has Scryfall's 48 hours here too, so `named` is excused for its cards only,
+	// and `search`, which ignores the parameter, for `image` only.
 	const routeLedger = route === "named" ? NAMED_TIER_LEDGER : undefined;
+	const imageLedger = route === "search" ? SEARCH_IMAGE_TIER_LEDGER : undefined;
 	for (const format of ["json", "text", "csv", "image", "bogus", "CSV"]) {
 		addPeripheral(
 			`format-${route}-${format}`,
 			"formats",
 			`${base}${sep}format=${format}`,
 			[`format:${route}:${format}`],
-			{ ledger: routeLedger ?? (format === "image" && route === "search" ? SEARCH_IMAGE_TIER_LEDGER : undefined) },
+			{ cacheLedger: format === "image" ? imageLedger : routeLedger },
 		);
 	}
 	addPeripheral(`format-${route}-pretty`, "formats", `${base}${sep}pretty=true`, [`pretty:${route}`], {
-		ledger: routeLedger,
+		cacheLedger: routeLedger,
 	});
 }
 // `/cards/random` answers a different card every call, so only its STATUS, content type and tier
@@ -2126,20 +2151,20 @@ for (const format of ["json", "text", "csv", "image"])
 	addPeripheral(`format-random-${format}`, "formats", `/cards/random?format=${format}`, [`format:random:${format}`]);
 
 // image sub-parameters, including the two Scryfall falls back on rather than rejecting
-for (const version of ["small", "normal", "large", "png", "art_crop", "border_crop", "bogus"])
-	addPeripheral(
-		`format-image-version-${version}`,
-		"formats",
-		`${NAMED}&format=image&version=${version}`,
-		[`image:version:${version}`],
-		{ ledger: NAMED_TIER_LEDGER },
-	);
+for (const version of ["small", "normal", "large", "png", "art_crop", "border_crop", "display", "jpeg", "bogus"])
+	addPeripheral(`format-image-version-${version}`, "formats", `${NAMED}&format=image&version=${version}`, [
+		`image:version:${version}`,
+	]);
 for (const face of ["front", "back", "sideways"])
-	addPeripheral(`format-image-face-${face}`, "formats", `${NAMED}&format=image&face=${face}`, [`image:face:${face}`], {
-		ledger: NAMED_TIER_LEDGER,
-	});
+	addPeripheral(`format-image-face-${face}`, "formats", `${NAMED}&format=image&face=${face}`, [`image:face:${face}`]);
 // A two-image layout, where `back` is a different picture rather than the same one.
 addPeripheral("format-image-dfc-back", "formats", "/cards/khm/1?format=image&face=back", ["image:face:dfc-back"]);
+// A card whose pictures are on its faces, and a two-faced card with one picture.
+addPeripheral("format-image-two-image", "formats", "/cards/isd/51?format=image", ["image:face:two-image-front"]);
+addPeripheral("format-image-two-image-back", "formats", "/cards/isd/51?format=image&face=back", [
+	"image:face:two-image-back",
+]);
+addPeripheral("format-image-split-back", "formats", "/cards/dis/149?format=image&face=back", ["image:face:split-back"]);
 
 // CSV over paging, quoting, and every cell rule that has an edge
 addPeripheral("csv-page1-of-many", "formats", "/cards/search?q=t%3Agoblin&order=name&format=csv", [
@@ -2177,7 +2202,7 @@ addPeripheral("csv-pretty-ignored", "formats", `${FORMAT_SEARCH}&format=csv&pret
 addPeripheral("csv-head", "formats", `${FORMAT_SEARCH}&format=csv`, ["csv:head"], { method: "HEAD" });
 // The format families' error shapes: a miss, an ambiguity and a bad address, each asked in csv.
 addPeripheral("format-named-miss-csv", "formats", "/cards/named?exact=Zzzzzz+Nope&format=csv", ["format:named:miss"], {
-	ledger: NAMED_TIER_LEDGER,
+	cacheLedger: NAMED_TIER_LEDGER,
 });
 addPeripheral(
 	"format-named-ambiguous-csv",
@@ -2185,7 +2210,7 @@ addPeripheral(
 	"/cards/named?fuzzy=bolt&format=csv",
 	["format:named:ambiguous"],
 	{
-		ledger: NAMED_TIER_LEDGER,
+		cacheLedger: NAMED_TIER_LEDGER,
 	},
 );
 addPeripheral("format-id-miss-text", "formats", "/cards/00000000-0000-0000-0000-000000000001?format=text", [
@@ -2904,7 +2929,9 @@ async function runCase(c: SweepCase): Promise<void> {
 		if (await isAbsentFromStore(row.id)) absentFromStoreCount++;
 		else presentButDropped++;
 	}
-	const fullyExplained = unexplained.length === 0 && onlyOurs.length === 0;
+	// Explained means an import filter was SEEN to exclude a row. Two pages with the same rows and
+	// different totals explain nothing: the rows behind the difference are on a later page.
+	const fullyExplained = policyReasons.size > 0 && unexplained.length === 0 && onlyOurs.length === 0;
 	const membershipClass: Classification = fullyExplained
 		? "CORPUS-POLICY"
 		: presentButDropped > 0
@@ -3325,12 +3352,33 @@ async function runPeripheralCase(c: PeripheralCase): Promise<void> {
 		// ledgered per HEADER rather than per case: a case-level ledger would also absorb a status or
 		// body divergence on the same route. Only the exact pair is excused, so Scryfall changing its
 		// own tier still surfaces as NEW.
-		if (header === "cache-control" && theirsValue === "public" && oursValue === MIRRORED_CACHE_CONTROL) {
+		if (
+			header === "cache-control" &&
+			servesMirror(method, c.path) &&
+			theirsValue === "public" &&
+			oursValue === MIRRORED_CACHE_CONTROL
+		) {
 			record({
 				classification: "LEDGERED",
 				label: c.group,
 				kind: `header:${header}`,
 				detail: `scryfall ${theirsValue}, ours ${oursValue} — LEDGERED: reference data holds for an hour here; Scryfall leaves it to heuristics`,
+				caseName: c.name,
+				path: `${method} ${c.path}`,
+			});
+			continue;
+		}
+		if (
+			header === "cache-control" &&
+			c.cacheLedger &&
+			theirsValue === IMAGE_TIER_CACHE_CONTROL &&
+			oursValue === CARD_TIER_CACHE_CONTROL
+		) {
+			record({
+				classification: "LEDGERED",
+				label: c.group,
+				kind: `header:${header}`,
+				detail: `scryfall ${theirsValue ?? "(absent)"}, ours ${oursValue ?? "(absent)"} — LEDGERED: ${c.cacheLedger}`,
 				caseName: c.name,
 				path: `${method} ${c.path}`,
 			});
