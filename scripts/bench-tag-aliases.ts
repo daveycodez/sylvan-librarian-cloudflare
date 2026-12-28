@@ -30,7 +30,15 @@ import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { encodeTagAliases } from "../src/engine/tag-aliases";
+import { formatManifestKey } from "../src/engine/store-kv";
+import { withoutTagAliasIndex } from "../src/engine/tag-alias-index";
+import {
+	type AliasBuild,
+	encodeTagAliases,
+	hasTagAliasIndex,
+	readTagAliasValue,
+	tagAliasesKeyFor,
+} from "../src/engine/tag-aliases";
 import { syntheticStore } from "./eager-functions";
 
 const { values: args, positionals: bundles } = parseArgs({
@@ -93,13 +101,25 @@ if (args.kv) {
 } else {
 	for (const [key, value] of Object.entries(await syntheticStore())) store.set(key, Buffer.from(value, "base64"));
 }
-const aliasKey = [...store.keys()].find((key) => key.startsWith("store:card-aliases-"));
-if (!aliasKey) throw new Error("the KV values hold no alias map");
+// The map the Worker will ask for: a store's snapshot may hold its rollback build's beside it.
+const manifest = store.get(formatManifestKey());
+if (!manifest) throw new Error(`the KV values hold no ${formatManifestKey()}`);
+const aliasKey = tagAliasesKeyFor(JSON.parse(new TextDecoder().decode(manifest)) as AliasBuild);
+if (!aliasKey || !store.has(aliasKey))
+	throw new Error(`the KV values hold no alias map for their manifest: ${aliasKey}`);
 const fixture = join(import.meta.dir, "../tests/fixtures/tag-aliases.json");
-const map = args.kv ? new TextDecoder().decode(store.get(aliasKey)) : readFileSync(fixture, "utf8");
+// Without the index a snapshot's map may carry already, which would put one in every arm.
+const map = withoutTagAliasIndex(
+	args.kv ? new TextDecoder().decode(store.get(aliasKey)) : readFileSync(fixture, "utf8"),
+);
 const encoded = await encodeTagAliases(map);
 if (!encoded.indexed) throw new Error("the alias map cannot be indexed");
 const VALUES = { tables: new TextEncoder().encode(map), indexed: encoded.bytes };
+for (const [form, value] of Object.entries(VALUES)) {
+	const opens = hasTagAliasIndex(await readTagAliasValue(value));
+	if (opens !== (form === "indexed"))
+		throw new Error(`the "${form}" value opens ${opens ? "with" : "without"} an index`);
+}
 
 const ARMS = [
 	{ name: "before, tables", bundle: bundles[0] as string, value: VALUES.tables },

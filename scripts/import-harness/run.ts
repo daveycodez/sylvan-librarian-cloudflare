@@ -841,7 +841,7 @@ async function main(): Promise<number> {
 	}
 
 	// The tag alias value — published with an index that answers, and the native builder's byte for byte.
-	const aliasMap = await checkTagAliases(kv, oracle.nativeDir ?? null);
+	const aliasMap = await checkTagAliases(kv, corpus, oracle.nativeDir ?? null);
 	console.log("");
 	for (const line of aliasMap.lines) console.log(line);
 	if (!aliasMap.ok) {

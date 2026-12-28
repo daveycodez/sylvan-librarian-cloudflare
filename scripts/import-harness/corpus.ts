@@ -70,10 +70,10 @@ function slugId(slug: string): string {
 }
 
 /** An alias the first two tags of each dump both claim, which makes it a fold group. */
-export const SHARED_ALIAS = "Shared Spelling";
+const SHARED_ALIAS = "Shared Spelling";
 
 /** The aliases of the tag at `place` in its dump: one of its own, written as Scryfall's taggers do. */
-export function aliasesOfTag(slug: string, place: number): string[] {
+function aliasesOfTag(slug: string, place: number): string[] {
 	return [`Harness ${slug}`, ...(place < 2 ? [SHARED_ALIAS] : [])];
 }
 
