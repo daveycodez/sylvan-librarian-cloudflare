@@ -55,7 +55,7 @@ if (!OUT) {
 /** The compiled table, the bytes the builder `include_str!`s. */
 const COMPILED = join(import.meta.dir, "..", "engine", "builder", "src", "is_lists.tsv");
 
-/** `wrangler kv key get` as text, or null when the key is absent (publish-tag-aliases.ts kvGet). */
+/** `wrangler kv key get` as text, or null when the key is absent or could not be read. */
 async function kvGet(key: string): Promise<string | null> {
 	const target = await kvTargetArgs(REMOTE);
 	const proc = Bun.spawn([...wranglerArgv(), "kv", "key", "get", key, ...target], { stdout: "pipe", stderr: "pipe" });

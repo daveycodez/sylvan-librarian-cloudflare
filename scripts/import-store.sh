@@ -219,7 +219,7 @@ if [[ "${FORCE_IMPORT:-}" != "1" && -n "$STORE_AGE" ]]; then
 #     Not fatal, but loud: the symptom (alias tag spellings match nothing) is silent everywhere else.
 echo "==> Ensuring the live store's tag alias map is published..."
 bun scripts/publish-tag-aliases.ts --remote \
-    || echo "!!! Tag alias map not published — alias tag spellings match nothing until the next import."
+    || echo "!!! Tag alias map not checked or not updated (above). A map that was live still is; without one, alias tag spellings match nothing until the next import."
 echo "==> A store built $STORE_AGE is already live — skipping the import."
     echo "    (FORCE_IMPORT=1 rebuilds it anyway.)"
     exit 0
