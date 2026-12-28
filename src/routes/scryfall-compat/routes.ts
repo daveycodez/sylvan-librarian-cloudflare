@@ -470,8 +470,8 @@ function renderCard(
 		// takes the image tier. Compared by value rather than by identity so a second `no-cache`
 		// caller cannot appear later and quietly get the wrong lifetime.
 		const imageCache = cache["Cache-Control"] === RANDOM_CACHE["Cache-Control"] ? cache : IMAGE_CACHE;
-		// No scan comes first, for either face: a one-image printing carries a derived image map even
-		// then, and its URLs are 404s (trk/91/it, front and back, measured 2026-12-27).
+		// No scan comes first, for either face: a one-image printing carries an image map even then,
+		// and Scryfall refuses rather than redirect to its placeholder (trk/91/it, measured 2026-12-27).
 		if (card.image_status === "missing") {
 			return scryfallJson(errorObject("validation_error", 422, NO_IMAGE_DETAILS), pretty, IMAGE_REFUSED_CACHE);
 		}

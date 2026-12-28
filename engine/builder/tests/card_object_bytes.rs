@@ -25,7 +25,7 @@ use serde_json::Value;
 use sylvan_store_builder::tags::TagData;
 use sylvan_store_builder::transform::{finalize, transform_row};
 
-const FIXTURES: [&str; 22] = [
+const FIXTURES: [&str; 23] = [
     "normal_bolt",
     "split_fire_ice",
     "transform_delver",
@@ -53,6 +53,8 @@ const FIXTURES: [&str; 22] = [
     "flip_back_face_creature",
     "art_series_unscanned",
     "no_illustration",
+    // A one-image printing with no scan: every image key is the placeholder (added 2026-12-27).
+    "unscanned_one_image",
 ];
 
 /// The fields the port's `CARD_OBJECT_FIELDS` asks the engine for (src/routes/scryfall-compat/objects.ts).

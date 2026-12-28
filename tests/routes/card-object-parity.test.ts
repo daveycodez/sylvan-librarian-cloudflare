@@ -704,6 +704,7 @@ const CASES: [string, Record<string, unknown>][] = [
 			],
 		},
 	],
+	["one image without a scan — every key the placeholder (trk/91/it)", { ...FULL, image_status: "missing" }],
 	["no illustration — the key is omitted, not null (unk/CAa)", { ...FULL, illustration_id: undefined }],
 ];
 
@@ -896,6 +897,13 @@ describe("card objects: Rust engine vs the TypeScript reference", () => {
 				expect(uris.jpeg, `${who} ${side}`).toMatch(new RegExp(`/normal/${side}/.*\\.jpg`));
 			}
 		}
+	});
+
+	test("an unscanned one-image printing sends the placeholder for every key, from both builders", () => {
+		const row = asRow({ ...FULL, image_status: "missing" });
+		const want = Object.fromEntries(SCRYFALL_IMAGE_KEYS.map((key) => [key, "https://cards.scryfall.io/soon.webp"]));
+		expect(toScryfallCard(row, BASE).image_uris).toEqual(want);
+		expect(JSON.parse(scryfall_card_from_row(JSON.stringify(row), BASE)).image_uris).toEqual(want);
 	});
 
 	test("image_uris carries Scryfall's twelve keys in Scryfall's order, top level and per face", () => {

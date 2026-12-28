@@ -54,6 +54,9 @@ pub(crate) const CARD_BACK_ID: &str = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
 /// different sizes of one path, not a stored pair. These five cost zero archive bytes, which is why
 /// they are a table and not a column.
 ///
+/// The one exception is to the VALUES: a one-image printing with no scan (`image_status: "missing"`)
+/// serves MISSING_IMAGE_URI for every key.
+///
 /// Each key is also a `version=` value of `format=image` (measured 2026-12-27).
 const IMAGE_EXTENSIONS: [(&str, &str); 12] = [
     ("small", "jpg"),
@@ -69,6 +72,10 @@ const IMAGE_EXTENSIONS: [(&str, &str); 12] = [
     ("crop", "webp"),
     ("jpeg", "jpg"),
 ];
+
+/// Scryfall's placeholder for a printing it has no scan of, bare of any cache-buster (trk/91/it,
+/// measured 2026-12-27; the 2026-08-16 bulk had errors.scryfall.com/soon.jpg).
+const MISSING_IMAGE_URI: &str = "https://cards.scryfall.io/soon.webp";
 
 /// The directory a size's files live in: its own name, except `jpeg`, which is `normal`'s file.
 fn image_directory(size: &str) -> &str {
@@ -432,6 +439,17 @@ fn write_image_uris(out: &mut Vec<u8>, scryfall_id: &str, updated_at: Option<u64
             out,
             &format!("https://cards.scryfall.io/{directory}/{face}/{first}/{second}/{scryfall_id}.{ext}{suffix}"),
         );
+    }
+    out.push(b'}');
+}
+
+/// Every image key, each the placeholder.
+fn write_missing_image_uris(out: &mut Vec<u8>) {
+    out.push(b'{');
+    let mut first_key = true;
+    for (size, _) in IMAGE_EXTENSIONS {
+        write_key(out, &mut first_key, size);
+        write_json_str(out, MISSING_IMAGE_URI);
     }
     out.push(b'}');
 }
@@ -928,9 +946,14 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
     // has one picture and one printed cost, so Scryfall sends both at top level for
     // split/flip/adventure/prepare — and neither for transform/modal_dfc, where each face has its
     // own.
+    let scanned = str_of(row, "image_status") != Some("missing");
     if faces.is_none() || !two_image {
         write_key(out, &mut first, "image_uris");
-        write_image_uris(out, scryfall_id, image_updated_at, "front");
+        if scanned {
+            write_image_uris(out, scryfall_id, image_updated_at, "front");
+        } else {
+            write_missing_image_uris(out);
+        }
     }
     match faces {
         // The faces' costs, joined — see `joined_mana_cost`.
@@ -1002,7 +1025,7 @@ pub fn write_scryfall_card(out: &mut Vec<u8>, row: &Map<String, Value>, base_url
         // one an art-series card, astx/66s, amh2/65s — both re-checked live 2026-09-26) omit
         // `image_uris` on every face, and no other two-image printing omits them anywhere. The
         // one-image and single-faced "missing" printings (22 there) still send a top-level set.
-        let face_images = two_image && str_of(row, "image_status") != Some("missing");
+        let face_images = two_image && scanned;
         write_faces(
             out,
             faces,

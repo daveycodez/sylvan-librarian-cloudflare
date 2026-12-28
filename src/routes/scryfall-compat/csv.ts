@@ -27,6 +27,8 @@
 // An empty result is NOT an empty CSV: it is the ordinary `404 not_found` JSON body, because the
 // decision happens before the format does (see emptyPageResponse).
 
+import { MISSING_IMAGE_URI } from "./objects";
+
 /** The header row, verbatim and in Scryfall's order. Its bytes ARE the contract. */
 export const CSV_COLUMNS = [
 	"multiverse_id",
@@ -51,9 +53,6 @@ export const CSV_COLUMNS = [
 
 /** The image size CSV links to — `display` (measured 2026-12-27), not the card object's whole `image_uris` map. */
 const CSV_IMAGE_VERSION = "display";
-
-/** What Scryfall links for a printing it has no scan of (measured 2026-12-27). */
-const CSV_MISSING_IMAGE = "https://cards.scryfall.io/soon.webp";
 
 /** Content type Scryfall sends, WITHOUT a charset — unlike every JSON response here. */
 export const CSV_CONTENT_TYPE = "text/csv";
@@ -164,11 +163,11 @@ function manaCostCell(card: Record<string, unknown>): string | null {
  * Top-level `image_uris` on every layout that has one; a two-image layout has none, and its FRONT
  * face's map is the one CSV links to (a row is one line and cannot carry two pictures).
  *
- * With no scan it is the placeholder on every layout: a one-image printing (trk/91/it), whose derived
- * URLs are 404s, and a two-image one with no map on either level (all 162 of astx and amh2).
+ * With no scan it is the placeholder on every layout, including a two-image printing with no map on
+ * either level (all 162 of astx and amh2).
  */
 function imageCell(card: Record<string, unknown>): string | null {
-	if (card.image_status === "missing") return CSV_MISSING_IMAGE;
+	if (card.image_status === "missing") return MISSING_IMAGE_URI;
 	const top = card.image_uris;
 	if (isObject(top) && typeof top[CSV_IMAGE_VERSION] === "string") return top[CSV_IMAGE_VERSION] as string;
 	const front = facesOf(card)[0];

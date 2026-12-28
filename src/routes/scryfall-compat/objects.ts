@@ -72,10 +72,8 @@ export const CARD_BACK_ID = "0aeebaf5-8c7d-4636-9e82-8c27447861f7";
  * different sizes of the same path, not a stored pair. Adding them costs zero archive bytes, which
  * is why this is a table and not a column.
  *
- * The one exception is not an exception to the KEY set: 29 `image_status: "missing"` printings serve
- * `https://errors.scryfall.com/soon.jpg` for all eleven values. That placeholder is a pre-existing
- * divergence of this mirror's derived URLs (it predates these five keys and applies equally to the
- * original six), not something the extra sizes introduce.
+ * The one exception is to the VALUES, not the key set: a one-image printing with no scan
+ * (`image_status: "missing"`) serves MISSING_IMAGE_URI for every key.
  */
 const IMAGE_EXTENSIONS: Record<string, string> = {
 	small: "jpg",
@@ -99,6 +97,19 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
 const IMAGE_EXTENSION_ENTRIES: readonly (readonly [string, string, string])[] = Object.entries(IMAGE_EXTENSIONS).map(
 	([size, ext]) => [size, size === "jpeg" ? "normal" : size, ext] as const,
 );
+
+/**
+ * Scryfall's placeholder for a printing it has no scan of, bare of any cache-buster (trk/91/it,
+ * measured 2026-12-27; the 2026-08-16 bulk had errors.scryfall.com/soon.jpg).
+ */
+export const MISSING_IMAGE_URI = "https://cards.scryfall.io/soon.webp";
+
+/** Every image key, each the placeholder. */
+function missingImageUris(): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [size] of IMAGE_EXTENSION_ENTRIES) out[size] = MISSING_IMAGE_URI;
+	return out;
+}
 
 /**
  * Every field the engine must return for a card object to be assembled. Passed as `fields=` on
@@ -842,7 +853,8 @@ export function toScryfallCard(row: EngineRow, baseUrl = "https://api.scryfall.c
 	// two the multi-face branch keeps, on the one-image layouts only: one piece of cardboard has one
 	// picture and one printed cost, so Scryfall sends both at top level for split/flip/adventure/
 	// prepare — and neither for transform/modal_dfc, where each face has its own.
-	if (!twoImage) card.image_uris = imageUris(scryfallId, imageUpdatedAt);
+	const scanned = str(row, "image_status") !== "missing";
+	if (!twoImage) card.image_uris = scanned ? imageUris(scryfallId, imageUpdatedAt) : missingImageUris();
 	if (!hasFaces) {
 		// An empty string is a VALUE — every basic land carries `"mana_cost": ""` — so it reads
 		// through `strPresent` rather than the empty-is-absent `str`.
@@ -893,7 +905,7 @@ export function toScryfallCard(row: EngineRow, baseUrl = "https://api.scryfall.c
 			// one an art-series card, astx/66s, amh2/65s — both re-checked live 2026-09-26) omit
 			// `image_uris` on every face, and no other two-image printing omits them anywhere. The
 			// one-image and single-faced "missing" printings (22 there) still send a top-level set.
-			twoImage && str(row, "image_status") !== "missing",
+			twoImage && scanned,
 			reversible ? { oracle_id: oracleId, cmc: num(row, "cmc") ?? null } : undefined,
 		);
 	}
