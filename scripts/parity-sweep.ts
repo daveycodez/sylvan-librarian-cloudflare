@@ -2087,11 +2087,17 @@ const FORMAT_ROUTES: [string, string, string][] = [
 	["setnumlang", "/cards/khm/1/ja", "?"],
 ];
 /**
- * The routes that answer from the reference mirror, the only ones MIRRORED_CACHE_CONTROL is excused
- * on. By path and not by group, because the `http` family probes them too (`HEAD /sets`, `/sets/`).
- * `/symbology/parse-mana` is computed, not mirrored.
+ * The requests that answer from the reference mirror, the only ones MIRRORED_CACHE_CONTROL is
+ * excused on: GET or HEAD of `/sets` and one set (by code, id or TCGplayer id, misses included), a
+ * catalog this port publishes, and `/symbology`. By request and not by group, because the `http`
+ * family probes them too. A longer path, an unknown catalog, another method and the computed
+ * `/symbology/parse-mana` never serve mirrored data, so the header would be a bug on them.
  */
-const MIRRORED_PATH_RE = /^\/(?:sets(?:[/?]|$)|catalog\/|symbology(?:\?|$))/;
+const MIRRORED_PATH_RE = new RegExp(
+	`^/(?:sets(?:/(?:tcgplayer/)?[^/?]+)?|catalog/(?:${CATALOG_NAMES.join("|")})|symbology)/?(?:\\?|$)`,
+);
+const servesMirror = (method: string, path: string): boolean =>
+	(method === "GET" || method === "HEAD") && MIRRORED_PATH_RE.test(path);
 
 /** Scryfall's 48-hour tier, and this port's card tier (`CARDS_CACHE` in routes.ts). */
 const IMAGE_TIER_CACHE_CONTROL = "public, max-age=172800";
@@ -3348,7 +3354,7 @@ async function runPeripheralCase(c: PeripheralCase): Promise<void> {
 		// own tier still surfaces as NEW.
 		if (
 			header === "cache-control" &&
-			MIRRORED_PATH_RE.test(c.path) &&
+			servesMirror(method, c.path) &&
 			theirsValue === "public" &&
 			oursValue === MIRRORED_CACHE_CONTROL
 		) {
