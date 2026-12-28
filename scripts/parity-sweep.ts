@@ -2910,7 +2910,9 @@ async function runCase(c: SweepCase): Promise<void> {
 		if (await isAbsentFromStore(row.id)) absentFromStoreCount++;
 		else presentButDropped++;
 	}
-	const fullyExplained = unexplained.length === 0 && onlyOurs.length === 0;
+	// Explained means an import filter was SEEN to exclude a row. Two pages with the same rows and
+	// different totals explain nothing: the rows behind the difference are on a later page.
+	const fullyExplained = policyReasons.size > 0 && unexplained.length === 0 && onlyOurs.length === 0;
 	const membershipClass: Classification = fullyExplained
 		? "CORPUS-POLICY"
 		: presentButDropped > 0
