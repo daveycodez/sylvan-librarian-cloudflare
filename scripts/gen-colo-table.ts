@@ -2,13 +2,17 @@
 // country and Cloudflare's region name — from Cloudflare's own speed-test endpoint (backlog p4).
 //
 //   bun scripts/gen-colo-table.ts           write the table
-//   bun scripts/gen-colo-table.ts --check   exit 1 if the published list differs (platform-drift CI)
+//   bun scripts/gen-colo-table.ts --check   warn if the published list differs, exit 1 if by a lot (platform-drift CI)
+//
+// How much is a lot, and why a little is not a failure: colo-drift.ts. A list that cannot be fetched
+// or names a region this script does not know always fails.
 //
 // speed.cloudflare.com/locations is first-party but undocumented: it answers 403 without a
 // Referer of https://speed.cloudflare.com/. The weekly check says so if that ever changes.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { COLO_DRIFT_LIMIT, coloDrift } from "./colo-drift";
 
 const OUT = join(import.meta.dir, "..", "src", "engine", "colos.gen.ts");
 const REGION_CODES: Record<string, string> = {
@@ -60,12 +64,25 @@ ${rows.join("\n")}
 `;
 
 if (process.argv.includes("--check")) {
-	const current = readFileSync(OUT, "utf-8");
-	if (current !== body) {
-		console.error("::error::Cloudflare's location list changed — run `bun scripts/gen-colo-table.ts` and commit");
-		process.exit(1);
+	const { added, removed, changed, edited, fails } = coloDrift(readFileSync(OUT, "utf-8"), body);
+	if (edited) {
+		console.error(
+			"::error::src/engine/colos.gen.ts is not what gen-colo-table.ts writes — run `bun scripts/gen-colo-table.ts` and commit",
+		);
 	}
-	console.log(`colo table current (${locations.length} locations)`);
+	const behind = added.length + removed.length + changed.length;
+	if (behind) {
+		const detail = Object.entries({ added, removed, changed })
+			.filter(([, colos]) => colos.length)
+			.map(([what, colos]) => `${what} ${colos.join(", ")}`)
+			.join("; ");
+		console.log(
+			`::${behind >= COLO_DRIFT_LIMIT ? "error" : "warning"}::the colo table is ${behind} location(s) behind Cloudflare's list ` +
+				`(${detail}); the check fails at ${COLO_DRIFT_LIMIT} — run \`bun scripts/gen-colo-table.ts\` and commit`,
+		);
+	}
+	if (fails) process.exit(1);
+	if (!behind) console.log(`colo table current (${locations.length} locations)`);
 } else {
 	writeFileSync(OUT, body);
 	console.log(`wrote ${OUT} (${locations.length} locations, ${body.length} bytes)`);
