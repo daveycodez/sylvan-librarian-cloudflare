@@ -2086,6 +2086,13 @@ const FORMAT_ROUTES: [string, string, string][] = [
 	["setnum", "/cards/khm/1", "?"],
 	["setnumlang", "/cards/khm/1/ja", "?"],
 ];
+/**
+ * The routes that answer from the reference mirror, the only ones MIRRORED_CACHE_CONTROL is excused
+ * on. By path and not by group, because the `http` family probes them too (`HEAD /sets`, `/sets/`).
+ * `/symbology/parse-mana` is computed, not mirrored.
+ */
+const MIRRORED_PATH_RE = /^\/(?:sets(?:[/?]|$)|catalog\/|symbology(?:\?|$))/;
+
 /** Scryfall's 48-hour tier, and this port's card tier (`CARDS_CACHE` in routes.ts). */
 const IMAGE_TIER_CACHE_CONTROL = "public, max-age=172800";
 const CARD_TIER_CACHE_CONTROL = "public, max-age=57600, stale-while-revalidate=86400";
@@ -3339,7 +3346,12 @@ async function runPeripheralCase(c: PeripheralCase): Promise<void> {
 		// ledgered per HEADER rather than per case: a case-level ledger would also absorb a status or
 		// body divergence on the same route. Only the exact pair is excused, so Scryfall changing its
 		// own tier still surfaces as NEW.
-		if (header === "cache-control" && theirsValue === "public" && oursValue === MIRRORED_CACHE_CONTROL) {
+		if (
+			header === "cache-control" &&
+			MIRRORED_PATH_RE.test(c.path) &&
+			theirsValue === "public" &&
+			oursValue === MIRRORED_CACHE_CONTROL
+		) {
 			record({
 				classification: "LEDGERED",
 				label: c.group,
