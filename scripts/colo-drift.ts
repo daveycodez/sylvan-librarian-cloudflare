@@ -14,25 +14,38 @@ export interface ColoDrift {
 	removed: string[];
 	/** In both tables, with different coordinates, country or region. */
 	changed: string[];
-	/** The files differ in something Cloudflare's list does not explain: a hand edit, or a changed generator. */
+	/** The committed file is not one the generator writes, for any list of locations: see `written`. */
 	edited: boolean;
 	fails: boolean;
 }
 
-const ROW = /^\t(\w+): (.*)\n/gm;
+/** A row exactly as gen-colo-table.ts writes it. */
+const ROW = /^\t([A-Z]{3}): (\[-?\d+(?:\.\d+)?, -?\d+(?:\.\d+)?, "[A-Z]{2}", "[A-Z]{2}"\]),\n/gm;
 
-function split(table: string): { rows: Map<string, string>; rest: string } {
-	const rows = new Map([...table.matchAll(ROW)].map((m) => [m[1] as string, m[2] as string]));
-	return { rows, rest: table.replace(ROW, "").replace(/^\/\/ \d+ (?=Cloudflare locations)/m, "// ") };
+const rowsOf = (table: string) => new Map([...table.matchAll(ROW)].map((m) => [m[1] as string, m[2] as string]));
+
+/**
+ * The file the generator would write for `rows`, with `latest` supplying everything around them. A
+ * committed table that differs from this for its own rows has a malformed, repeated or misplaced
+ * row, a wrong count or other changed text, however little Cloudflare's list has moved.
+ */
+function written(rows: Map<string, string>, latest: string): string {
+	const at = latest.search(ROW);
+	const around = latest.replace(ROW, "");
+	const lines = [...rows].sort(([a], [b]) => a.localeCompare(b)).map(([colo, row]) => `\t${colo}: ${row},\n`);
+	return (around.slice(0, at) + lines.join("") + around.slice(at)).replace(
+		/^\/\/ \d+ (?=Cloudflare locations)/m,
+		`// ${rows.size} `,
+	);
 }
 
 export function coloDrift(committed: string, latest: string): ColoDrift {
-	const ours = split(committed);
-	const theirs = split(latest);
-	const added = [...theirs.rows.keys()].filter((c) => !ours.rows.has(c));
-	const removed = [...ours.rows.keys()].filter((c) => !theirs.rows.has(c));
-	const changed = [...ours.rows.keys()].filter((c) => theirs.rows.has(c) && theirs.rows.get(c) !== ours.rows.get(c));
+	const ours = rowsOf(committed);
+	const theirs = rowsOf(latest);
+	const added = [...theirs.keys()].filter((c) => !ours.has(c));
+	const removed = [...ours.keys()].filter((c) => !theirs.has(c));
+	const changed = [...ours.keys()].filter((c) => theirs.has(c) && theirs.get(c) !== ours.get(c));
+	const edited = committed !== written(ours, latest);
 	const behind = added.length + removed.length + changed.length;
-	const edited = ours.rest !== theirs.rest || (behind === 0 && committed !== latest);
 	return { added, removed, changed, edited, fails: edited || behind >= COLO_DRIFT_LIMIT };
 }

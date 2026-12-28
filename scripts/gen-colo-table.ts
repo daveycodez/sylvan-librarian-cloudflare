@@ -71,7 +71,7 @@ if (process.argv.includes("--check")) {
 		);
 	}
 	const behind = added.length + removed.length + changed.length;
-	if (behind) {
+	if (behind && !edited) {
 		const detail = Object.entries({ added, removed, changed })
 			.filter(([, colos]) => colos.length)
 			.map(([what, colos]) => `${what} ${colos.join(", ")}`)

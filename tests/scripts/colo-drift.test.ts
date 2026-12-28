@@ -57,8 +57,23 @@ describe("coloDrift", () => {
 		});
 	});
 
-	test("a difference Cloudflare's list does not explain fails", () => {
-		expect(coloDrift(`${table}// by hand\n`, table)).toMatchObject({ edited: true, fails: true });
-		expect(coloDrift(table.replace(/^\/\/ \d+ /m, "// 5 "), table)).toMatchObject({ edited: true, fails: true });
+	describe("a table the generator did not write fails, whether or not Cloudflare's list moved", () => {
+		const aae = /^\tAAE: .*\n/m.exec(table)?.[0] as string;
+		const edits: Record<string, string> = {
+			"a comment on a row": table.replace(aae, aae.replace("\n", " // edited\n")),
+			"a wrong count": table.replace(/^\/\/ \d+ (?=Cloudflare)/m, "// 5 "),
+			"a repeated row": table.replace(aae, aae + aae),
+			"a row out of order": table.replace(aae, "").replace("\n};", `\n${aae}};`),
+			"text after the table": `${table}// by hand\n`,
+		};
+		const moved = table.replace(/^(\tAMS: .*)"EU"\],$/m, '$1"AF"],');
+		for (const [what, edited] of Object.entries(edits)) {
+			test(what, () => {
+				expect(edited).not.toBe(table);
+				for (const latest of [table, moved, without(3)]) {
+					expect(coloDrift(edited, latest)).toMatchObject({ edited: true, fails: true });
+				}
+			});
+		}
 	});
 });
