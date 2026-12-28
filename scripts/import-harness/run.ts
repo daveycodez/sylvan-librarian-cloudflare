@@ -73,6 +73,7 @@ import { checkPrintedNames } from "./printed-names-check";
 import { checkRoutingFilter } from "./routing-filter-check";
 import { checkSharedArt, type SharedArtCheck } from "./shared-art-check";
 import { FakeKV, MeteredStorage } from "./storage";
+import { checkTagAliases } from "./tag-aliases-check";
 
 interface Options {
 	printings: number;
@@ -836,6 +837,15 @@ async function main(): Promise<number> {
 	for (const line of otags.lines) console.log(line);
 	if (!otags.ok) {
 		console.error("\nFAILED: the oracle-tags check (above)");
+		return 1;
+	}
+
+	// The tag alias value — published with an index that answers, and the native builder's byte for byte.
+	const aliasMap = await checkTagAliases(kv, oracle.nativeDir ?? null);
+	console.log("");
+	for (const line of aliasMap.lines) console.log(line);
+	if (!aliasMap.ok) {
+		console.error("\nFAILED: the tag-aliases check (above)");
 		return 1;
 	}
 

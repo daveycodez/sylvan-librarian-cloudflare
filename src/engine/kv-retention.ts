@@ -440,7 +440,7 @@ const LEGACY_ESTIMATES: readonly [prefix: string, bytes: number][] = [
 	// A chunk the live manifest does not describe: the value cap, the most it can be.
 	["store:card-store-", 26_214_400],
 	["store:card-routing-", 4_194_304], // 1.74 MB at 1x
-	[GENERATION_KEY_PREFIX, 1_048_576], // aliases 68 KB; any later kind
+	[GENERATION_KEY_PREFIX, 1_048_576], // aliases under 200 KB with their index; any later kind
 	["rulings:", 262_144], // 256 buckets, largest 164 KB
 	["reference:", 262_144], // 38 values, 3.2 MB in all
 	["oracle-index:", 655_360], // 64 buckets of ~272 KB, ~543 KB at 2x

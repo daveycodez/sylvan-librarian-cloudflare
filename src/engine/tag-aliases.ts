@@ -30,14 +30,27 @@
 // is sent. A search without one never asks (parser/index.ts DeferredTagParse), and tag
 // searches after the first read the isolate's copy, which is of one build: the last it read.
 //
+// EVERY PUBLISHER ADDS AN INDEX to the value (tag-alias-index.ts; encodeTagAliases below), so that a
+// fresh isolate resolves its tags without building dictionaries of every alias. The tables stay in the
+// value as they were: for Workers from before the index, and for this one when the index is missing or
+// cannot be used.
+//
 // THE WORKER READS ITS OWN BUILD'S. An engine object reads one only when it answers a tag search that
 // was spelled for another build (tag-check.ts).
 
-import { EMPTY_TAG_ALIASES, type TagAliasMap, type TagAliasTables } from "../parser/card-query-nodes";
+import { EMPTY_TAG_ALIASES, spellTags, type TagAliasMap, type TagAliasTables } from "../parser/card-query-nodes";
 import { edgeCacheUrl, readThroughEdgeCache } from "./edge-cache";
 import { kvBytesMetadata } from "./kv-retention";
 import { settledWithin } from "./shared-load";
 import { KV_VALUE_CAP_BYTES } from "./store-kv";
+import {
+	findTagAlias,
+	openTagAliasIndex,
+	sealTagAliasIndex,
+	type TagAliasIndexTable,
+	tagAliasRows,
+	withoutTagAliasIndex,
+} from "./tag-alias-index";
 import type { Env, StoreManifest } from "./types";
 
 /** The alias map of one build: `store:card-aliases-v<fmt>-<built_at>.store:0`. */
@@ -88,8 +101,21 @@ function aliasMapOf(name: string, aliases: Record<string, unknown>): TagAliasMap
 	};
 }
 
+/** The fold groups of one dump, as the value and its index both hold them. */
+function foldGroupsOf(name: string, groups: unknown): ReadonlyMap<string, readonly string[]> {
+	if (!groups || typeof groups !== "object" || Array.isArray(groups))
+		throw new Error(`tag aliases: "${name}" is not an object`);
+	const out = new Map<string, readonly string[]>();
+	for (const [key, slugs] of Object.entries(groups as Record<string, unknown>)) {
+		if (!Array.isArray(slugs) || slugs.length < 2 || !slugs.every((s) => typeof s === "string"))
+			throw new Error(`tag aliases: ${name}.${key} is not a list of two or more slugs`);
+		out.set(key, slugs as string[]);
+	}
+	return out;
+}
+
 /**
- * Parse a published value into the parser's tables. Throws on anything that is not the shape
+ * Parse a value's tables, without its index, into the parser's. Throws on anything that is not the shape
  * above: a value this cannot read must be REFUSED, not half-used, because the only symptom of a
  * half-read map is a tag spelling that quietly matches nothing.
  */
@@ -107,24 +133,119 @@ export function parseTagAliasTables(json: string): TagAliasTables {
 	// rather than running it without them. Both or neither: half is a malformed map. The legacy
 	// `*_fold_guard` lists are only for Workers deployed before the groups, and are ignored here.
 	const extra = parsed as Record<string, unknown>;
-	const groups = (name: "oracle_fold_groups" | "art_fold_groups"): ReadonlyMap<string, readonly string[]> => {
-		const obj = extra[name];
-		if (!obj || typeof obj !== "object" || Array.isArray(obj))
-			throw new Error(`tag aliases: "${name}" is not an object`);
-		const out = new Map<string, readonly string[]>();
-		for (const [key, slugs] of Object.entries(obj as Record<string, unknown>)) {
-			if (!Array.isArray(slugs) || slugs.length < 2 || !slugs.every((s) => typeof s === "string"))
-				throw new Error(`tag aliases: ${name}.${key} is not a list of two or more slugs`);
-			out.set(key, slugs as string[]);
-		}
-		return out;
-	};
 	const hasOracle = "oracle_fold_groups" in extra;
 	if (hasOracle !== "art_fold_groups" in extra)
 		throw new Error("tag aliases: carries one fold-group table without the other");
 	const tables = { oracle: table("oracle"), art: table("art") };
 	if (!hasOracle) return tables;
-	return { ...tables, foldGroups: { oracle: groups("oracle_fold_groups"), art: groups("art_fold_groups") } };
+	return { ...tables, foldGroups: foldGroupsIn(extra) };
+}
+
+function foldGroupsIn(of: { oracle_fold_groups?: unknown; art_fold_groups?: unknown }) {
+	return {
+		oracle: foldGroupsOf("oracle_fold_groups", of.oracle_fold_groups),
+		art: foldGroupsOf("art_fold_groups", of.art_fold_groups),
+	};
+}
+
+/** The tables of a value's index, or null without one. The value's own tables are parsed only to list them. */
+async function indexedTables(value: Uint8Array): Promise<TagAliasTables | null> {
+	const index = await openTagAliasIndex(value);
+	if (index === null) return null;
+	let parsed: TagAliasTables | undefined;
+	const listed = (kind: "oracle" | "art"): TagAliasMap => {
+		parsed ??= parseTagAliasTables(new TextDecoder().decode(value));
+		return parsed[kind];
+	};
+	const table = (kind: "oracle" | "art"): TagAliasMap => {
+		const { size, rows } = index[kind] as TagAliasIndexTable;
+		return {
+			size,
+			resolve: (slug) => findTagAlias(rows, slug),
+			get: (alias) => listed(kind).get(alias),
+			keys: () => listed(kind).keys(),
+			values: () => listed(kind).values(),
+		};
+	};
+	return { oracle: table("oracle"), art: table("art"), foldGroups: foldGroupsIn(index) };
+}
+
+/**
+ * The parser's tables for a published value: through its index, or from the tables it carries when it
+ * has none this Worker knows or one that is not what was sealed. Throws only when those cannot be read
+ * either (parseTagAliasTables).
+ */
+export async function readTagAliasValue(value: Uint8Array): Promise<TagAliasTables> {
+	try {
+		const tables = await indexedTables(value);
+		if (tables !== null) return tables;
+	} catch (err) {
+		console.warn(`tag alias index not used, reading the tables instead: ${err}`);
+	}
+	return parseTagAliasTables(new TextDecoder().decode(value));
+}
+
+/** Whether these tables answer from an index. */
+export function hasTagAliasIndex(tables: TagAliasTables): boolean {
+	return tables.oracle.resolve !== undefined && tables.art.resolve !== undefined;
+}
+
+/** Every spelling the tables name, each also run together, cut elsewhere, and as the start of a longer one. */
+function everySpelling(tables: TagAliasTables, kind: "oracle" | "art"): Set<string> {
+	const out = new Set<string>([""]);
+	const groups = [...(tables.foldGroups?.[kind] ?? [])].flat(2);
+	for (const spelling of [...tables[kind].keys(), ...tables[kind].values(), ...groups]) {
+		const folded = spelling.replaceAll("-", "");
+		for (const s of [spelling, folded, `${folded.slice(0, 1)}-${folded.slice(1)}`, `${spelling}0`]) out.add(s);
+	}
+	return out;
+}
+
+/** A value as every publisher writes it, with the tables it was made from. */
+export interface EncodedTagAliases {
+	bytes: Uint8Array;
+	tables: TagAliasTables;
+	/** False when the value went out without an index, which costs CPU and no answers. */
+	indexed: boolean;
+}
+
+/**
+ * `json` (TagData::aliases_json) as a publisher writes it: with an index, after every spelling has been
+ * resolved through it, read back as a Worker reads it, and found to answer as the tables do.
+ *
+ * Throws when the tables themselves cannot be read. Tables that cannot be indexed, or whose index
+ * answers differently, are published without one: they are right, and a store without its alias map is
+ * not.
+ */
+export async function encodeTagAliases(json: string): Promise<EncodedTagAliases> {
+	const source = withoutTagAliasIndex(json);
+	const tables = parseTagAliasTables(source);
+	const plain = (why: string): EncodedTagAliases => {
+		console.warn(`tag aliases published without an index: ${why}`);
+		return { bytes: new TextEncoder().encode(source), tables, indexed: false };
+	};
+	const { foldGroups } = tables;
+	if (!foldGroups) return plain("they carry no fold groups");
+	const oracle = tagAliasRows(tables.oracle);
+	const art = tagAliasRows(tables.art);
+	if (oracle === null || art === null) return plain("a spelling holds a character the index is cut at");
+	const bytes = await sealTagAliasIndex(source, {
+		oracle: { size: tables.oracle.size, rows: oracle },
+		art: { size: tables.art.size, rows: art },
+		oracle_fold_groups: Object.fromEntries(foldGroups.oracle),
+		art_fold_groups: Object.fromEntries(foldGroups.art),
+	});
+	const back = await readTagAliasValue(bytes);
+	if (!hasTagAliasIndex(back)) return plain("the index does not read back");
+	const slugs = { oracle: everySpelling(tables, "oracle"), art: everySpelling(tables, "art") };
+	const [want, got] = [spellTags(slugs, tables), spellTags(slugs, back)];
+	for (const kind of ["oracle", "art"] as const) {
+		for (const [slug, to] of want[kind]) {
+			if (JSON.stringify(got[kind].get(slug)) !== JSON.stringify(to))
+				return plain(`its index resolves ${kind} ${slug} otherwise`);
+		}
+	}
+	return { bytes, tables, indexed: true };
 }
 
 /**
@@ -143,9 +264,10 @@ const TAG_ALIASES_EDGE_TTL_S = 86_400;
  * in place (scripts/publish-tag-aliases.ts) is invisible for up to TAG_ALIASES_EDGE_TTL_S unless
  * the URL moves. Bump it with any change to what a map carries: 2 = the fold guards
  * (TagData::oracle_fold_guard), republished over the live build's guard-less map on 2026-11-13;
- * 3 = the fold groups (TagData::oracle_fold_groups), republished the same day.
+ * 3 = the fold groups (TagData::oracle_fold_groups), republished the same day; 4 = the index
+ * (tag-alias-index.ts), added to the live build's map by the deploy.
  */
-const TAG_ALIASES_EDGE_SHAPE = 3;
+const TAG_ALIASES_EDGE_SHAPE = 4;
 
 /** The colo Cache API URL a build's alias map is held under (see TAG_ALIASES_EDGE_SHAPE). */
 export function tagAliasesEdgeUrl(key: string): string {
@@ -162,26 +284,33 @@ export async function readTagAliases(env: Env, manifest: AliasBuild): Promise<Ta
 	// per cold isolate otherwise. A miss is never stored there, so the late-publish case above still
 	// resolves through KV's own short negative.
 	const bytes = await readThroughEdgeCache(tagAliasesEdgeUrl(key), TAG_ALIASES_EDGE_TTL_S, async () => {
-		const json = await env.STORE_KV.get(key, { type: "text", cacheTtl: TAG_ALIASES_CACHE_TTL });
-		return json === null ? null : new TextEncoder().encode(json);
+		const value = await env.STORE_KV.get(key, { type: "arrayBuffer", cacheTtl: TAG_ALIASES_CACHE_TTL });
+		return value === null ? null : new Uint8Array(value);
 	});
-	return bytes === null ? null : parseTagAliasTables(new TextDecoder().decode(bytes));
+	return bytes === null ? null : readTagAliasValue(bytes);
 }
 
 /**
- * Publish a build's alias map. Validated before the put: the publishers hand over bytes they
+ * Publish a build's alias map, indexed. Validated before the put: the publishers hand over bytes they
  * produced themselves, but the one thing worse than no map is a map the reader refuses on every
  * request. Not gated on the manifest, like the routing filter — a map for a build that never
  * publishes is a key nobody names, swept with its family.
  */
-export async function writeTagAliases(env: Env, formatVersion: number, builtAt: string, json: string): Promise<void> {
-	parseTagAliasTables(json);
-	if (json.length > KV_VALUE_CAP_BYTES) {
-		throw new Error(`tag aliases are ${json.length} bytes, over the ${KV_VALUE_CAP_BYTES} KV value cap`);
+export async function writeTagAliases(
+	env: Env,
+	formatVersion: number,
+	builtAt: string,
+	json: string,
+): Promise<EncodedTagAliases> {
+	const encoded = await encodeTagAliases(json);
+	const { byteLength } = encoded.bytes;
+	if (byteLength > KV_VALUE_CAP_BYTES) {
+		throw new Error(`tag aliases are ${byteLength} bytes, over the ${KV_VALUE_CAP_BYTES} KV value cap`);
 	}
-	await env.STORE_KV.put(tagAliasesKey(formatVersion, builtAt), json, {
-		metadata: kvBytesMetadata(new TextEncoder().encode(json).byteLength),
+	await env.STORE_KV.put(tagAliasesKey(formatVersion, builtAt), encoded.bytes, {
+		metadata: kvBytesMetadata(byteLength),
 	});
+	return encoded;
 }
 
 /** Cached per isolate and keyed by BUILD, because the map is immutable per build — a new
@@ -193,7 +322,7 @@ let aliasLoad: { builtAt: string; done: Promise<TagAliasTables> } | null = null;
 /**
  * How long a request waits on an alias read ANOTHER request began before reading for itself
  * (shared-load.ts: the owner's request may have been cancelled, and then its read never settles).
- * A healthy read is the colo's copy in 3–10ms, or one ~70KB KV value; past this the cost of not
+ * A healthy read is the colo's copy in 3–10ms, or one ~200KB KV value; past this the cost of not
  * waiting is one more read of either, and the cost of waiting was the whole request (x57).
  */
 export let ALIAS_JOIN_MS = 500;

@@ -69,6 +69,14 @@ function slugId(slug: string): string {
 	return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
 }
 
+/** An alias the first two tags of each dump both claim, which makes it a fold group. */
+export const SHARED_ALIAS = "Shared Spelling";
+
+/** The aliases of the tag at `place` in its dump: one of its own, written as Scryfall's taggers do. */
+export function aliasesOfTag(slug: string, place: number): string[] {
+	return [`Harness ${slug}`, ...(place < 2 ? [SHARED_ALIAS] : [])];
+}
+
 interface Derived {
 	all_cards: string;
 	default_cards: string;
@@ -84,9 +92,9 @@ interface Derived {
  * cache written by the old one. v2 (backlog n13): face-level flavor names. v3: reversible printings.
  * v4 (x28): the same dumps, cached as all_cards beside a JSON of the rest — one JSON string of the
  * whole thing passed the engine's string limit at 18,000 printings (3x the default corpus), so the
- * 3x run died in `JSON.stringify` before its first alarm.
+ * 3x run died in `JSON.stringify` before its first alarm. v5: tag aliases.
  */
-const DERIVE_VERSION = 4;
+const DERIVE_VERSION = 5;
 
 /**
  * Face-level flavor names on a few faced printings (backlog n13). memprobe emits none, and the real
@@ -176,14 +184,15 @@ function derive(rawBulk: string, tags: string): Derived {
 			}
 		}
 		const out: string[] = [];
-		for (const [slug, ids] of [...bySlug.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+		const sorted = [...bySlug.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+		for (const [place, [slug, ids]] of sorted.entries()) {
 			out.push(
 				JSON.stringify({
 					object: "tag",
 					id: slugId(slug),
 					slug,
 					parent_ids: [],
-					aliases: [],
+					aliases: aliasesOfTag(slug, place),
 					taggings: ids.map((id) => ({ [key]: id })),
 				}),
 			);

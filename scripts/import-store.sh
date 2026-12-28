@@ -211,7 +211,8 @@ bun scripts/ensure-format-manifest.ts --remote \
 
 if [[ "${FORCE_IMPORT:-}" != "1" && -n "$STORE_AGE" ]]; then
     # The live build's tag alias map, for a build that predates the map shipping with the store
-#     (src/engine/tag-aliases.ts). A no-op once every live build carries one — the import below
+#     (src/engine/tag-aliases.ts) or the index in it (src/engine/tag-alias-index.ts), which is added
+#     to the map that is there. A no-op once every live build carries one — the import below
 #     publishes it beside a fresh store, the nightly beside its own — and it lives HERE, on the
 #     skip path, because this is the one deploy that publishes nothing else: Workers Builds runs
 #     this script from postinstall and deploys with a bare `wrangler deploy`, never deploy.sh.

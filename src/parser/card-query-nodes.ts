@@ -203,6 +203,12 @@ export interface TagAliasMap {
 	/** In the same order as `values`. */
 	keys(): Iterable<string>;
 	values(): Iterable<string>;
+	/**
+	 * `get`, then the punctuation-blind lookup (foldTagAlias), in one step. Only a map published with an
+	 * index has it (src/engine/tag-alias-index.ts), and it spares that map the dictionaries `get` and
+	 * foldTagAlias need.
+	 */
+	resolve?(slug: string): string | undefined;
 }
 
 /**
@@ -308,10 +314,10 @@ export function spellTags(
  * alias or alias target answers its tag; anything else is the slug as typed, which keeps a plain
  * slug, and a typo, behaving as before.
  *
- * The folded spellings are derived from the alias map on first use, so they ship nothing. Folding
- * every slug would mean shipping every slug (~460KB on every cold isolate's first search), so a slug
- * with no alias and no collision still needs its real spelling: `otag:mana-rock` always works,
- * `otag:manarock` only because Scryfall lists it.
+ * The folded spellings come sorted with a map that has an index, and are derived from any other on
+ * first use. Folding every slug would mean shipping every slug (~460KB on every cold isolate's first
+ * search), so a slug with no alias and no collision still needs its real spelling: `otag:mana-rock`
+ * always works, `otag:manarock` only because Scryfall lists it.
  */
 function resolveTagSlugs(
 	slug: string,
@@ -322,11 +328,12 @@ function resolveTagSlugs(
 		const shared = groups.get(foldTag(slug));
 		if (shared) return [...shared];
 	}
+	if (groups && aliases.resolve) return [aliases.resolve(slug) ?? slug];
 	return [aliases.get(slug) ?? (groups ? foldTagAlias(slug, aliases) : undefined) ?? slug];
 }
 
 /** A slug with its hyphens removed. Must agree with `fold_tag` in engine/builder/src/tags.rs. */
-function foldTag(slug: string): string {
+export function foldTag(slug: string): string {
 	return slug.replaceAll("-", "");
 }
 

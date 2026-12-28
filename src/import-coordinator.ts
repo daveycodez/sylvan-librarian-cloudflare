@@ -4523,8 +4523,11 @@ export class ImportCoordinator extends DurableObject<Env> {
 		if (aliasCounts) manifest.tag_alias_counts = aliasCounts;
 		await this.fenceBeforeWrite();
 		if (tagAliasesJson) {
-			await writeTagAliases(this.env, formatVersion, builtAt, tagAliasesJson);
-			console.log(`Tag aliases published: ${tagAliasesKey(formatVersion, builtAt)} (${tagAliasesJson.length} bytes)`);
+			const { bytes, indexed } = await writeTagAliases(this.env, formatVersion, builtAt, tagAliasesJson);
+			console.log(
+				`Tag aliases published: ${tagAliasesKey(formatVersion, builtAt)} ` +
+					`(${bytes.byteLength} bytes, ${indexed ? "indexed" : "no index"})`,
+			);
 		} else {
 			console.warn(
 				`Tag aliases NOT published for build ${builtAt}: this run's tags phase stashed none. ` +

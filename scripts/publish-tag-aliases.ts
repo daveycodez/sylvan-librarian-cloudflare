@@ -11,23 +11,31 @@
 // skip path (the one deploy that publishes nothing else) and is a no-op once the live build
 // carries its map.
 //
-// THE MAP IS CUT FROM TODAY'S TAG DUMPS, not from the dumps the live store was built from, which
+// A MAP THAT ONLY LACKS ITS INDEX (src/engine/tag-alias-index.ts), or carries one that cannot be used,
+// gets it added to the tables it already has: no dump is read, and no spelling changes its answer.
+//
+// ANY OTHER MAP IS CUT FROM TODAY'S TAG DUMPS, not from the dumps the live store was built from, which
 // the coordinator no longer has. Tags move slowly (one slug flip and 18 new aliases in five weeks
 // of drift), so a map a day newer than its store is the right answer for a day; the next nightly
 // publishes the exact one. The resolution rules are the wasm import's own — the same Rust the
 // coordinator runs, fed the same JSONL — so this cannot disagree with it about what an alias is.
 
 import { existsSync, readFileSync } from "node:fs";
-import { unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGunzip } from "node:zlib";
 import { plugin } from "bun";
 import { kvBytesMetadata } from "../src/engine/kv-retention";
 import { ARCHIVE_FORMAT_VERSION, formatManifestKey, MANIFEST_KEY } from "../src/engine/store-kv";
-import { parseTagAliasTables, tagAliasesKey } from "../src/engine/tag-aliases";
+import {
+	type EncodedTagAliases,
+	encodeTagAliases,
+	hasTagAliasIndex,
+	readTagAliasValue,
+	tagAliasesKey,
+} from "../src/engine/tag-aliases";
 import type { StoreManifest } from "../src/engine/types";
 import { kvTargetArgs, requireDeployEnvironment } from "./kv-target";
+import { describeTagAliases, withTagAliasesFile } from "./tag-aliases-build";
 import { wranglerArgv } from "./wrangler-cmd";
 
 const REMOTE = process.argv.includes("--remote");
@@ -101,22 +109,43 @@ if (!manifest.format_version || !manifest.built_at) {
 	process.exit(0);
 }
 const key = tagAliasesKey(manifest.format_version, String(manifest.built_at));
-const existing = await kvGet(key);
+
+async function publish(encoded: EncodedTagAliases): Promise<void> {
+	await withTagAliasesFile(encoded.bytes, (path) => kvPut(key, path));
+	console.log(`Tag aliases published for build ${manifest.built_at}: ${describeTagAliases(encoded)}, at ${key}.`);
+}
+
+// The seal of an index is the value's very end, so what the CLI prints after it has to go.
+const existing = (await kvGet(key))?.trimEnd() ?? null;
 if (existing !== null) {
+	let indexed: EncodedTagAliases | null = null;
 	try {
-		const tables = parseTagAliasTables(existing);
-		// A map published before the fold groups existed parses, but leaves the punctuation-blind
-		// fallback off (`otag:board-wipe` a 404, `art:blackbeard` one tag instead of the union)
-		// until something republishes it. Do that here rather than leaving the fix to the nightly.
-		if (tables.foldGroups) {
+		const tables = await readTagAliasValue(new TextEncoder().encode(existing));
+		if (hasTagAliasIndex(tables)) {
 			console.log(
 				`Build ${manifest.built_at} already carries its alias map (${tables.oracle.size} oracle + ${tables.art.size} art) at ${key}.`,
 			);
 			process.exit(0);
 		}
-		console.warn(`The alias map at ${key} predates the fold groups; republishing it.`);
+		// A map published before the fold groups existed parses, but leaves the punctuation-blind
+		// fallback off (`otag:board-wipe` a 404, `art:blackbeard` one tag instead of the union)
+		// until something republishes it. Do that here rather than leaving the fix to the nightly.
+		if (tables.foldGroups) {
+			indexed = await encodeTagAliases(existing);
+			if (!indexed.indexed) {
+				console.warn(`The alias map at ${key} stays as it is: it cannot be indexed.`);
+				process.exit(0);
+			}
+		} else {
+			console.warn(`The alias map at ${key} predates the fold groups; republishing it.`);
+		}
 	} catch (err) {
-		console.warn(`The alias map at ${key} does not parse (${err}); republishing it.`);
+		console.warn(`The alias map at ${key} cannot be used or indexed (${err}); republishing it.`);
+	}
+	// Outside the try: a put that fails is a failed run, not a reason to cut another map.
+	if (indexed !== null) {
+		await publish(indexed);
+		process.exit(0);
 	}
 }
 
@@ -198,18 +227,5 @@ wasm.setHandlers({
 });
 wasm.tagAliasesExport();
 wasm.setHandlers({});
-const tables = parseTagAliasTables(json);
 
-// ── publish ────────────────────────────────────────────────────────────────────
-
-const tmp = join(tmpdir(), "sylvan-tag-aliases.json");
-await writeFile(tmp, json);
-try {
-	await kvPut(key, tmp);
-} finally {
-	await unlink(tmp).catch(() => {});
-}
-console.log(
-	`Tag aliases published for build ${manifest.built_at}: ${tables.oracle.size} oracle + ${tables.art.size} art ` +
-		`(${json.length} bytes) at ${key}.`,
-);
+await publish(await encodeTagAliases(json));
