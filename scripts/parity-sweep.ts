@@ -2048,6 +2048,8 @@ interface PeripheralCase {
 	 * that does not say why is indistinguishable from a bug someone got tired of.
 	 */
 	ledger?: string;
+	/** The same, for the `Cache-Control` header alone: any other difference in the case stays NEW. */
+	cacheLedger?: string;
 }
 
 const peripheral: PeripheralCase[] = [];
@@ -2058,7 +2060,7 @@ function addPeripheral(
 	group: PeripheralCase["group"],
 	path: string,
 	covers: string[],
-	extra: { method?: string; body?: string; ledger?: string } = {},
+	extra: { method?: string; body?: string; ledger?: string; cacheLedger?: string } = {},
 ): void {
 	const key = `${extra.method ?? "GET"} ${path} ${extra.body ?? ""}`;
 	if (seenPeripheral.has(key)) return;
@@ -2112,11 +2114,11 @@ for (const [route, base, sep] of FORMAT_ROUTES) {
 			"formats",
 			`${base}${sep}format=${format}`,
 			[`format:${route}:${format}`],
-			{ ledger: routeLedger ?? (format === "image" && route === "search" ? SEARCH_IMAGE_TIER_LEDGER : undefined) },
+			{ cacheLedger: routeLedger ?? (format === "image" && route === "search" ? SEARCH_IMAGE_TIER_LEDGER : undefined) },
 		);
 	}
 	addPeripheral(`format-${route}-pretty`, "formats", `${base}${sep}pretty=true`, [`pretty:${route}`], {
-		ledger: routeLedger,
+		cacheLedger: routeLedger,
 	});
 }
 // `/cards/random` answers a different card every call, so only its STATUS, content type and tier
@@ -2132,11 +2134,11 @@ for (const version of ["small", "normal", "large", "png", "art_crop", "border_cr
 		"formats",
 		`${NAMED}&format=image&version=${version}`,
 		[`image:version:${version}`],
-		{ ledger: NAMED_TIER_LEDGER },
+		{ cacheLedger: NAMED_TIER_LEDGER },
 	);
 for (const face of ["front", "back", "sideways"])
 	addPeripheral(`format-image-face-${face}`, "formats", `${NAMED}&format=image&face=${face}`, [`image:face:${face}`], {
-		ledger: NAMED_TIER_LEDGER,
+		cacheLedger: NAMED_TIER_LEDGER,
 	});
 // A two-image layout, where `back` is a different picture rather than the same one.
 addPeripheral("format-image-dfc-back", "formats", "/cards/khm/1?format=image&face=back", ["image:face:dfc-back"]);
@@ -2183,7 +2185,7 @@ addPeripheral("csv-pretty-ignored", "formats", `${FORMAT_SEARCH}&format=csv&pret
 addPeripheral("csv-head", "formats", `${FORMAT_SEARCH}&format=csv`, ["csv:head"], { method: "HEAD" });
 // The format families' error shapes: a miss, an ambiguity and a bad address, each asked in csv.
 addPeripheral("format-named-miss-csv", "formats", "/cards/named?exact=Zzzzzz+Nope&format=csv", ["format:named:miss"], {
-	ledger: NAMED_TIER_LEDGER,
+	cacheLedger: NAMED_TIER_LEDGER,
 });
 addPeripheral(
 	"format-named-ambiguous-csv",
@@ -2191,7 +2193,7 @@ addPeripheral(
 	"/cards/named?fuzzy=bolt&format=csv",
 	["format:named:ambiguous"],
 	{
-		ledger: NAMED_TIER_LEDGER,
+		cacheLedger: NAMED_TIER_LEDGER,
 	},
 );
 addPeripheral("format-id-miss-text", "formats", "/cards/00000000-0000-0000-0000-000000000001?format=text", [
@@ -3339,6 +3341,17 @@ async function runPeripheralCase(c: PeripheralCase): Promise<void> {
 				label: c.group,
 				kind: `header:${header}`,
 				detail: `scryfall ${theirsValue}, ours ${oursValue} — LEDGERED: reference data holds for an hour here; Scryfall leaves it to heuristics`,
+				caseName: c.name,
+				path: `${method} ${c.path}`,
+			});
+			continue;
+		}
+		if (header === "cache-control" && c.cacheLedger) {
+			record({
+				classification: "LEDGERED",
+				label: c.group,
+				kind: `header:${header}`,
+				detail: `scryfall ${theirsValue ?? "(absent)"}, ours ${oursValue ?? "(absent)"} — LEDGERED: ${c.cacheLedger}`,
 				caseName: c.name,
 				path: `${method} ${c.path}`,
 			});
