@@ -101,7 +101,7 @@ describe("the ASCII discipline the format exists for", () => {
 		for (let n = 0; n < 50; n++) entries.push({ key: `k${n}`, json: `{"n":${n},"note":"— “quoted” ✦"}` });
 		const blob = encodeKeyedBlob(entries, 8);
 		const carried = new TextEncoder().encode(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(blob));
-		expect(carried).toEqual(blob);
+		expect<Uint8Array>(carried).toEqual(blob);
 		for (let n = 0; n < 50; n++) expect(lookup(carried, `k${n}`)).toBe(`{"n":${n},"note":"— “quoted” ✦"}`);
 	});
 
