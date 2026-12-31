@@ -86,3 +86,36 @@ export async function scanJsonlSlice(
 	}
 	return { consumed, lines, exhausted };
 }
+
+/**
+ * A JSONL stream re-cut at line ends: every block holds whole lines (the last one's `\n` left off),
+ * for a consumer that splits lines itself. About one block per source chunk, and no allocation per
+ * line — oracle_cards is ~39,000 lines of ~5KB. Bytes, so a character split across two chunks is safe.
+ */
+export async function* wholeLines(source: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+	let carry: Uint8Array[] = [];
+	const joined = (tail: Uint8Array): Uint8Array => {
+		if (carry.length === 0) return tail;
+		const parts = [...carry, tail];
+		const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+		let at = 0;
+		for (const part of parts) {
+			out.set(part, at);
+			at += part.length;
+		}
+		carry = [];
+		return out;
+	};
+	for await (const chunk of source) {
+		const nl = chunk.lastIndexOf(0x0a);
+		if (nl === -1) {
+			carry.push(chunk.slice());
+			continue;
+		}
+		const block = joined(chunk.subarray(0, nl));
+		if (nl + 1 < chunk.length) carry.push(chunk.slice(nl + 1));
+		if (block.length > 0) yield block;
+	}
+	const last = joined(new Uint8Array(0));
+	if (last.length > 0) yield last;
+}

@@ -487,6 +487,51 @@ export class InflateRecodeSource {
 	}
 }
 
+/** Compressed bytes per inflater feed for a staged dump: ~0.5MB of output at oracle_cards' 8.3:1. */
+export const STAGED_FEED_BYTES = 64 * 1024;
+
+/**
+ * A staged dump's raw bytes, inflated only as fast as the consumer takes them: `readRow(seq)` is
+ * called for a row once every byte the row before it inflates to has been consumed.
+ *
+ * NOT `rows.pipeThrough(new DecompressionStream("gzip"))`, which is what this replaced on
+ * 2026-12-30. That pipe has no backpressure in workerd: with a reader that takes ONE chunk and
+ * stops, it still pulls every row and holds the whole dump inflated. oracle_cards is 25.6MB of gzip
+ * and 211.9MB raw, against a 128MB isolate. Whether a run survived depended on whether the reader
+ * happened to win the race with the pump, which is the runtime's business: on 2026-12-29 the free
+ * account's imports began dying at 282MB in the tags phase with no deploy in between.
+ *
+ * A dump that is not gzip (sniffed by magic, as before) passes through as stored.
+ */
+export async function* stagedDumpBytes(
+	readRow: (seq: number) => Uint8Array | null,
+	inflater: () => ResumableInflate,
+	feedBytes = STAGED_FEED_BYTES,
+): AsyncGenerator<Uint8Array> {
+	// The ONE reference to a row: a second binding for the first would keep it alive to the end.
+	let row = readRow(0);
+	if (row === null) return;
+	let seq = 0;
+	if (!(row.length >= 2 && row[0] === 0x1f && row[1] === 0x8b)) {
+		for (; row !== null; row = readRow(++seq)) yield row;
+		return;
+	}
+	let at = 0;
+	const pieces: AsyncIterator<Uint8Array> = {
+		next: async () => {
+			while (row !== null && at >= row.length) {
+				row = readRow(++seq);
+				at = 0;
+			}
+			if (row === null) return { done: true, value: undefined };
+			const value = row.subarray(at, at + feedBytes);
+			at += value.length;
+			return { done: false, value };
+		},
+	};
+	yield* new InflateRecodeSource(inflater(), pieces, 0).stream();
+}
+
 /**
  * Stream decompressed bytes from consecutive members, starting `skip` raw bytes
  * into member `startSeq`. Ends when `readMember` has no next member — members
