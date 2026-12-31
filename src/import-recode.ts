@@ -508,14 +508,14 @@ export async function* stagedDumpBytes(
 	inflater: () => ResumableInflate,
 	feedBytes = STAGED_FEED_BYTES,
 ): AsyncGenerator<Uint8Array> {
-	const first = readRow(0);
-	if (first === null) return;
-	if (!(first.length >= 2 && first[0] === 0x1f && first[1] === 0x8b)) {
-		for (let seq = 0, row: Uint8Array | null = first; row !== null; row = readRow(++seq)) yield row;
+	// The ONE reference to a row: a second binding for the first would keep it alive to the end.
+	let row = readRow(0);
+	if (row === null) return;
+	let seq = 0;
+	if (!(row.length >= 2 && row[0] === 0x1f && row[1] === 0x8b)) {
+		for (; row !== null; row = readRow(++seq)) yield row;
 		return;
 	}
-	let row: Uint8Array | null = first;
-	let seq = 0;
 	let at = 0;
 	const pieces: AsyncIterator<Uint8Array> = {
 		next: async () => {
