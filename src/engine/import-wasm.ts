@@ -328,6 +328,11 @@ export class ImportWasm {
 		return this.sendBytes(encoder.encode(lines), (p, l) => this.ex.tags_add_lines(p, l), "tags_add_lines");
 	}
 
+	/** Byte-level variant: newline-separated JSONL already encoded. */
+	tagsAddLinesRaw(bytes: Uint8Array): bigint {
+		return this.sendBytes(bytes, (p, l) => this.ex.tags_add_lines(p, l), "tags_add_lines");
+	}
+
 	tagsFinish(kind: 1 | 2): bigint {
 		const rc = this.ex.tags_finish(kind);
 		if (rc < 0n) throw new Error("wasm-import tags_finish failed");
@@ -342,6 +347,11 @@ export class ImportWasm {
 	 */
 	labelsAddLines(lines: string): bigint {
 		return this.sendBytes(encoder.encode(lines), (p, l) => this.ex.labels_add_lines(p, l), "labels_add_lines");
+	}
+
+	/** Byte-level variant: newline-separated JSONL already encoded. */
+	labelsAddLinesRaw(bytes: Uint8Array): bigint {
+		return this.sendBytes(bytes, (p, l) => this.ex.labels_add_lines(p, l), "labels_add_lines");
 	}
 
 	/**

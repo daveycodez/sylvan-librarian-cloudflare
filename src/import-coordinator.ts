@@ -286,7 +286,7 @@ import {
 	tableLines,
 	usableState,
 } from "./import-is-lists";
-import { isBlankLine, scanJsonlSlice } from "./import-lines";
+import { isBlankLine, scanJsonlSlice, wholeLines } from "./import-lines";
 import {
 	DUMP_KINDS,
 	type DumpKind,
@@ -309,7 +309,13 @@ import {
 	serializePpPublish,
 } from "./import-publish";
 import { PURGE_TABLES, type PurgeScope, type PurgeTable, planPurgeSlice } from "./import-purge";
-import { InflateRecodeSource, MEMBER_RAW_BYTES, type ResumableInflate, skipBytes } from "./import-recode";
+import {
+	InflateRecodeSource,
+	MEMBER_RAW_BYTES,
+	type ResumableInflate,
+	skipBytes,
+	stagedDumpBytes,
+} from "./import-recode";
 import {
 	CardBytes,
 	choosePartitionCountFor,
@@ -2721,39 +2727,25 @@ export class ImportCoordinator extends DurableObject<Env> {
 		};
 	}
 
-	/** Stream a staged dump's RAW stage_blobs rows, decompressed. Detects gzip
-	 * by magic. One long stream, decodable only from the top — fine for the
-	 * small fetched dumps, which are all that is staged. */
-	private async *stagedBlobBytes(kind: DumpKind): AsyncGenerator<Uint8Array> {
-		let seq = 0;
-		const raw = new ReadableStream<Uint8Array>({
-			// Arrow, not a method: `this` inside an underlying-source method is
-			// the source object, and these reads have to reach the coordinator's
-			// row meter.
-			pull: (controller) => {
-				const row = this.sqlAll("SELECT bytes FROM stage_blobs WHERE kind = ? AND seq = ?", kind, seq)[0];
-				if (!row) {
-					controller.close();
-					return;
-				}
-				seq += 1;
-				controller.enqueue(new Uint8Array(row.bytes as ArrayBuffer));
+	/** Stream a staged dump's stage_blobs rows, decompressed, one row resident at a time (stagedDumpBytes).
+	 * One long stream, decodable only from the top — fine for the small
+	 * fetched dumps, which are all that is staged. */
+	private stagedBlobBytes(kind: DumpKind): AsyncGenerator<Uint8Array> {
+		return stagedDumpBytes(
+			(seq) => {
+				const row = this.sqlAll<{ bytes: ArrayBuffer }>(
+					"SELECT bytes FROM stage_blobs WHERE kind = ? AND seq = ?",
+					kind,
+					seq,
+				)[0];
+				return row ? new Uint8Array(row.bytes) : null;
 			},
-		});
-		const first = this.sqlAll("SELECT bytes FROM stage_blobs WHERE kind = ? AND seq = 0", kind)[0];
-		const head = first ? new Uint8Array(first.bytes as ArrayBuffer) : new Uint8Array(0);
-		const gzipped = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
-		const stream = gzipped ? raw.pipeThrough(new DecompressionStream("gzip")) : raw;
-		const reader = stream.getReader();
-		try {
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				yield value;
-			}
-		} finally {
-			reader.releaseLock();
-		}
+			() => {
+				const wasm = transientWasm();
+				wasm.inflateBegin();
+				return ImportCoordinator.resumableInflate(wasm);
+			},
+		);
 	}
 
 	/**
@@ -3127,7 +3119,9 @@ export class ImportCoordinator extends DurableObject<Env> {
 
 	private async stepTags(): Promise<void> {
 		// Tag dumps are small next to default_cards; both fit one slice. The
-		// TagData snapshot persists so later phases survive eviction.
+		// TagData snapshot persists so later phases survive eviction. "Small" is
+		// COMPRESSED: raw, the three dumps are ~280MB, so they are inflated and fed
+		// a block at a time (stagedDumpBytes, wholeLines) and never held.
 		//
 		// A DISPOSABLE instance, not the group's. It used to be newGroupWasm(), and so it outlived
 		// this alarm: nothing between tags and the first partition's agg replaces the group
@@ -3151,16 +3145,7 @@ export class ImportCoordinator extends DurableObject<Env> {
 			["art_tags", 2],
 		] as const) {
 			wasm.tagsBegin();
-			let batch: string[] = [];
-			for await (const line of this.stagedLines(kind)) {
-				if (line.trim().length === 0) continue;
-				batch.push(line);
-				if (batch.length >= LINES_PER_CALL) {
-					wasm.tagsAddLines(batch.join("\n"));
-					batch = [];
-				}
-			}
-			if (batch.length > 0) wasm.tagsAddLines(batch.join("\n"));
+			for await (const lines of wholeLines(this.stagedBytes(kind))) wasm.tagsAddLinesRaw(lines);
 			const mapped = wasm.tagsFinish(code);
 			console.log(`Tags ${kind}: ${mapped} ids mapped`);
 		}
@@ -3168,17 +3153,8 @@ export class ImportCoordinator extends DurableObject<Env> {
 		// below carries them across DO evictions with no second persistence path to drift.
 		// Non-fatal by construction: a staged file that is missing or unreadable yields zero
 		// labels, and zero labels means every row scores exactly as it did before the pin existed.
-		let labelBatch: string[] = [];
 		let labelCount = 0n;
-		for await (const line of this.stagedLines("oracle_cards")) {
-			if (line.trim().length === 0) continue;
-			labelBatch.push(line);
-			if (labelBatch.length >= LINES_PER_CALL) {
-				labelCount += wasm.labelsAddLines(labelBatch.join("\n"));
-				labelBatch = [];
-			}
-		}
-		if (labelBatch.length > 0) labelCount += wasm.labelsAddLines(labelBatch.join("\n"));
+		for await (const lines of wholeLines(this.stagedBytes("oracle_cards"))) labelCount += wasm.labelsAddLinesRaw(lines);
 		console.log(`Representative labels: ${labelCount}`);
 
 		// The alias -> slug maps, cut from the same TagData: stashed in meta now (the key that names
